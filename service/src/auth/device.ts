@@ -2,7 +2,7 @@
 // code, and polls while a person approves the named scopes in a signed-in browser. The token is made at the poll that finds the approval and is
 // shown ONCE. The device code is 256 random bits, stored only as a hash; the 8-character user code is stored only as a hash too (25.1's one
 // named exception to 256 bits: its life, the tries per account and the fact that it grants nothing without a signed-in approval defend it).
-import { deviceCodeClaimed, guardFailure } from '../db/guard';
+import { mutationApplied, guardFailure } from '../db/guard';
 import { ApiError } from '../errors';
 import { credentialHash, canonicalUserCode, displayUserCode, newUserCode, randomCredential } from './credentials';
 import { newTokenStatements, isScope, type Scope } from './tokens';
@@ -100,7 +100,9 @@ export async function pollDevice(svc: Svc, deviceCode: string): Promise<DevicePo
     .bind(hash)
     .first<{ status: string; account_id: number | null; scopes: string; label: string | null; expires_at: number; interval_s: number; last_poll_at: number | null; polls: number }>();
   if (row === null || row.status === 'used' || row.expires_at <= now || row.polls >= s.get('device_poll_max_per_code')) {
-    if (row !== null && (row.status === 'used' || row.expires_at <= now)) await svc.db.prepare('DELETE FROM device_codes WHERE device_hash = ?').bind(hash).run();
+    if (row !== null && row.status !== 'used' && row.expires_at <= now) {
+      await svc.db.prepare("DELETE FROM device_codes WHERE device_hash = ? AND status <> 'used'").bind(hash).run();
+    }
     return { ok: false, error: 'expired_token' };
   }
   // the pace (RFC 8628 section 3.5): a poll sooner than the interval is `slow_down`, and the interval grows
@@ -116,13 +118,7 @@ export async function pollDevice(svc: Svc, deviceCode: string): Promise<DevicePo
   }
   if (row.status !== 'approved' || row.account_id === null) return { ok: false, error: 'authorization_pending' };
 
-  // approved: claim the code with one conditional UPDATE (a second poll finds it used), then make the token
-  const claimed = await svc.db
-    .prepare("UPDATE device_codes SET status = 'used' WHERE device_hash = ? AND status = 'approved' RETURNING account_id")
-    .bind(hash)
-    .first<{ account_id: number }>();
-  if (claimed === null) return { ok: false, error: 'expired_token' };
-  const acct = await svc.db.prepare("SELECT username FROM accounts WHERE id = ? AND status = 'active'").bind(claimed.account_id).first<{ username: string }>();
+  const acct = await svc.db.prepare("SELECT id FROM accounts WHERE id = ? AND status = 'active'").bind(row.account_id).first<{ id: number }>();
   if (acct === null) return { ok: false, error: 'access_denied' };
   let scopes: Scope[] = [];
   try {
@@ -132,12 +128,20 @@ export async function pollDevice(svc: Svc, deviceCode: string): Promise<DevicePo
     scopes = [];
   }
   const label = (row.label ?? '') === '' ? 'device login' : (row.label as string);
-  const created = await newTokenStatements(svc, claimed.account_id, { label, scopes, seeds: null, ttlDays: s.get('token_default_ttl_days') }, 'device');
+  const created = await newTokenStatements(svc, row.account_id, { label, scopes, seeds: null, ttlDays: s.get('token_default_ttl_days') }, 'device');
   try {
-    await svc.db.batch([deviceCodeClaimed(svc.db, hash), ...created.statements]);
+    // Commit the one-time claim and the token together. Expiry or recovery can still
+    // invalidate the code while the outbox and audit statements are prepared.
+    await svc.db.batch([
+      svc.db.prepare(`UPDATE device_codes SET status = 'used'
+        WHERE device_hash = ? AND status = 'approved' AND expires_at > ? AND account_id = ?
+          AND EXISTS (SELECT 1 FROM accounts WHERE id = device_codes.account_id AND status = 'active')`)
+        .bind(hash, svc.now(), row.account_id),
+      mutationApplied(svc.db),
+      ...created.statements,
+    ]);
   } catch (e) {
-    // the code was deleted between the claim and now (a recovery of the account): no token
-    if (guardFailure(e) === 'credential') return { ok: false, error: 'access_denied' };
+    if (guardFailure(e) === 'mutation') return { ok: false, error: 'expired_token' };
     throw e;
   }
   return { ok: true, token: created.raw, prefix: created.info.prefix, scopes, expires_at: created.info.expires_at };

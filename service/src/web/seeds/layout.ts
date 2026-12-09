@@ -15,7 +15,7 @@ export function seedPage(r: Req, title: string, body: string, opts: PageOptions 
     ? '<a class="button secondary" href="/signin">Sign in</a><a class="button" href="/signup">Create account</a>'
     : '<a class="button" href="/account">Account</a>';
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)} · Tomato Seeds</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>${esc(title)} · Tomato Seeds Registry</title>
 <style nonce="${r.nonce}">${ACCOUNT_STYLES}${SEED_STYLES}</style></head><body class="seed-site">
 <a class="skip" href="#main">Skip to content</a>
 <header class="site-header"><nav class="site-width" aria-label="Main navigation">

@@ -30,11 +30,11 @@ function inline(text: string): string {
   return result.join('');
 }
 
-const heading = /^ {0,3}(#{1,6})[ \t]+(.+)$/;
-const fence = /^ {0,3}(`{3,}|~{3,}).*$/;
-const quote = /^ {0,3}>[ \t]?(.*)$/;
+const heading = /^ {0,3}(#{1,6})[ \t]+(?=.)/;
+const fence = /^ {0,3}(`{3,}|~{3,})/;
+const quote = /^ {0,3}>[ \t]?/;
 const rule = /^ {0,3}(?:-{3,}|\*{3,}|_{3,})[ \t]*$/;
-const list = /^ {0,3}([-*+]|\d{1,9}[.)])[ \t]+(.+)$/;
+const list = /^ {0,3}([-*+]|\d{1,9}[.)])[ \t]+(?=.)/;
 
 function cells(line: string): string[] {
   return line.trim().replace(/^\||\|$/g, '').split('|').map((s) => s.trim());
@@ -50,7 +50,7 @@ function tableHeaders(line: string, next: string): string[] | null {
 // No recursive block parsing. Deeply indented lines remain paragraph text, and long
 // lines are scanned directly. Heading ids use an ordinal local to the documentation.
 export function renderMarkdown(markdown: string): string {
-  const lines = markdown.split(/\r\n?|\n/);
+  const lines = markdown.split(/\r\n?|[\n\u0085\u2028\u2029]/);
   const blocks: string[] = [];
   const paragraph: string[] = [];
   let ordinal = 0;
@@ -69,32 +69,37 @@ export function renderMarkdown(markdown: string): string {
     } else if (startFence !== undefined) {
       flush();
       const code: string[] = [];
-      const closes = new RegExp(`^ {0,3}${startFence[0]}{${startFence.length},}[ \\t]*$`);
-      while (++i < lines.length && !closes.test(lines[i] ?? '')) code.push(lines[i] ?? '');
+      while (++i < lines.length) {
+        const codeLine = lines[i] ?? '';
+        const endFence = fence.exec(codeLine);
+        if (endFence !== null && endFence[1]![0] === startFence[0] && endFence[1]!.length >= startFence.length &&
+            /^[ \t]*$/.test(codeLine.slice(endFence[0].length))) break;
+        code.push(codeLine);
+      }
       blocks.push(`<pre><code>${esc(code.join('\n'))}</code></pre>`);
     } else if (header !== null) {
       flush();
       const level = Math.min(6, (header[1]?.length ?? 1) + 1);
-      blocks.push(`<h${level} id="seed-doc-${++ordinal}">${inline(header[2] ?? '')}</h${level}>`);
+      blocks.push(`<h${level} id="seed-doc-${++ordinal}">${inline(line.slice(header[0].length))}</h${level}>`);
     } else if (rule.test(line)) {
       flush();
       blocks.push('<hr>');
     } else if (quoted !== null) {
       flush();
-      const body = [quoted[1] ?? ''];
+      const body = [line.slice(quoted[0].length)];
       for (let next = quote.exec(lines[i + 1] ?? ''); next !== null; next = quote.exec(lines[i + 1] ?? '')) {
-        body.push(next[1] ?? '');
         i++;
+        body.push((lines[i] ?? '').slice(next[0].length));
       }
       blocks.push(`<blockquote><p>${inline(body.join('\n'))}</p></blockquote>`);
     } else if (bullet !== null) {
       flush();
       const ordered = /^\d/.test(bullet[1] ?? '');
       const type = ordered ? 'ol' : 'ul';
-      const items = [`<li>${inline(bullet[2] ?? '')}</li>`];
+      const items = [`<li>${inline(line.slice(bullet[0].length))}</li>`];
       for (let next = list.exec(lines[i + 1] ?? ''); next !== null && /^\d/.test(next[1] ?? '') === ordered; next = list.exec(lines[i + 1] ?? '')) {
-        items.push(`<li>${inline(next[2] ?? '')}</li>`);
         i++;
+        items.push(`<li>${inline((lines[i] ?? '').slice(next[0].length))}</li>`);
       }
       blocks.push(`<${type}>${items.join('')}</${type}>`);
     } else if (headers !== null) {

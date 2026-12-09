@@ -433,7 +433,7 @@ The verifier reads a version in **stages**, each a protocol v2 `fetch` of its ow
 ### 9.3 What it checks, and what it never does
 
 - **Tree rules** (design section 6): regular files and directories only (a symlink or a submodule entry: `rejected: bad_tree`), no `..`, no absolute path, no `.git`
-  component, no two paths equal when case is folded, no file over the cap, nothing else over a cap. Paths and names are compared as bytes, not decoded.
+  component, no entries within one extracted directory whose names match after lowercasing and Unicode NFC normalization, no file over the cap, nothing else over a cap. Git identities, path ordering and seed hashes use the original path bytes.
 - **The seed hash v1** (design section 6; **only when the tree is small enough to read, stage C of 9.2**), computed from the blobs' raw bytes under `subdir`: sorted paths, `sha256` of each file, mode `755` or `644`, lines,
   `sha256:` of the concatenation. A top-level `builds/` is left out as the design says. **The test vectors of stage 2 are made by the repository's own
   `tomato seed hash`** and by an independent loop with `sha256sum`, so the TypeScript and the Tomato implementations cannot drift apart. **The definition of the hash is the client's and is not changed here.** **The tree oid** is git's own hash of the seed's folder (`COMMIT:SUBDIR`), read from the trees with no blob: it covers every file, every mode and every name in that folder, a committed `builds/` included.
@@ -1016,7 +1016,7 @@ Each stage is **one agent task**, reviewed and merged alone, with the stage's te
 | 10 | **The author's commands in the client (Tomato, in this repository's compiler):** `login`, `logout`, `publish GIT_URL`, `refresh`, `yank`, `unyank`, `request-name`, `verify-request`, the **ask for an unseen version in `add`**, the proof-of-work solver and its measured difficulty, the one retry of a head and signature mismatch, **`tomato seed verify OWNER/NAME@VERSION` and the log checks of `registry update` (24.7), the `[unreachable]` warning, `info --online`**, tests against a local Worker | 2,000 + 1,200 | 7 (the API) | medium |
 | 11 | **Operations:** the backup job and the encrypted dump, `tools/pull-backup`, the restore drill test, `wrangler deploy --dry-run` of the bundle (no account), the staging and launch runbooks (**section 26: mail, providers, secrets**), the log's restore rule | 900 + 700 | 4, 7 | low |
 | 12 | **After launch, not scheduled:** a **fallback copy of each version in R2** in case a repository is deleted; the offline key and its statement (with a client change); a sandboxed checker (parse and compile, the `!name(` symbols) and the runner of design 18.4; a snapshot tar for mirrors; **optional uploading of code to the registry as a possible later, minor change** | separate designs | launch | medium |
-| 13 | **Launch checklist (Davis, not an agent):** the Cloudflare account and resources, the domain and DNS, the mail domain and **Email Service onboarding**, the keys, **the sign-in providers' apps (section 26.3)**, the first deploy to staging, the restore rehearsal, legal reading, **the second human's review of the sign-in code (25.4) and the audit's report (25.3)**, the key in the client's release, the announcement | | 0 to 11 and 14 | |
+| 13 | **Launch checklist (Davis, not an agent):** the Cloudflare account and resources, the domain and DNS, the mail domain and **Email Service onboarding**, the keys, **the sign-in providers' apps (section 26.3)**, the first deploy to staging, the restore rehearsal, legal reading, **the audit's report (25.3)**, the key in the client's release, the announcement. Davis waived the second-human sign-in review for the first public launch (25.4). | | 0 to 11 and 14 | |
 | 14 | **Security audit (an independent agent; D171a):** an OWASP-style review of the whole service with attack tests in `service/test/audit/`, `service/docs/AUDIT.md`, and `service/docs/REVIEW-SIGNIN.md` for the second human (section 25.3). **Numbered last so that stages 0 to 13 keep the numbers used elsewhere; it runs after 0 to 11 and before 13** | tests + a report | 0 to 11 | medium (it will find things) |
 
 **Order and parallel work:** 0 → 1 → {2, 5 in parallel} → 3 (after 2) → {4, 6, 7 in parallel; 7 needs 3 and 5} → {8, 9, 11} → 10 may start as soon as the API contract of stage 0 is stable and
@@ -1024,7 +1024,7 @@ run against a stub (the client work does not need the finished service), and fin
 stage 1.
 
 **The first usable service** is stages 0 to 4 plus 5 and 7: tags are read, versions recorded, the index served and signed, accounts and listing work. Stages 8 and 9 make it operable by people;
-the registry should not be opened to anyone but Davis before stage 8's queues exist, **nor before stage 14's audit and the second human's review (25.3, 25.4)**.
+the registry should not be opened to anyone but Davis before stage 8's queues exist and stage 14's audit closes (25.3). Section 25.4 records the first-launch decision on the second-human sign-in review.
 
 ## 21. Build briefs
 
@@ -1189,7 +1189,7 @@ These are listed, **not decided**. Each says what the designer recommends and wh
 26. **Apple's private relay** (10.6): require a real address when a person signs up with Apple (as written), or also register the sending domain with Apple's relay so mail to relay addresses is delivered. *Recommended: require a real address.*
 27. **May an account switch the email link off** (passkey- or provider-only)? The last-method rule (10.4) is built for it, but the switch is not. *Recommended: not at launch.*
 28. **More providers later** (Discord and others are excluded now): one more is configuration plus a small adapter (10.2); a self-managed GitLab or any OpenID Connect issuer is configuration. Which, if any, and when?
-29. **Who is the second human** who reads the sign-in code before launch (for example Ian or John), and **whether to pay for an outside review** after the agent's audit (25.3, 25.4).
+29. **Whether to pay for an outside review** after the agent's audit (25.3, 25.4). Davis waived the second-human sign-in review for the first public launch.
 30. **Which other events are leaves of the transparency log** (24.2): owner pin changes, short names, source moves, suspensions, tag-moved flags, `unreachable`. *Recommended: not now; the leaf format has room.*
 31. **Witnesses** (24.9): whether to seek independent cosigners of the log's checkpoints, or only run mirrors. *Recommended: mirrors only at launch.*
 32. **Proofs for a plain-file mirror, and when a client checks** (24.5, 24.7): should the client compute proofs from the tiles itself so a mirror of files only is verifiable, and should `add` and `update` check inclusion by default (a setting) or only `verify`? *Recommended: only `verify` and the consistency check of `registry update`; tiles later.*
@@ -1435,6 +1435,8 @@ licence and need); **configuration** (headers, cookies, the no-deploy guard, the
 
 ### 25.4 A second human reviews the sign-in code before launch
 
+On December 8, 2026, Davis answered “nobody” when asked to choose a second human to review sign-in. This waives the second-human review for the first public launch. The independent audit in §25.3 is required.
+
 **Before the registry is opened to anyone but Davis, a second human (for example Ian or John; Davis chooses and asks) reads the sign-in code**: email link, passkeys, the providers, sessions, tokens, device login, account linking and recovery (about the files `REVIEW-SIGNIN.md` lists), and writes down what they found. It is a launch-checklist item (stage 13) and a **gate**, not an agent's task:
 an agent's audit is not a substitute for a person who can be asked "would you sign in with this?". Whether to pay for an outside review afterwards is open question 29.
 
@@ -1491,7 +1493,7 @@ The **callback address** of each is `https://seeds.tomatolang.com/auth/PROVIDER/
 ### 26.5 Smoke tests for the sign-in side, per provider
 
 On **staging**, for each provider switched on: (1) sign up a new account with it (username form, Turnstile, recovery codes); (2) sign out and sign in with it; (3) from an email-link account, connect it and disconnect it; (4) try to remove the last method (refused); (5) read the account's row and the audit log: **no token, no name, only the stable id and the verified email**; (6) for Apple, sign up with "hide my email" and confirm the form
-asks for a real address. Then the **second human's review** (25.4) and the audit report (25.3) are read **before production**.
+asks for a real address. Davis reads the audit report (25.3) **before production**. Section 25.4 records the waiver of the second-human review for the first public launch.
 
 ### 26.6 Rotation and recovery
 

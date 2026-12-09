@@ -67,8 +67,10 @@ describe('tree rules (design section 6)', () => {
     expect(refused(walk({ root: [entry('100644', 'README.md'), entry('100644', 'readme.md')] }))).toBe('bad_tree');
     expect(refused(walk({ root: [entry('40000', 'A', 'a'), entry('40000', 'a', 'b')], a: [entry('100644', 'x')], b: [entry('100644', 'X')] }))).toBe('bad_tree');
     expect(refused(walk({ root: [entry('100644', 'a'), entry('100644', 'a')] }))).toBe('bad_tree');
-    // different folders with different files are no clash; builds/ is not checked
-    expect(refused(walk({ root: [entry('40000', 'A', 'a'), entry('40000', 'a', 'b')], a: [entry('100644', 'x')], b: [entry('100644', 'y')] }))).toBe('ok');
+    // Sibling directory names must be distinct even when their contents differ.
+    expect(refused(walk({ root: [entry('40000', 'A', 'a'), entry('40000', 'a', 'b')], a: [entry('100644', 'x')], b: [entry('100644', 'y')] }))).toBe('bad_tree');
+    expect(refused(walk({ root: [entry('40000', 'A', 'a'), entry('40000', 'B', 'b')], a: [entry('100644', 'x')], b: [entry('100644', 'x')] }))).toBe('ok');
+    // Contents of the omitted top-level builds directory are not checked.
     expect(refused(walk({ root: [entry('40000', 'builds', 'b')], b: [entry('100644', 'Out'), entry('100644', 'out')] }))).toBe('ok');
   });
   it('a seed in a folder of the repository reads that folder, and nothing outside it is looked at', () => {

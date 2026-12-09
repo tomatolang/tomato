@@ -1,8 +1,8 @@
 // The tree rules of architecture 9.3 and design section 6, over the trees of the skeleton fetch (no blob is read here).
 // The same refusals as the client's `fetch_tree` (compiler/src/seedstore.tom), applied to the seed's folder only (what is outside `subdir` is not part
 // of the seed and is not looked at): regular files and folders only (a symlink or a submodule: bad_tree), no `.`, `..`, empty or `.git` part
-// (any case), no backslash, no name that is not valid UTF-8, no two file paths equal when case is folded. Stricter than the client in one way:
-// a control character in a name (a newline in a path would split a line of the seed hash) is refused too. Names are compared as BYTES.
+// (any case), no backslash, no name that is not valid UTF-8, and no names that would alias after case conversion and Unicode normalization.
+// Control characters are refused too. Git names and hash inputs keep their original bytes.
 //
 // The walk is iterative, counts every entry it visits (a tree may share a subtree, so the count is not the pack's size) and stops at `maxEntries`.
 import { compareBytes, decodeStrict, equalBytes, utf8 } from './bytes';
@@ -63,7 +63,6 @@ export function walkSeedFolder(trees: Map<string, ParsedTree | null>, rootOid: s
   const start = descend(trees, rootOid, subdir);
   if (!start.ok) return start;
   const files: SeedFile[] = [];
-  const folded = new Set<string>();
   let visited = 0;
   // an explicit stack of (tree id, path prefix, depth): no recursion for a hostile tree to overflow
   const stack: { oid: string; prefix: string; depth: number }[] = [{ oid: start.oid, prefix: '', depth: 0 }];
@@ -77,6 +76,8 @@ export function walkSeedFolder(trees: Map<string, ParsedTree | null>, rootOid: s
     for (let i = 1; i < sorted.length; i++) {
       if (equalBytes((sorted[i - 1] as (typeof sorted)[number]).name, (sorted[i] as (typeof sorted)[number]).name)) return { ok: false, fault: { kind: 'bad_tree', detail: 'two entries with one name' } };
     }
+    const inBuilds = prefix === 'builds' || prefix.startsWith('builds/');
+    const portableNames = new Set<string>();
     for (const e of tree.entries) {
       visited++;
       if (visited > limits.maxEntries) return { ok: false, fault: { kind: 'too_large', detail: 'more tree entries than the verifier reads in one job' } };
@@ -84,6 +85,13 @@ export function walkSeedFolder(trees: Map<string, ParsedTree | null>, rootOid: s
       if (why !== null) return { ok: false, fault: { kind: 'bad_tree', detail: why } };
       const name = decodeStrict(e.name) as string;
       const path = prefix === '' ? name : `${prefix}/${name}`;
+      // Compare siblings at every extracted directory, including the root. The
+      // omitted top-level builds/ directory still reserves its name at the root.
+      if (!inBuilds) {
+        const key = name.toLowerCase().normalize('NFC');
+        if (portableNames.has(key)) return { ok: false, fault: { kind: 'bad_tree', detail: 'two entries with the same name after case conversion and Unicode normalization' } };
+        portableNames.add(key);
+      }
       if (e.mode === '120000') return { ok: false, fault: { kind: 'bad_tree', detail: 'a symbolic link, which a seed cannot contain' } };
       if (e.mode === '160000') return { ok: false, fault: { kind: 'bad_tree', detail: 'a submodule, and a seed holds only plain files' } };
       if (e.mode === FOLDER) {
@@ -92,12 +100,6 @@ export function walkSeedFolder(trees: Map<string, ParsedTree | null>, rootOid: s
         continue;
       }
       if (e.mode !== '100644' && e.mode !== '100755') return { ok: false, fault: { kind: 'bad_tree', detail: 'an entry that is not a plain file or a folder' } };
-      const inBuilds = path.startsWith('builds/');
-      if (!inBuilds) {
-        const key = path.toLowerCase();
-        if (folded.has(key)) return { ok: false, fault: { kind: 'bad_tree', detail: 'two files with the same name when upper and lower case are the same' } };
-        folded.add(key);
-      }
       files.push({ path, oid: e.oid, executable: e.mode === '100755', inBuilds });
     }
   }

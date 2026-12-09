@@ -18,11 +18,12 @@ const root = new URL('../../../', import.meta.url);
 
 function client(socketPath: string) {
   const cookies = new Map<string, string>();
-  return async (path: string, { form, json, csrf, visitor = true }: {
-    form?: Record<string, string>; json?: unknown; csrf?: string; visitor?: boolean;
+  return async (path: string, { form, json, csrf, visitor = true, scheme = 'https' }: {
+    form?: Record<string, string>; json?: unknown; csrf?: string; visitor?: boolean; scheme?: string | string[] | null;
   } = {}) => {
-    const headers: Record<string, string> = { host: site.host, origin: site.origin };
+    const headers: Record<string, string | string[]> = { host: site.host, origin: site.origin };
     if (visitor) headers['cf-connecting-ip'] = '198.51.100.24';
+    if (visitor && scheme !== null) headers['x-forwarded-proto'] = scheme;
     if (cookies.size) headers.cookie = [...cookies].map(([k, v]) => k + '=' + v).join('; ');
     if (csrf) headers['x-csrf-token'] = csrf;
     const body = form ? new URLSearchParams(form).toString() : json ? JSON.stringify(json) : undefined;
@@ -58,6 +59,81 @@ function field(html: string, name: string): string {
   if (!value) throw new Error('Expected a hidden field in the account form.');
   return value.replaceAll('&amp;', '&');
 }
+
+it('uses the visitor scheme from Cloudflare and redirects plain HTTP before routing', async () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'seeds-origin-scheme-'));
+  const socket = join(scratch, 'origin.sock');
+  const db = openDatabase(join(scratch, 'registry.sqlite'));
+  let app: Awaited<ReturnType<typeof startOrigin>> | undefined;
+  try {
+    checkSchema(db, root, true);
+    app = await startOrigin(db, { origin: site, socket, jobs: false, bindings: { ENVIRONMENT: 'production' } });
+    const guest = client(socket);
+    expect(await guest('/signup?next=/account', { scheme: 'http' })).toMatchObject({
+      status: 308, body: '', headers: { location: 'https://seeds.test/signup?next=/account' },
+    });
+    for (const scheme of [null, 'ftp', ['https', 'http']]) {
+      expect((await guest('/signup', { scheme })).status).toBe(400);
+    }
+    expect((await guest('/healthz')).status).toBe(200);
+    expect((await guest('/healthz', { visitor: false })).status).toBe(200);
+  } finally {
+    await app?.close();
+    db.close();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+it('bounds body reads and visitor admission while keeping the local health probe available', async () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'seeds-origin-admission-'));
+  const socket = join(scratch, 'origin.sock');
+  const db = openDatabase(':memory:');
+  let app: Awaited<ReturnType<typeof startOrigin>> | undefined;
+  const streams: ReturnType<typeof request>[] = [];
+  try {
+    checkSchema(db, root, true);
+    app = await startOrigin(db, { origin: site, socket, jobs: false, bindings: { ENVIRONMENT: 'production' } });
+    const reading = Array.from({ length: 9 }, (_, index) => new Promise<number>((resolve, reject) => {
+      const stream = request({
+        socketPath: socket, path: '/signin', method: 'POST', agent: false,
+        headers: { host: site.host, 'content-length': 4, 'x-forwarded-proto': 'https',
+          'cf-connecting-ip': index % 2 ? `2001:db8::${index + 1}` : `2001:0db8:0000:0000:0000:0000:0000:${index + 1}` },
+      }, response => {
+        response.resume();
+        resolve(response.statusCode!);
+      });
+      streams.push(stream);
+      stream.on('error', reject);
+      stream.flushHeaders();
+    }));
+    const statuses = Promise.all(reading);
+    // Attach handling before waiting on the rejection from the ninth request.
+    void statuses.catch(() => {});
+    expect(await Promise.race(reading)).toBe(429);
+    const guest = client(socket);
+    expect((await guest('/healthz', { visitor: false })).status).toBe(200);
+    expect((await guest('/signup')).status).toBe(200);
+    const results = await statuses;
+    expect(results.filter(status => status === 408)).toHaveLength(8);
+    const local = await new Promise<number>((resolve, reject) => {
+      const stream = request({
+        socketPath: socket, path: '/signup', agent: false,
+        headers: { host: site.host, 'x-forwarded-proto': 'https', 'cf-connecting-ip': '2001:db8::24' },
+      }, response => {
+        response.resume();
+        resolve(response.statusCode!);
+      });
+      stream.on('error', reject);
+      stream.end();
+    });
+    expect(local).toBe(200);
+  } finally {
+    for (const stream of streams) stream.destroy();
+    await app?.close();
+    db.close();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
 
 it('serves a real account and Git submission, recovers claimed work, and restores the witnessed publication', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'seeds-origin-'));
@@ -116,6 +192,7 @@ it('serves a real account and Git submission, recovers claimed work, and restore
     expect((await guest('/', { visitor: false })).status).toBe(400);
     const signup = await browser('/signup');
     expect(signup.status).toBe(200);
+    expect(signup.body).toContain('<title>Sign up · Tomato Seeds Registry</title>');
     expect((await browser('/signup', { form: { username: 'marigold', email: 'fixture@example.invalid',
       csrf: field(signup.body, 'csrf'), 'cf-turnstile-response': 'signup' } })).status).toBe(200);
     await app.jobs.runOne(app.env, app.deps);
@@ -208,9 +285,33 @@ it('shares a durable daily mail-attempt budget across sender instances', async (
     const message = { to: 'test@example.invalid', from: 'test@example.invalid', subject: '', text: '', html: '' };
     const first = budgetedMail(db, inner, () => now);
     await Promise.all(Array.from({ length: 90 }, () => first.send(message)));
-    expect(await budgetedMail(db, inner, () => now).send(message)).toMatchObject({ ok: false, reason: 'local_mail_budget' });
+    expect(await budgetedMail(db, inner, () => now).send(message)).toMatchObject({
+      ok: false, reason: 'local_mail_budget', deferredUntil: now / 1000 + 86_400,
+    });
     expect(await budgetedMail(db, inner, () => now + 86_400_000).send(message)).toMatchObject({ ok: true });
     expect(sent).toBe(91);
+  } finally {
+    db.close();
+  }
+});
+
+it('protects the account-mail allocation and waits until the applicable UTC period resets', async () => {
+  const db = openDatabase(':memory:');
+  try {
+    checkSchema(db, root, true);
+    let now = Date.UTC(2026, 9, 15);
+    const inner = { async send() { return { ok: true } as const; } };
+    const message = { to: 'test@example.invalid', from: 'test@example.invalid', subject: '', text: '', html: '' };
+    const mailer = budgetedMail(db, inner, () => now);
+    for (let i = 0; i < 10; i++) expect((await mailer.send(message, 'no_account')).ok).toBe(true);
+    expect(await mailer.send(message, 'no_account')).toMatchObject({ deferredUntil: now / 1000 + 86_400 });
+    for (let i = 0; i < 35; i++) expect((await mailer.send(message, 'signup')).ok).toBe(true);
+    expect(await mailer.send(message, 'signup')).toMatchObject({ deferredUntil: now / 1000 + 86_400 });
+    expect((await mailer.send(message, 'account')).ok).toBe(true);
+    db.prepare("UPDATE origin_mail_budget SET attempts = 2700 WHERE period = '2026-10'").run();
+    expect(await mailer.send(message, 'account')).toMatchObject({ deferredUntil: Date.UTC(2026, 10, 1) / 1000 });
+    now = Date.UTC(2026, 10, 1);
+    expect((await mailer.send(message, 'no_account')).ok).toBe(true);
   } finally {
     db.close();
   }

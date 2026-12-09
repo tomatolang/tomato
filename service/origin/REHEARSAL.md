@@ -69,7 +69,7 @@ mkdir "$rehearsal_index"
 export_object() {
   mkdir -p "$rehearsal_index/$(dirname "$1")"
   curl --fail --silent --show-error --unix-socket "$rehearsal_socket" \
-    -H "Host: $rehearsal_host" -H 'CF-Connecting-IP: 192.0.2.10' \
+    -H "Host: $rehearsal_host" -H 'CF-Connecting-IP: 192.0.2.10' -H 'X-Forwarded-Proto: https' \
     "http://localhost/index/$1" >"$rehearsal_index/$1"
 }
 

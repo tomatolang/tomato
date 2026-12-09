@@ -56,7 +56,8 @@ export function removeAddresses(text: string): string {
     while (l > last && LOCAL.test(text[l - 1] as string)) l--;
     let r = at + 1;
     while (r < text.length && DOMAIN.test(text[r] as string)) r++;
-    const domain = text.slice(at + 1, r).replace(/\.+$/, '');
+    while (r > at + 1 && text[r - 1] === '.') r--;
+    const domain = text.slice(at + 1, r);
     // an address has something before the @, and a domain with a dot and a last label of letters
     if (l < at && /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/.test(domain)) {
       out += text.slice(last, l) + '[address removed]';

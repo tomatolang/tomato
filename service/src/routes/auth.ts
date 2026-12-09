@@ -465,7 +465,7 @@ const deviceGet: RouteSpec = {
 };
 
 const devicePost: RouteSpec = {
-  method: 'POST', pattern: '/device', kind: 'page', auth: 'session', stateChanging: true, csrf: 'session', bodyMax: 'body_max.device',
+  method: 'POST', pattern: '/device', kind: 'page', auth: 'session', stateChanging: true, csrf: 'session', fresh: true, bodyMax: 'body_max.device',
   rate: [{ setting: 'rate.device_approve_per_account_per_hour', per: 'account', windowS: HOUR, bucket: 'device_approve' }],
   handler: async (r) => {
     const approve = str(r.body.decision, 10) === 'approve';

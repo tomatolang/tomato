@@ -3,6 +3,7 @@
 // SEALED in the row (AES-GCM under a subkey of SEAL_KEY) and ERASED when the mail is sent, when it is given up, and in any case after
 // `outbox_retention_days`: so a raw link token is never stored readable, not even for the minutes before it goes.
 import { recipientEmailHash } from '../auth/email';
+import { credentialHash } from '../auth/credentials';
 import { sha256Hex } from '../crypto/hash';
 import type { Svc } from '../auth/svc';
 import { requireSealer } from '../auth/svc';
@@ -59,30 +60,57 @@ interface Claimed {
   data_sealed: string | null;
   template: string;
   attempts: number;
+  created_at: number;
+}
+
+async function linkExpiry(svc: Svc, template: string, link: string | undefined): Promise<number> {
+  let query: D1PreparedStatement;
+  switch (template) {
+    case 'signup_link':
+    case 'signup_link_provider':
+    case 'login_link':
+      query = svc.db.prepare('SELECT expires_at FROM login_links WHERE token_hash = ? AND used_at IS NULL');
+      break;
+    case 'email_change_link':
+      query = svc.db.prepare('SELECT link_expires_at AS expires_at FROM email_changes WHERE link_hash = ?');
+      break;
+    case 'reviewer_recovery_link':
+      query = svc.db.prepare('SELECT link_expires_at AS expires_at FROM recoveries WHERE link_hash = ?');
+      break;
+    default:
+      return Infinity;
+  }
+  const token = URL.parse(link ?? '')?.searchParams.get('t');
+  if (!token) return 0;
+  const row = await query.bind(await credentialHash(token)).first<{ expires_at: number | null }>();
+  return row?.expires_at ?? 0;
 }
 
 /** Sends what is due, at most `outbox_send_batch` mails. Safe to run twice at once: a mail is CLAIMED by one conditional UPDATE. */
 export async function sendDueMail(svc: Svc): Promise<SendSummary> {
-  const now = svc.now();
   const s = svc.settings;
   const summary: SendSummary = { sent: 0, retry: 0, dead: 0 };
   const due = await svc.db
     .prepare("SELECT id FROM outbox_mail WHERE status IN ('queued', 'failed', 'sending') AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT ?")
-    .bind(now, s.get('outbox_send_batch'))
+    .bind(svc.now(), s.get('outbox_send_batch'))
     .all<{ id: number }>();
   if (due.results.length === 0) return summary;
   const sealer = requireSealer(svc);
   for (const { id } of due.results) {
+    const now = svc.now();
+    const lease = now + s.get('outbox_lease_s');
     // the claim: only one runner wins a row; a mail left "sending" past the lease is claimed again
     const row = await svc.db
       .prepare(
-        "UPDATE outbox_mail SET status = 'sending', attempts = attempts + 1, next_attempt_at = ? WHERE id = ? AND status IN ('queued', 'failed', 'sending') AND next_attempt_at <= ? RETURNING id, account_id, to_sealed, data_sealed, template, attempts",
+        "UPDATE outbox_mail SET status = 'sending', attempts = attempts + 1, next_attempt_at = ? WHERE id = ? AND status IN ('queued', 'failed', 'sending') AND next_attempt_at <= ? RETURNING id, account_id, to_sealed, data_sealed, template, attempts, created_at",
       )
-      .bind(now + s.get('outbox_lease_s'), id, now)
+      .bind(lease, id, now)
       .first<Claimed>();
     if (row === null) continue;
-    const dead = async (): Promise<void> => {
-      await svc.db.prepare("UPDATE outbox_mail SET status = 'dead', to_sealed = NULL, data_sealed = NULL WHERE id = ? AND data_sealed IS ? AND attempts = ?").bind(row.id, row.data_sealed, row.attempts).run();
+    const claim = [row.id, row.data_sealed, row.attempts, lease];
+    const dead = async (providerAttempted = false): Promise<void> => {
+      await svc.db.prepare("UPDATE outbox_mail SET status = 'dead', to_sealed = NULL, data_sealed = NULL, attempts = attempts - ? WHERE id = ? AND data_sealed IS ? AND attempts = ? AND status = 'sending' AND next_attempt_at = ?")
+        .bind(providerAttempted ? 0 : 1, ...claim).run();
       summary.dead++;
     };
     const to = row.to_sealed === null ? null : await sealer.open<SealedRecipient>('outbox', row.to_sealed);
@@ -100,6 +128,16 @@ export async function sendDueMail(svc: Svc): Promise<SendSummary> {
       await dead();
       continue;
     }
+    const deadline = Math.min(
+      row.created_at + s.get('outbox_retention_days') * 86_400,
+      await linkExpiry(svc, row.template, data.link),
+    );
+    if (svc.now() >= deadline || row.attempts > s.get('outbox_max_attempts')) {
+      await dead();
+      continue;
+    }
+    const priority = row.template === 'link_no_account' ? 'no_account'
+      : row.template === 'signup_link' || row.template === 'signup_link_provider' ? 'signup' : 'account';
     const replyTo = s.get('mail.reply_to');
     const result = await svc.deps.mailer.send({
       to: to.to,
@@ -110,26 +148,37 @@ export async function sendDueMail(svc: Svc): Promise<SendSummary> {
       html: rendered.html,
       // Both sealed values have random nonces; this stays stable for retries without exposing an address or link.
       idempotencyKey: `outbox/${await sha256Hex(`${row.id}:${row.to_sealed}:${row.data_sealed}`)}`,
-    });
+    }, priority);
     if (result.ok) {
       await svc.db
-        .prepare("UPDATE outbox_mail SET status = 'sent', sent_at = ?, message_id = ?, to_sealed = NULL, data_sealed = NULL WHERE id = ? AND data_sealed IS ? AND attempts = ?")
-        .bind(now, result.messageId ?? null, row.id, row.data_sealed, row.attempts)
+        .prepare("UPDATE outbox_mail SET status = 'sent', sent_at = ?, message_id = ?, to_sealed = NULL, data_sealed = NULL WHERE id = ? AND data_sealed IS ? AND attempts = ? AND status = 'sending' AND next_attempt_at = ?")
+        .bind(svc.now(), result.messageId ?? null, ...claim)
         .run();
       summary.sent++;
       continue;
     }
     svc.deps.log.log('warn', 'mail.send_failed', { id: row.id, reason: result.reason, retryable: result.retryable });
+    if (result.deferredUntil !== undefined) {
+      const next = Math.max(svc.now() + 1, result.deferredUntil);
+      if (next >= deadline) await dead();
+      else {
+        await svc.db.prepare("UPDATE outbox_mail SET status = 'queued', attempts = attempts - 1, next_attempt_at = ? WHERE id = ? AND data_sealed IS ? AND attempts = ? AND status = 'sending' AND next_attempt_at = ?")
+          .bind(next, ...claim).run();
+        summary.retry++;
+      }
+      continue;
+    }
     if (result.addressBounced === true && row.account_id !== null) {
       const hash = await recipientEmailHash(svc.env, s, to.to);
-      if (hash !== null) await svc.db.prepare('UPDATE accounts SET bounced_at = ? WHERE id = ? AND email_hash = ? AND bounced_at IS NULL').bind(now, row.account_id, hash).run();
+      if (hash !== null) await svc.db.prepare('UPDATE accounts SET bounced_at = ? WHERE id = ? AND email_hash = ? AND bounced_at IS NULL').bind(svc.now(), row.account_id, hash).run();
     }
-    if (result.retryable && row.attempts < s.get('outbox_max_attempts')) {
-      const wait = s.get('outbox_retry_base_s') * 2 ** (row.attempts - 1);
-      await svc.db.prepare("UPDATE outbox_mail SET status = 'failed', next_attempt_at = ? WHERE id = ? AND data_sealed IS ? AND attempts = ?").bind(now + wait, row.id, row.data_sealed, row.attempts).run();
+    const retryAt = svc.now() + s.get('outbox_retry_base_s') * 2 ** (row.attempts - 1);
+    if (result.retryable && row.attempts < s.get('outbox_max_attempts') && retryAt < deadline) {
+      await svc.db.prepare("UPDATE outbox_mail SET status = 'failed', next_attempt_at = ? WHERE id = ? AND data_sealed IS ? AND attempts = ? AND status = 'sending' AND next_attempt_at = ?")
+        .bind(retryAt, ...claim).run();
       summary.retry++;
     } else {
-      await dead();
+      await dead(true);
     }
   }
   return summary;

@@ -1,6 +1,6 @@
 # Seeds sign-in code review
 
-This is the reading guide for the second human review required by [architecture §25.4](../../docs/seed-registry-architecture.md#254-a-second-human-reviews-the-sign-in-code-before-launch). Davis chooses the reviewer. The email flow, passkeys and mail notices have private rehearsal evidence in the [Biggie runbook](../origin/README.md). The code review and the independent [whole-service audit](../../docs/seed-registry-architecture.md#253-the-audit-stage-stage-14-the-last-agent-task) each have their own sign-off.
+This reading guide covers the second-human sign-in code review described in [architecture §25.4](../../docs/seed-registry-architecture.md#254-a-second-human-reviews-the-sign-in-code-before-launch). Davis waived this review for the first public launch on December 8, 2026. The email flow, passkeys and mail notices have private rehearsal evidence in the [Biggie runbook](../origin/README.md). The independent [whole-service audit](../../docs/seed-registry-architecture.md#253-the-audit-stage-stage-14-the-last-agent-task) is required for launch.
 
 The reading list uses the privately rehearsed `b4389eef` revision for orientation, with approximate line counts. Review the intended release revision and check any changes to these paths before signing off. Optional providers are off for initial launch. Review the guards and account linking code that determine what would happen if enabled.
 

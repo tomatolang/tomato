@@ -27,7 +27,7 @@ const admin = 'admin@example.invalid';
 const reviewer = 'reviewer@example.invalid';
 
 function exchange(socketPath: string, path: string, jwt?: string, form?: Record<string, string>, origin = site.origin, cookie?: string) {
-  const headers: Record<string, string> = { host: site.host, 'cf-connecting-ip': '198.51.100.8', origin };
+  const headers: Record<string, string> = { host: site.host, 'cf-connecting-ip': '198.51.100.8', 'x-forwarded-proto': 'https', origin };
   if (cookie) headers.cookie = cookie;
   if (jwt) headers['cf-access-jwt-assertion'] = jwt;
   const body = form && new URLSearchParams(form).toString();

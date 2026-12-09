@@ -29,9 +29,9 @@ export async def run(r: Run, t: Test, rt_o: str) -> bool:
 def git_shim(w: str, real_git: str) -> str:
     return '#!/bin/sh\nn=$#\nwhile [ $n -gt 0 ]; do\n  a="$1"; shift\n  case "$a" in\n    https://git.fixture.example/*) p="${a#https://git.fixture.example/}"; echo "$a" >> "' + w + '/urls.log"; a="' + w + '/src/$p" ;;\n    https://github.com/dave/gs.git) echo "$a" >> "' + w + '/urls.log"; a="' + w + '/src/dave/gs.git" ;;\n  esac\n  set -- "$@" "$a"; n=$((n - 1))\ndone\nGIT_ALLOW_PROTOCOL=https:ssh:file exec "' + real_git + '" "$@"\n'
 
-# the stand-in curl: only https is served (the call must say --proto =https), the files of W/idx at https://seeds.fixture.example/index/, written to the -o file; every request is logged
+# The stand-in curl serves W/idx for both fixture and built-in HTTPS URLs, requires --proto =https, and logs every request.
 def curl_shim(w: str) -> str:
-    return '#!/bin/sh\nproto=""; url=""; out=""\nwhile [ $# -gt 0 ]; do case "$1" in --proto) proto="$2"; shift ;; -o) out="$2"; shift ;; --) shift; url="$1" ;; esac; shift; done\necho "$proto $url" >> "' + w + '/curl.log"\n[ "$proto" = "=https" ] || { echo "curl: protocol not restricted to https" >&2; exit 2; }\np="${url#https://seeds.fixture.example/index/}"\nif [ "$p" != "$url" ] && [ -f "' + w + '/idx/$p" ]; then cp "' + w + '/idx/$p" "$out"; exit 0; fi\necho "curl: (22) The requested URL returned error: 404" >&2; exit 22\n'
+    return '#!/bin/sh\nproto=""; url=""; out=""\nwhile [ $# -gt 0 ]; do case "$1" in --proto) proto="$2"; shift ;; -o) out="$2"; shift ;; --) shift; url="$1" ;; esac; shift; done\necho "$proto $url" >> "' + w + '/curl.log"\n[ "$proto" = "=https" ] || { echo "curl: protocol not restricted to https" >&2; exit 2; }\np="${url#https://seeds.fixture.example/index/}"\np="${p#https://seeds.tomatolang.com/index/}"\nif [ "$p" != "$url" ] && [ -f "' + w + '/idx/$p" ]; then cp "' + w + '/idx/$p" "$out"; exit 0; fi\necho "curl: (22) The requested URL returned error: 404" >&2; exit 22\n'
 
 def fp(c: Ctx, key: str) -> str:
     for line in lines_of(host.read_text_lossy(c.r.root + '/tests/registry/fingerprints.txt')):
@@ -189,12 +189,12 @@ async def part1(c: Ctx, w: str, rg: str, key: str):
         t.ok('fixture: tests/registry/index, index2 and tree are exactly what gen.tom writes (signed with the test key)')
     else:
         t.bad('fixture: tests/registry/index, index2 and tree are exactly what gen.tom writes', bad)
-    # the built-in registry: there, with no key, so it cannot be updated until a release has the registry's key
+    # The built-in registry fetches with its pinned key and refuses the fixture signer.
     fresh(c)
-    t.check('registry: with none of your own, the built-in one is listed, with no key and no copy', 'tomato (default)  https://seeds.tomatolang.com/index  no local copy: tomato seed registry update; 0 keys; honors reviewer yanks; built in', await tm(c, ['seed', 'registry', 'list']))
-    has(c, 'registry: update of the built-in one says there is no key yet, and fetches nothing', 'error[E679]: this release of Tomato has no signing key for the registry tomato (https://seeds.tomatolang.com/index) yet', await tm(c, ['seed', 'registry', 'update']))
+    t.check('registry: with none of your own, the built-in one is listed, with one key and no copy', 'tomato (default)  https://seeds.tomatolang.com/index  no local copy: tomato seed registry update; 1 key; honors reviewer yanks; built in', await tm(c, ['seed', 'registry', 'list']))
+    has(c, 'registry: built-in trust refuses the fixture signature', 'error[E687]: the head of the index at https://seeds.tomatolang.com/index is not signed by a key you set for the registry tomato (1 key)', await tm(c, ['seed', 'registry', 'update']))
     has(c, 'registry: add NAME with no copy of the index says to update', 'error[E679]: the registry tomato has no local copy of its index yet', await ap(c, ['seed', 'add', 'acme/json5']))
-    t.check('registry: nothing was fetched from the network for any of it', '0', str(count_nl(w + '/curl.log')))
+    t.check('registry: built-in update fetches only the head and its signature over HTTPS', '=https https://seeds.tomatolang.com/index/head.toml\n=https https://seeds.tomatolang.com/index/head.toml.sig', host.read_text_lossy(w + '/curl.log').strip())
     t.check('alias: none set', 'no aliases are set (tomato seed alias NAME OWNER/NAME)', await tm(c, ['seed', 'alias', '--list']))
     os.write_text(th + '/config.toml', '# my settings\n[build]\nmode = "release"   # kept\n')
     t.check('alias: set', 'alias j5 = acme/json5 in ' + th + '/config.toml', await tm(c, ['seed', 'alias', 'j5', 'acme/json5']))
@@ -209,7 +209,7 @@ async def part1(c: Ctx, w: str, rg: str, key: str):
     got = await say(c, ['seed', 'registry', 'add', 'fixture', w + '/idx', '--key', key], c.w)
     t.check('registry add: what it says', 'added the registry fixture (HERE/idx) to HERE/home/config.toml as the default\nregistry fixture: fetched the index at serial 7 (6 seeds; policy level 0: structural checks only)', got)
     t.check("registry add: the settings file, after the aliases' table (its comments and [build] are kept)", '# my settings\n[build]\nmode = "release"   # kept\n\n[aliases]\n\n[registry]\ndefault = "fixture"\n\n[registries.fixture]\nindex = "' + w + '/idx"\nkeys = ["' + key + '"]', host.read_text_lossy(th + '/config.toml'))
-    t.check('registry list', 'fixture (default)  ' + w + '/idx  index at serial 7; 1 key; honors reviewer yanks\ntomato  https://seeds.tomatolang.com/index  no local copy: tomato seed registry update; 0 keys; honors reviewer yanks; built in', await tm(c, ['seed', 'registry', 'list']))
+    t.check('registry list', 'fixture (default)  ' + w + '/idx  index at serial 7; 1 key; honors reviewer yanks\ntomato  https://seeds.tomatolang.com/index  no local copy: tomato seed registry update; 1 key; honors reviewer yanks; built in', await tm(c, ['seed', 'registry', 'list']))
     t.check('registry update: nothing new', 'registry fixture: already at serial 7 (6 seeds)', await tm(c, ['seed', 'registry', 'update']))
     t.check('the local copy: the tree, the serial and the signed head', 'config.toml|head.toml|names.toml|owners|policy.toml|seeds|serial|tree|yanks.toml', '|'.join(sorted(os.listdir(th + '/seeds/index/fixture/tree') + ['head.toml', 'serial', 'tree'])))
     # a new serial: the next state of the index (a changed pin, one more version)
@@ -219,7 +219,7 @@ async def part1(c: Ctx, w: str, rg: str, key: str):
     got = await tm(c, ['seed', 'registry', 'update'])
     has(c, 'registry update: an index that went back (a stale mirror) is refused', 'error[E687]: the head of the index at ' + w + '/idx has the serial 7, and the copy you have is at 8: the index went back in time', got)
     has(c, '... and says how to take it anyway', 'tomato seed registry update fixture --allow-older takes it anyway', got)
-    t.check('registry update: the copy is still at 8', 'fixture (default)  ' + w + '/idx  index at serial 8; 1 key; honors reviewer yanks\ntomato  https://seeds.tomatolang.com/index  no local copy: tomato seed registry update; 0 keys; honors reviewer yanks; built in', await tm(c, ['seed', 'registry', 'list']))
+    t.check('registry update: the copy is still at 8', 'fixture (default)  ' + w + '/idx  index at serial 8; 1 key; honors reviewer yanks\ntomato  https://seeds.tomatolang.com/index  no local copy: tomato seed registry update; 1 key; honors reviewer yanks; built in', await tm(c, ['seed', 'registry', 'list']))
     got = await tm(c, ['seed', 'registry', 'update', '--allow-older'])
     has(c, 'registry update --allow-older takes it, and warns', 'registry fixture: updated serial 8 -> 7 (6 seeds; policy level 0: structural checks only)\nwarning: registry fixture: the serial went back from 8 to 7 (--allow-older)', got)
     # what does not verify is never used: a head changed by a byte, a head signed by another key, a piece that is not the one the head names, a head with no signature
@@ -229,7 +229,7 @@ async def part1(c: Ctx, w: str, rg: str, key: str):
     os.write_text(w + '/idx/head.toml', host.read_text_lossy(w + '/idx/head.toml').replace('serial = 7', 'serial = 9'))
     got = await tm(c, ['seed', 'registry', 'update'])
     has(c, 'verify: a head changed after it was signed is not used', 'error[E687]: the head of the index at ' + w + '/idx is not signed by a key you set for the registry fixture (1 key): it is not used', got)
-    t.check('verify: ... and the copy is as it was', 'fixture (default)  ' + w + '/idx  index at serial 7; 1 key; honors reviewer yanks\ntomato  https://seeds.tomatolang.com/index  no local copy: tomato seed registry update; 0 keys; honors reviewer yanks; built in', await tm(c, ['seed', 'registry', 'list']))
+    t.check('verify: ... and the copy is as it was', 'fixture (default)  ' + w + '/idx  index at serial 7; 1 key; honors reviewer yanks\ntomato  https://seeds.tomatolang.com/index  no local copy: tomato seed registry update; 1 key; honors reviewer yanks; built in', await tm(c, ['seed', 'registry', 'list']))
     serve(w, rg, 'index')
     other = pubof(c, 'other')
     _x = await tm(c, ['seed', 'registry', 'add', 'stranger', w + '/idx', '--key', other])

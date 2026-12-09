@@ -28,14 +28,12 @@ def fail(code: int, text: str):
 # ---------------------------------------------------------------------------------------------------------------------
 # the user's settings
 
-# the registry of this release (design section 9): its address, and the keys its heads are signed with. There is no key yet: the service does not exist, so the
-# default registry cannot be updated until a release puts the key here (docs/registry.md). A [registries.tomato] of the user's replaces it.
+# The registry of this release (design section 9), with its production signing key. A user's [registries.tomato] replaces it.
 const BUILTIN_NAME = 'tomato'
 const BUILTIN_INDEX = 'https://seeds.tomatolang.com/index'
 
 def builtin_keys() -> list[str]:
-    keys: list[str] = []
-    return keys
+    return ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHP4RVNi69xbMByEkb+OJwK8Tpdz2LuCAozZNhe+DAZb']
 
 export class Registry:
     name: str = ''
@@ -266,7 +264,7 @@ def fetch_to(base: str, rel: str, dest: str, limit: int):
 def file_digest(path: str) -> str:
     return sha256_file(path)
 
-# the registry's keys, or the error that says there are none (the built-in registry has none until the service exists)
+# the registry's keys, or the error that says there are none
 def need_keys(r: Registry) -> list[str]:
     if len(r.keys) > 0:
         return r.keys

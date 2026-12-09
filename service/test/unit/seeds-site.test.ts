@@ -37,7 +37,7 @@ describe('server-rendered Seeds website', () => {
   it('browses without signing in and shows the documentation for each version', async () => {
     const { guest } = site();
     const catalog = await (await guest.get('/')).text();
-    expect(catalog).toContain('Tomato Seeds');
+    expect(catalog).toContain('<title>Browse seeds · Tomato Seeds Registry</title>');
     expect(catalog).toContain(EXAMPLE_SEED);
     expect(catalog).toContain('<a class="button secondary" href="/signin">Sign in</a>');
     expect(catalog).toContain('<a class="button" href="/signup">Create account</a>');

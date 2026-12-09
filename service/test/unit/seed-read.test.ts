@@ -140,6 +140,26 @@ describe('rejections, each with its stable code (acceptance 2 and 3)', () => {
     expect(reasonOf(await read(await setup(files([{ path: 'deploy/id.pem', content: `${PEM('OPENSSH PRIVATE KEY')}\nAAAA\n` }]))))).toBe('secret_in_tree');
     expect(reasonOf(await read(await setup(files([{ path: 'notes.txt', content: `${PEM('CERTIFICATE')}\nzzzz\n` }]))))).toBe('recorded'); // a certificate is public
   });
+  it('rejects file and directory aliases that collide when extracted on supported filesystems', async () => {
+    expect(reasonOf(await read(await setup(files([
+      { path: 'café.txt', content: 'a' }, { path: 'cafe\u0301.txt', content: 'b' },
+    ]))))).toBe('bad_tree');
+    expect(reasonOf(await read(await setup(files([
+      { path: 'Library/about.txt', content: 'a' }, { path: 'library/info.txt', content: 'b' },
+    ]))))).toBe('bad_tree');
+    expect(reasonOf(await read(await setup(files([
+      { path: 'notes.txt', content: 'a' }, { path: 'Notes.txt/info.txt', content: 'b' },
+    ]))))).toBe('bad_tree');
+    expect(reasonOf(await read(await setup(files([
+      { path: 'café.txt', content: 'a' }, { path: 'builds/out.txt', content: 'b' }, { path: 'builds/Out.txt', content: 'c' },
+    ]))))).toBe('recorded');
+    expect(reasonOf(await read(await setup(files([
+      { path: 'builds/out.txt', content: 'a' }, { path: 'Builds/info.txt', content: 'b' },
+    ]))))).toBe('bad_tree');
+    expect(reasonOf(await read(await setup(files([
+      { path: 'builds/out.txt', content: 'a' }, { path: 'Builds', content: 'b' },
+    ]))))).toBe('bad_tree');
+  });
   it('a bad module set, a manifest that is too large, a tag that names a tree', async () => {
     expect(reasonOf(await read(await setup([{ path: 'tomato.toml', content: MANIFEST }, { path: 'src/other.tom', content: 'x' }])))).toBe('bad_modules');
     expect(reasonOf(await read(await setup([{ path: 'tomato.toml', content: MANIFEST + '#'.repeat(70_000) }, BASE[1] as FileSpec])))).toBe('manifest_too_large');

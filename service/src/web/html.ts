@@ -41,8 +41,8 @@ export interface PageOptions {
 export function page(nonce: string, title: string, body: string, opts: PageOptions & { url: URL; siteOrigin: string }): Response {
   const html =
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
-    `<title>${esc(title)}</title><style nonce="${nonce}">${ACCOUNT_STYLES}${opts.styles ?? ''}</style></head><body><div class="shell">` +
-    `<header class="masthead"><a class="brand" href="/signin">${TOMATO_MARK}<span>Tomato Seed Registry</span></a></header>` +
+    `<title>${esc(title)} · Tomato Seeds Registry</title><style nonce="${nonce}">${ACCOUNT_STYLES}${opts.styles ?? ''}</style></head><body><div class="shell">` +
+    `<header class="masthead"><a class="brand" href="/signin">${TOMATO_MARK}<span>Tomato Seeds Registry</span></a></header>` +
     `<main><h1>${esc(title)}</h1>${body}</main></div></body></html>`;
   const res = new Response(html, { status: opts.status ?? 200 });
   res.headers.set('content-type', 'text/html; charset=utf-8');

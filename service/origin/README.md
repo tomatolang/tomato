@@ -4,7 +4,7 @@ The origin runs the shared Seeds site, account and publishing API, Git verifier,
 
 ## Prepare the isolated origin
 
-The operator runs these commands as the lingering rootless Podman user on Biggie. Use the reviewed revision of this repo. The connector is the separate `tomato-seeds-tunnel.service`. Keep its ingress denied while preparing the origin. It will forward `seeds.tomatolang.com` to `unix:/data/davis-byre/tomato-seeds/run/origin.sock` with canonical Host and Cloudflare's client IP. The socket belongs to the host Podman user via the container's UID 10001 mapping. The connector runs under that same host identity. Every other origin route requires exactly one well-formed `CF-Connecting-IP`; the socket's private directory enforces which host identities can supply that header.
+The operator runs these commands as the lingering rootless Podman user on Biggie. Use the reviewed revision of this repo. The connector is the separate `tomato-seeds-tunnel.service`. Keep its ingress denied while preparing the origin. It forwards `seeds.tomatolang.com` to `unix:/data/davis-byre/tomato-seeds/run/origin.sock` with the canonical Host, Cloudflare's client IP and the visitor scheme. The socket belongs to the host Podman user via the container's UID 10001 mapping. The connector runs under that same host identity. Routes other than `/healthz` require exactly one well-formed `CF-Connecting-IP` and one `X-Forwarded-Proto` of `http` or `https`. The socket's private directory limits which host identities can supply those headers. The origin redirects visitor HTTP to HTTPS before routing requests.
 
 ```sh
 cd service
@@ -49,7 +49,7 @@ systemctl --user start tomato-seeds.service
 
 The Quadlet starts at `default.target` with no interactive login. Check linger and the user unit in the host's normal service context. The runtime uses a read-only image, no Linux capabilities, 768 MiB of memory, 96 PIDs, and one queued verifier. Biggie delegates memory and PIDs. Nice lowers scheduling priority on the host. Git uses public HTTPS on IPv4, pins a checked DNS result for each hop, and caps concurrent connections and protocol reads. If you introduce a locally routed public-prefix network on Biggie, deny that prefix for the container at the host boundary before reopening ingress.
 
-The signup budget starts at 30 completed accounts per UTC day. The outbox reserves a maximum of 90 Resend calls per UTC day and 2,700 per UTC month, counting all retries and ambiguous sends. Confirm the shared Resend Free account has room for this allocation. Resend may throttle or exhaust its account-wide allowance earlier. Check mailbox delivery and logs during rehearsal. Fixed limits are 512 MiB of SQLite pages and 256 MiB of index objects, with a read-only threshold set in shared storage settings. Keep additional capacity for WAL, backup staging, and the encrypted outbox. Watch for job failures, dead letters, storage warnings, exhausted mail budget, and failed backup units.
+The signup budget starts at 30 completed accounts per UTC day. The outbox reserves a maximum of 90 Resend calls per UTC day and 2,700 per UTC month, counting retries and ambiguous sends. Signup and no-account mail share at most 45 calls daily and 1,350 monthly. No-account notices can use up to 10 of those calls daily and 300 monthly. A local budget refusal defers eligible mail until the applicable UTC reset without charging a send attempt. The outbox erases a message if its link or retention window expires first. Confirm the shared Resend Free account has room for this allocation. Resend may throttle or exhaust its account-wide allowance earlier. Check mailbox delivery and logs during rehearsal. Fixed limits are 512 MiB of SQLite pages and 256 MiB of index objects, with a read-only threshold set in shared storage settings. Keep additional capacity for WAL, backup staging, and the encrypted outbox. Watch for job failures, dead letters, storage warnings, exhausted mail budget, and failed backup units.
 
 ## Smoke and cutover
 
@@ -60,7 +60,8 @@ loginctl show-user "$(id -un)" --property=Linger
 curl --fail --unix-socket "$base/run/origin.sock" \
   -H 'Host: seeds.tomatolang.com' http://localhost/healthz
 curl --fail --unix-socket "$base/run/origin.sock" \
-  -H 'Host: seeds.tomatolang.com' -H 'CF-Connecting-IP: 192.0.2.10' http://localhost/seeds
+  -H 'Host: seeds.tomatolang.com' -H 'CF-Connecting-IP: 192.0.2.10' \
+  -H 'X-Forwarded-Proto: https' http://localhost/seeds
 systemctl --user restart tomato-seeds.service
 curl --retry 10 --retry-connrefused --fail --unix-socket "$base/run/origin.sock" \
   -H 'Host: seeds.tomatolang.com' http://localhost/healthz
@@ -111,11 +112,11 @@ The Mac verified the export and verifier checksums, then independently verified 
 
 ### Public-opening checklist
 
-Keep the full registry restricted to Davis until the [architecture's launch gates](../../docs/seed-registry-architecture.md#20-the-build-plan) are satisfied. The Biggie setup changes where the service runs. The audit, sign-in review and reviewer queues remain launch gates. Items with the same priority can proceed together.
+Keep the full registry restricted to Davis until the applicable [architecture launch gates](../../docs/seed-registry-architecture.md#20-the-build-plan) are satisfied. Items with the same priority can proceed together.
 
 | Priority | Gate and owner | Evidence to record before opening |
 | --- | --- | --- |
-| 1 | **Second-human sign-in review.** Davis chooses and asks through the lead. The reviewer is unassigned. | The second person reads the sign-in code, including changes since the privately reviewed build, and records findings in writing. Use the [sign-in review guide](../docs/REVIEW-SIGNIN.md). |
+| — | **Second-human sign-in review.** Waived for the first public launch. | Davis answered “nobody” when asked who should perform this review on December 8, 2026. The [sign-in review guide](../docs/REVIEW-SIGNIN.md) remains available. |
 | 1 | **Reviewer operations.** Davis is the intended first operator. Keep this gate open through the remaining review work and a private rehearsal. | Demonstrate report intake through resolution and the [stage 8 queues](../../docs/seed-registry-architecture.md#14-the-reviewers-page) on isolated data. Record role restrictions, actions and audit records, owner notification, and the signed publication result of an authorized test yank. |
 | 1 | **Independent whole-service audit.** The lead coordinates an independent auditor after the reviewer surface is ready. | Record the reviewed revision, scope, checks and findings under [§25.3](../../docs/seed-registry-architecture.md#253-the-audit-stage-stage-14-the-last-agent-task). Verify closure of high and critical findings and Davis's written acceptance of remaining findings. Existing defensive reviews and private smoke results are supporting evidence. |
 | 2 | **Privacy and recoverability.** Davis decides retention, reviews the notice and sets the actual effective date with the lead. | Confirm public hosting and mail wording and the support contact. Record the agreed retention and cleanup for Biggie and the off-host copies. Record an encrypted restore drill, ongoing collector verification and recovery ownership. The private restore drill is already recorded below. |
@@ -136,7 +137,7 @@ The offline origin command is `review-role /ops/access-mailbox admin "Initial re
 | Emergency yank and notices | The integration takes a real Git fixture through verification and signed publication. The reviewer asks the owner to yank, then emergency-yanks and closes the report, and later undoes the yank. The next signed head includes the new transparency leaf. The backup verifier independently checks its signature. Notices go through the sealed outbox to an offline mail fixture. |
 | Other operator queues | The origin has moved/conflicting and rejected tags, verification, short names, flagged signups, account search and recovery, poll health, the audit viewer, reserved/disposable lists and admin operational settings. A reviewer can request more evidence. The signed-in applicant can open Request manual verification from Your seeds, read the reviewer's request and update their evidence on the same request. The integration also checks stale decisions, evidence expiry, keeping the first commit, re-arming a rejected tag, granting a short name, an audited address reveal, and an admin setting taking effect on the next request. |
 
-The gate remains open. A separate increment needs the listing-policy draft, publication and effective-date notice rule, and username reservation/release and transfer decisions. This implementation covers same-holder recovery. Admin-only seed takedown still requires Davis's decision. The second-human sign-in review and whole-service audit have their own gates.
+The gate remains open. A separate increment needs the listing-policy draft, publication and effective-date notice rule, and username reservation/release and transfer decisions. This implementation covers same-holder recovery. Admin-only seed takedown still requires Davis's decision. The whole-service audit has a separate gate.
 
 The bounded settings editor covers package caps, selected polling and health settings, per-account hourly notices, evidence retention, short-name hold time and storage protection. Finish the browser editor for approved operational settings from [§17](../../docs/seed-registry-architecture.md#17-settings-what-is-not-promised-d169a), including poll tier windows (`poll_hot_days`, `poll_warm_days`), unreachable transitions (`health_unreachable_days`, `health_unreachable_grace_days`) and ordinary and safety notice ceilings (`notice_global_per_day`, `notice_safety_global_per_day`). Confirm the full operational allowlist and evidence retention with Davis. Origin identity, egress, auth, delivery configuration and compatibility controls stay in operator configuration. Exercise the queues with a real Access-signed browser session on the restricted rehearsal.
 

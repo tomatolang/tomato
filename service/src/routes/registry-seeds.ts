@@ -45,7 +45,7 @@ function source(r: Req, fallbackSubdir = '') {
   const checkedGit = checkReadUrl(git, policy);
   // SSH is only a client pointer. Only the separately validated HTTPS read URL reaches the reader.
   const ssh = r.body.read !== undefined && git.length <= policy.maxChars &&
-    /^ssh:\/\/(?:[A-Za-z0-9_-]+@)?([A-Za-z0-9.-]+)(?::([1-9][0-9]{0,4}))?\/[A-Za-z0-9._~%+/-]+$/.exec(git);
+    /^ssh:\/\/(?:(?!-)[A-Za-z0-9_-]+@)?([A-Za-z0-9.-]+)(?::([1-9][0-9]{0,4}))?\/[A-Za-z0-9._~%+/-]+$/.exec(git);
   if (checkedGit.ok && checkedGit.text !== checkedRead.text) {
     throw apiError('bad_git_url', 'The HTTPS Git and read URLs must name the same repository.', { reason: 'different_read_url' });
   }
@@ -296,5 +296,16 @@ export async function yankVersion(r: Req): Promise<Response> {
 }
 
 export function redactAddresses(text: string): string {
-  return text.replace(/[^\s@<>]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g, '[address removed]');
+  const locals = /[^\s@<>]+/g;
+  const domain = /@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/y;
+  let result = '';
+  let last = 0;
+  for (let local = locals.exec(text); local !== null; local = locals.exec(text)) {
+    domain.lastIndex = locals.lastIndex;
+    if (!domain.test(text)) continue;
+    result += text.slice(last, local.index) + '[address removed]';
+    last = domain.lastIndex;
+    locals.lastIndex = last;
+  }
+  return result + text.slice(last);
 }

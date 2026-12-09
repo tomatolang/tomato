@@ -122,6 +122,61 @@ describe('the outbox (acceptance 9, 18)', () => {
     expect(new Set(messages.map((mail) => mail.idempotencyKey)).size).toBe(2);
   });
 
+  it('defers a local-budget refusal without charging an attempt or changing the provider message', async () => {
+    const h = harness();
+    const b = new Browser(h);
+    const email = uniqueEmail();
+    await b.postForm('/signup', { email, username: uniqueName(), csrf: await b.csrf('/signup') });
+    const svc = await h.svc();
+    const next = svc.now() + 120;
+    const messages: MailMessage[] = [];
+    h.f.deps.mailer = {
+      async send(message, priority) {
+        expect(priority).toBe('signup');
+        messages.push(message);
+        if (svc.now() < next) return { ok: false, retryable: true, reason: 'local_mail_budget', deferredUntil: next };
+        return h.f.mailer.send(message);
+      },
+    };
+    expect((await sendDueMail(svc)).retry).toBe(1);
+    expect(await one("SELECT status, attempts, next_attempt_at FROM outbox_mail ORDER BY id DESC LIMIT 1"))
+      .toEqual({ status: 'queued', attempts: 0, next_attempt_at: next });
+    expect((await sendDueMail(svc)).sent).toBe(0);
+    h.f.clock.advanceSeconds(120);
+    expect((await sendDueMail(svc)).sent).toBe(1);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toEqual(messages[0]);
+  });
+
+  it('erases link mail when the reset is past expiry or a worker misses the link lifetime', async () => {
+    const h = harness();
+    const b = new Browser(h);
+    const svc = await h.svc();
+    const ttl = svc.settings.get('link_ttl_s');
+    for (let n = 0; n < 2; n++) {
+      await b.postForm('/signup', { email: uniqueEmail(), username: uniqueName(), csrf: await b.csrf('/signup') });
+    }
+    const rows = await all<{ id: number }>("SELECT id FROM outbox_mail WHERE template = 'signup_link' ORDER BY id DESC LIMIT 2");
+    await svc.db.prepare("UPDATE outbox_mail SET status = 'sending', attempts = 1, next_attempt_at = ? WHERE id = ?")
+      .bind(svc.now() + ttl, rows[0]!.id).run();
+    let calls = 0;
+    h.f.deps.mailer = {
+      async send() {
+        calls++;
+        return { ok: false, retryable: true, reason: 'local_mail_budget', deferredUntil: svc.now() + ttl };
+      },
+    };
+    expect((await sendDueMail(svc)).dead).toBe(1);
+    h.f.clock.advanceSeconds(ttl);
+    expect((await sendDueMail(svc)).dead).toBe(1);
+    expect(calls).toBe(1);
+    expect(await all("SELECT status, attempts, to_sealed, data_sealed FROM outbox_mail WHERE id IN (?, ?) ORDER BY id", rows[1]!.id, rows[0]!.id))
+      .toEqual([
+        { status: 'dead', attempts: 0, to_sealed: null, data_sealed: null },
+        { status: 'dead', attempts: 1, to_sealed: null, data_sealed: null },
+      ]);
+  });
+
   it('a mail not sent in outbox_retention_days is erased anyway, and finished rows are deleted', async () => {
     const h = harness();
     const b = new Browser(h);

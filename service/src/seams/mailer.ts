@@ -25,10 +25,12 @@ export type MailResult =
       retryable: boolean;
       /** A code word, never the provider's text (it may quote the address). */
       reason: string;
+      /** Earliest retry, in Unix seconds, when a local limit prevented a provider attempt. */
+      deferredUntil?: number;
       /** True when the provider says the ADDRESS cannot receive mail (suppressed, bounced): the account is marked `bounced_at`. */
       addressBounced?: boolean;
     };
 
 export interface Mailer {
-  send(message: MailMessage): Promise<MailResult>;
+  send(message: MailMessage, priority?: 'account' | 'signup' | 'no_account'): Promise<MailResult>;
 }

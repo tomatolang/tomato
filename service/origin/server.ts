@@ -4,6 +4,7 @@ import { isIP } from 'node:net';
 import type { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { ipBucket } from '../src/abuse/rate';
 import { handleFetch } from '../src/app';
 import { productionDeps } from '../src/deps';
 import type { ReviewModel } from '../src/review/evidence';
@@ -18,6 +19,8 @@ import { emptyBucket, LocalObjects } from './objects';
 
 const MAX_BODY = 65_536;
 const MAX_REQUESTS = 48;
+const MAX_VISITOR_REQUESTS = 8;
+const BODY_TIMEOUT_MS = 4_000;
 
 type Bindings = Omit<Env, 'DB' | 'INDEX' | 'BACKUPS' | 'JOBS' | 'DEAD_JOBS'>;
 
@@ -42,28 +45,60 @@ class BadRequest extends Error {
   constructor(readonly status: number) { super('Invalid origin request.'); }
 }
 
-async function requestBody(message: IncomingMessage): Promise<Uint8Array | undefined> {
-  if (Number(message.headers['content-length'] ?? 0) > MAX_BODY) throw new BadRequest(413);
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of message.iterator({ destroyOnReturn: false })) {
-    const data = chunk as Buffer;
-    bytes += data.byteLength;
-    if (bytes > MAX_BODY) throw new BadRequest(413);
-    chunks.push(data);
-  }
-  return bytes ? Buffer.concat(chunks, bytes) : undefined;
+async function requestBody(message: IncomingMessage, signal: AbortSignal): Promise<Uint8Array | undefined> {
+  const length = Number(message.headers['content-length'] ?? 0);
+  if (length > MAX_BODY) throw new BadRequest(413);
+  if (length === 0 && message.headers['transfer-encoding'] === undefined) return undefined;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    const timer = setTimeout(() => refuse(new BadRequest(408)), BODY_TIMEOUT_MS);
+    function cleanup() {
+      clearTimeout(timer);
+      message.off('data', onData).off('end', onEnd).off('error', refuse);
+      signal.removeEventListener('abort', onAbort);
+    }
+    function refuse(error: unknown) {
+      cleanup();
+      message.pause();
+      reject(error);
+    }
+    function onAbort() { refuse(signal.reason); }
+    function onEnd() {
+      cleanup();
+      resolve(bytes ? Buffer.concat(chunks, bytes) : undefined);
+    }
+    function onData(chunk: Buffer) {
+      bytes += chunk.byteLength;
+      if (bytes > MAX_BODY) refuse(new BadRequest(413));
+      else chunks.push(chunk);
+    }
+    message.on('data', onData).once('end', onEnd).once('error', refuse);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
-async function toRequest(message: IncomingMessage, origin: URL, signal: AbortSignal): Promise<Request> {
-  const path = message.url ?? '';
+function visitorKey(message: IncomingMessage): string | undefined {
+  const values = message.headersDistinct['cf-connecting-ip'];
+  if (values === undefined) return undefined;
+  const ip = values[0] ?? '';
+  if (values.length !== 1 || !isIP(ip) || ip.includes('%')) throw new BadRequest(400);
+  return ipBucket(ip);
+}
+
+async function toRequest(message: IncomingMessage, origin: URL, path: string, signal: AbortSignal): Promise<Request> {
   if (message.headersDistinct.host?.length !== 1 || message.headers.host !== origin.host ||
       !path.startsWith('/') || path.startsWith('//') || path.includes('\\')) throw new BadRequest(400);
   const url = new URL(path, origin);
   if (url.origin !== origin.origin) throw new BadRequest(400);
 
-  const ip = message.headersDistinct['cf-connecting-ip'];
-  if (path !== '/healthz' && (ip?.length !== 1 || !isIP(ip[0]!) || ip[0]!.includes('%'))) throw new BadRequest(400);
+  // Cloudflare overwrites this header with the visitor scheme before forwarding to the Tunnel.
+  const schemes = message.headersDistinct['x-forwarded-proto'];
+  if (path !== '/healthz' || schemes !== undefined) {
+    if (schemes?.length !== 1 || (schemes[0] !== 'http' && schemes[0] !== 'https')) throw new BadRequest(400);
+    if (schemes[0] === 'http') url.protocol = 'http:';
+  }
   const headers = new Headers();
   for (const [name, values] of Object.entries(message.headersDistinct)) {
     if (!values || ['connection', 'transfer-encoding', 'expect', 'upgrade', 'proxy-connection'].includes(name)) continue;
@@ -72,7 +107,7 @@ async function toRequest(message: IncomingMessage, origin: URL, signal: AbortSig
   const method = message.method ?? '';
   if (method === 'CONNECT' || method === 'TRACE' || method === 'TRACK') throw new BadRequest(405);
   const input: RequestInit = { method, headers, signal };
-  const body = await requestBody(message);
+  const body = await requestBody(message, signal);
   if (body) {
     if (method === 'GET' || method === 'HEAD') throw new BadRequest(400);
     input.body = body;
@@ -123,16 +158,35 @@ export async function startOrigin(db: DatabaseSync, options: Options) {
     },
   } as ExecutionContext;
   let active = 0;
+  let healthActive = false;
+  const visitors = new Map<string, number>();
   let closing = false;
   const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000, keepAliveTimeout: 4_000, maxHeaderSize: 16_384 },
     (message, output) => {
-      if (closing || active >= MAX_REQUESTS) { writeSimple(output, 503); return; }
-      active++;
+      if (closing) { writeSimple(output, 503); return; }
+      const path = message.url ?? '';
+      let visitor: string | undefined;
+      try { visitor = visitorKey(message); }
+      catch { writeSimple(output, 400); return; }
+      const localHealth = visitor === undefined && path === '/healthz' && message.method === 'GET' &&
+        Number(message.headers['content-length'] ?? 0) === 0 && message.headers['transfer-encoding'] === undefined;
+      if (visitor === undefined && !localHealth) { writeSimple(output, 400); return; }
+      if (localHealth) {
+        if (healthActive) { writeSimple(output, 503); return; }
+        healthActive = true;
+      } else if (visitor !== undefined) {
+        // Reserve one active request for the headerless probe on the private socket.
+        if (active >= MAX_REQUESTS - 1) { writeSimple(output, 503); return; }
+        const count = visitors.get(visitor) ?? 0;
+        if (count >= MAX_VISITOR_REQUESTS) { writeSimple(output, 429); return; }
+        visitors.set(visitor, count + 1);
+        active++;
+      }
       const controller = new AbortController();
       output.once('close', () => controller.abort());
       void (async () => {
         try {
-          const request = await toRequest(message, options.origin, controller.signal);
+          const request = await toRequest(message, options.origin, path, controller.signal);
           const result = await handleFetch(request, env, deps, executionContext);
           await writeResponse(output, result);
         } catch (error) {
@@ -144,7 +198,13 @@ export async function startOrigin(db: DatabaseSync, options: Options) {
             else output.destroy();
           }
         } finally {
-          active--;
+          if (visitor === undefined) healthActive = false;
+          else {
+            active--;
+            const remaining = (visitors.get(visitor) ?? 1) - 1;
+            if (remaining === 0) visitors.delete(visitor);
+            else visitors.set(visitor, remaining);
+          }
         }
       })();
     });

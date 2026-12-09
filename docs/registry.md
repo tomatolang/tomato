@@ -14,11 +14,13 @@ version selection) and the lock and store half in `compiler/src/seeds.tom`. It n
 head's signature) and `git` (to fetch a seed, as the git seeds do). **`tomato run`, `build`, `compile` and `test` never read an index and never use the network** (D117a):
 only `tomato seed add`, `install` and `registry add` and `update` do.
 
-## Built, and what is not
+## Registry features and client coverage
 
-| Built | Not built (the service, stage 5, and the author's commands) |
+Authors create an account and submit a public Git repository through [Tomato Seeds Registry](https://seeds.tomatolang.com/submit). The registry checks version tags and publishes accepted versions in the signed index.
+
+| Built into the client | Outside this client coverage |
 | --- | --- |
-| the signed head and pieces: `registry add`, `update`, `list`; the signature check through `ssh-keygen -Y verify`; the pieces checked against the head's hashes; a serial that does not go back | **the registry service itself**: accounts, sign-in, tokens, the write API, the verifier, the generator, the reviewers' page (design section 9; nothing exists on Cloudflare) |
+| the signed head and pieces: `registry add`, `update`, `list`; the signature check through `ssh-keygen -Y verify`; the pieces checked against the head's hashes; a serial that does not go back | the registry website, account management, publication API, verification jobs and reviewer console |
 | the files of the tree: owners with their pins, seeds, versions, owner yanks, short names, reviewer yanks, the policy level | `tomato seed login`, `logout`, `publish`, `yank`, `unyank`, `request-name`, `endorse`, `score` (they call the service's write API, design section 9.5) |
 | `tomato seed add NAME[@VERSION]` for a **listed** seed (an alias, a short name, `owner/name`), `--registry`, `--allow-yanked`, `--test` | the snapshot tar for mirrors, the offline key, a warning for a head much older than the clock (design section 9.4) |
 | `--unlisted --git URL` for a seed the registry does not list; a bare unlisted `owner/name` refused with one line; a host shortcut names a listed seed by its repository | an explicit form of an unlisted seed in a `# seeds:` header (design section 19, question 15) |
@@ -27,7 +29,7 @@ only `tomato seed add`, `install` and `registry add` and `update` do.
 | `install` (with `--locked` and `--offline`), `verify`, `vendor` and every build for registry seeds | |
 | owner yanks and the reviewers' emergency yanks: `add` skips a yanked version, a named one warns, `honor_reviewer_yanks` | |
 | `update` (`--dry-run`, `--offline`, `--registry`, `--accept-owner-change`), `outdated`, `tree`, `why`, `search`, `info`, the yank warnings for a seed already locked | |
-| a built-in registry `tomato` (`https://seeds.tomatolang.com/index`) with **no key yet**: it cannot be updated until a release puts the registry's key in `builtin_keys()` of `regclient.tom` | |
+| the built-in Tomato Seeds Registry `tomato` (`https://seeds.tomatolang.com/index`) with its pinned Ed25519 key (`SHA256:U6wMepeRg5HDo8DI0amfGtIqh/4Y2r5AoIGcTg05Dq0`) | |
 | the head's `[log]` table and the optional `log` field of a version are **read and ignored** (unknown fields are ignored) | **the transparency log's checks** (D172a, stage 10): the consistency check in `registry update` and `tomato seed verify OWNER/NAME@VERSION` (below); the `[unreachable]` warning; `info --online` |
 
 ## The user's settings (`${TOMATO_HOME:-$HOME/.tomato}/config.toml`)

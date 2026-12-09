@@ -52,11 +52,6 @@ export function identityLinked(db: D1Database, accountId: number, provider: stri
   return db.prepare("INSERT INTO guards (name) SELECT 'credential' WHERE NOT EXISTS (SELECT 1 FROM provider_identities p JOIN accounts a ON a.id = p.account_id WHERE p.account_id = ? AND p.provider = ? AND p.subject = ? AND a.status = 'active')").bind(accountId, provider, subject);
 }
 
-/** The device-login code that was claimed still exists (a recovery deletes the account's device codes). */
-export function deviceCodeClaimed(db: D1Database, deviceHash: string): D1PreparedStatement {
-  return db.prepare("INSERT INTO guards (name) SELECT 'credential' WHERE NOT EXISTS (SELECT 1 FROM device_codes WHERE device_hash = ? AND status = 'used')").bind(deviceHash);
-}
-
 /** The recovery is still pending and its delay is over: it completes once. */
 export function recoveryIsDue(db: D1Database, recoveryId: number, now: number): D1PreparedStatement {
   return db.prepare("INSERT INTO guards (name) SELECT 'recovery' WHERE NOT EXISTS (SELECT 1 FROM recoveries WHERE id = ? AND effective_at <= ? AND (new_hash IS NULL OR confirmed_at IS NOT NULL))").bind(recoveryId, now);

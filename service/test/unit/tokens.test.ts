@@ -175,18 +175,21 @@ describe('device login end to end (acceptance 6)', () => {
     expect(await one("SELECT label FROM api_tokens WHERE prefix = ?", token.slice(0, 12))).toEqual({ label: 'laptop' });
   });
 
-  it('denied: access_denied; expired: expired_token; a wrong code approves nothing', async () => {
+  it('refuses wrong or expired codes and requires a fresh sign-in to approve an open code', async () => {
     const h = harness();
     const { b: person } = await signUp(h);
     const cli = new FakeCli(new Browser(h));
     const a = await cli.start(['yank']);
     expect((await approve(person, a.user_code, 'deny')).status).toBe(200);
     expect(await cli.poll(a.device_code)).toMatchObject({ body: { error: 'access_denied' } });
+    const wrong = await person.postForm('/device', { csrf: person.cookie('__Host-csrf')!, code: 'BBBBBBBB', decision: 'approve' });
+    expect(wrong.status).toBe(400);
     const b = await cli.start(['yank']);
     h.f.clock.advanceSeconds(601);
     expect(await cli.poll(b.device_code)).toMatchObject({ body: { error: 'expired_token' } });
-    const wrong = await person.postForm('/device', { csrf: person.cookie('__Host-csrf')!, code: 'BBBBBBBB', decision: 'approve' });
-    expect(wrong.status).toBe(400);
+    const open = await cli.start(['yank']);
+    expect((await approve(person, open.user_code, 'approve')).status).toBe(403);
+    expect(await cli.poll(open.device_code)).toMatchObject({ body: { error: 'authorization_pending' } });
     expect(await cli.poll('x'.repeat(43))).toMatchObject({ body: { error: 'expired_token' } });
   });
 
