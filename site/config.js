@@ -1,1 +1,1 @@
-window.TOMATO_VERSION = "0.51";
+window.TOMATO_VERSION = "1.0.0";

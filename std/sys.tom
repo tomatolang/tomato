@@ -714,4 +714,4 @@ export def arch() -> str:
 # The version of Tomato, the same text as `tomato version`. tests/run.sh (t_sys_version) checks the literal below against the VERSION file,
 # and the release script's bump step writes it (dev/release.tom).
 export def version() -> str:
-    return '0.51'
+    return '1.0.0'
