@@ -80,6 +80,11 @@ async def native_wasm_sockets(r: Run, t: Test):
     found = lines_with(got[0] + got[1], 'no ', True)
     t.check('wasm sockets raise SocketError', 'no sockets: True E446\nno listening: E446\nno udp: E446\nno lookup: E446', '\n'.join(found))
 
+async def native_wasm_sqlite3(r: Run, t: Test):
+    got = await tjsc(r, t, ['site/wasm', 'run', 'tests/programs/sqlite3_browser.tom'])
+    t.check('wasm SQLite raises SqliteError', 'E710 14 SQLite is only available on native builds', got[0].rstrip('\n'))
+    t.check('wasm SQLite error was caught', '~rc 0', '\n'.join(lines_with(got[1], '~rc', True)))
+
 # the website repl wraps what you type in a program (wrapMain): a piece with only an import must still be checked, not fail with "no @main"
 async def native_wasm_repl_import(r: Run, t: Test):
     wrapped = await jsc_script(r, t, ['tests/repl_wrap.js', '--', 'from itertools import progres_bar'])
@@ -281,7 +286,7 @@ def replace_first(text: str, old: str, new: str) -> str:
 
 # the tests (t_NAME) that this module has
 export def names() -> list[str]:
-    return ['t_wasm_program', 't_wasm_neg', 't_wasm_rt', 't_wasm_config', 't_wasm_unstable', 't_wasm_browser', 't_wasm_sockets', 't_wasm_repl_import', 't_wasm_test_entry', 't_wasm_seeds_line', 't_wasm_play_repl', 't_wasm_sections', 't_wasm_missing', 't_wasm_rebuild']
+    return ['t_wasm_program', 't_wasm_neg', 't_wasm_rt', 't_wasm_config', 't_wasm_unstable', 't_wasm_browser', 't_wasm_sockets', 't_wasm_sqlite3', 't_wasm_repl_import', 't_wasm_test_entry', 't_wasm_seeds_line', 't_wasm_play_repl', 't_wasm_sections', 't_wasm_missing', 't_wasm_rebuild']
 
 export async def run(r: Run, t: Test, rt_o: str) -> bool:
     if t.func == 't_wasm_program':
@@ -298,6 +303,8 @@ export async def run(r: Run, t: Test, rt_o: str) -> bool:
         await native_wasm_browser(r, t)
     elif t.func == 't_wasm_sockets':
         await native_wasm_sockets(r, t)
+    elif t.func == 't_wasm_sqlite3':
+        await native_wasm_sqlite3(r, t)
     elif t.func == 't_wasm_repl_import':
         await native_wasm_repl_import(r, t)
     elif t.func == 't_wasm_test_entry':

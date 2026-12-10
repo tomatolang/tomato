@@ -10,7 +10,7 @@ from tests_cli import tom, head
 
 # the tests (t_NAME) that this module has
 export def names() -> list[str]:
-    return ['t_fd_wait', 't_tty_slots', 't_socket_many', 't_socket_lookup_async', 't_input_concurrent', 't_input_timer', 't_input_fair', 't_sleep_clock', 't_pkg_scripts', 't_release_versions', 't_release_resume', 't_release_build', 't_benchmark', 't_requests', 't_release_pkg']
+    return ['t_fd_wait', 't_tty_slots', 't_socket_many', 't_socket_lookup_async', 't_sqlite3', 't_sqlite3_detach', 't_input_concurrent', 't_input_timer', 't_input_fair', 't_sleep_clock', 't_pkg_scripts', 't_release_versions', 't_release_resume', 't_release_build', 't_benchmark', 't_requests', 't_release_pkg']
 
 export async def run(r: Run, t: Test, rt_o: str) -> bool:
     if t.func == 't_fd_wait':
@@ -21,6 +21,10 @@ export async def run(r: Run, t: Test, rt_o: str) -> bool:
         await socket_many(r, t, rt_o)
     elif t.func == 't_socket_lookup_async':
         await socket_lookup_async(r, t, rt_o)
+    elif t.func == 't_sqlite3':
+        await sqlite3_test(r, t, rt_o)
+    elif t.func == 't_sqlite3_detach':
+        await sqlite3_detach(r, t, rt_o)
     elif t.func == 't_input_concurrent':
         await input_concurrent(r, t, rt_o)
     elif t.func == 't_input_timer':
@@ -91,6 +95,34 @@ async def socket_lookup_async(r: Run, t: Test, rt_o: str):
         return
     _rc = await host.redirect([t.work + '/p'], t.work + '/o', r.root, None, r.cpu_of(t))
     t.check('slow lookup leaves timers and cancellation running', 'timer ran: True\nlookup cancelled\nnext lookup: 127.0.0.1', host.read_text_lossy(t.work + '/o'))
+
+async def sqlite3_test(r: Run, t: Test, rt_o: str):
+    why = await build_i(r, t, 'tests/programs/sqlite3_driver.tom', rt_o)
+    if why != '':
+        t.bad('SQLite builds', why)
+        return
+    result = await host.run([t.work + '/i', t.work + '/db.sqlite3'], r.root, None, r.cpu_of(t))
+    if result.status != 0:
+        t.bad('SQLite bindings, cancellation and leases', result.stdout + result.stderr)
+        return
+    t.check('SQLite bindings, cancellation and leases', 'typed binds and rows\nvalidation precedes side effects and cached SQL errors stay typed\nrunning cancellation, timer and rollback\nqueued cancellation preserves earlier operation\npool timeout, cancellation and close\nbusy timeout reads and updates match lock waits\nsaturated transactions make progress with independent lock timeouts\ncancelled explicit and implicit commits leave no rows on disk\nclose releases exclusive locks with all regular workers occupied', result.stdout.rstrip('\n'))
+
+async def sqlite3_detach(r: Run, t: Test, rt_o: str):
+    ll = t.work + '/i.ll'
+    res = await compile_ir(r, t, ['tests/programs/sqlite3_detach.tom', 'main', 'std/'], ll)
+    if res.status != 0:
+        t.bad('SQLite cancellation fixture compiles', res.stderr)
+        return
+    p = t.work + '/p'
+    c = await host.run(['clang', '-O1', '-w', '-o', p, ll, rt_o, 'tests/sqlite3_step_gate.c', '-Wl,--wrap=dlsym', '-pthread', '-lm', '-ldl'], r.root, None, r.cpu_of(t))
+    if c.status != 0:
+        t.bad('SQLite cancellation fixture links', c.stderr)
+        return
+    result = await host.run([p], r.root, None, r.cpu_of(t))
+    if result.status != 0:
+        t.bad('SQLite cancellation detaches before C returns', result.stderr)
+        return
+    t.check('SQLite cancellation detaches before C returns', 'cancelled while SQLite was still blocked', result.stdout.rstrip('\n'))
 
 # compiles a program of tests/ and links it with the runtime into work/i; the reason when it does not
 async def build_i(r: Run, t: Test, source: str, rt_o: str) -> str:

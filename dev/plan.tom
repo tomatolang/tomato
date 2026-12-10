@@ -211,6 +211,10 @@ export def build(fast: bool) -> Plan:
     p.reg('t', 'rest', ['t_socket_many'])
     if sysname == 'Linux':
         p.reg('t', 'rest', ['t_socket_lookup_async'])
+    p.section('== SQLite blocking jobs and connection leases ==')
+    p.reg('t', 'rest', ['t_sqlite3'])
+    if sysname == 'Linux':
+        p.reg('t', 'rest', ['t_sqlite3_detach'])
     p.reg('t', 'rest', ['t_sha256_file_speed'])
     p.section('== requests (tests/http_server.c is a local server: no internet needed) ==')
     for part in ['1', '2', '3', '4']:
@@ -225,6 +229,7 @@ export def build(fast: bool) -> Plan:
         p.reg('t', 'free', ['t_wasm_browser'])
         p.reg('t', 'free', ['t_wasm_unstable'])
         p.reg('t', 'free', ['t_wasm_sockets'])
+        p.reg('t', 'free', ['t_wasm_sqlite3'])
         p.wasm_neg(['foreign_runtime_decl', 'belongs to the runtime and cannot be used here'])
         p.wasm_neg(['type_mismatch', "cannot use '+' with int and str"])
         p.wasm_neg(['shadow_type_function', "'str' is the name of a built-in type, so it cannot be defined here"])

@@ -1,0 +1,338 @@
+import asyncio
+import sqlite3
+from sqlite3 import Connection, Pool  # allow: unstable
+from value import Value, Int, Float, Str, Bin, Null, Bool
+
+async def types(conn: Connection):
+    await conn.execute('create table sample (id integer primary key, text unique, data, real, flag, missing)')
+    row: list[Value] = [Int(9223372036854775807), Str('µ' + chr(0) + 'x'), Bin(b'\x00\xff'), Float(1.5), Bool(True), Null()]
+    ch = await conn.execute_many('insert into sample values (?, ?, ?, ?, ?, ?)', [row])
+    assert ch.count == 1 and ch.last_id == 9223372036854775807
+    rows = await conn.query('select * from sample')
+    assert rows.columns == ['id', 'text', 'data', 'real', 'flag', 'missing']
+    result = rows.rows[0]
+    assert result[0].as_int() == 9223372036854775807
+    assert result[1].as_str() == 'µ' + chr(0) + 'x'
+    assert result[2].as_bytes() == b'\x00\xff'
+    assert result[3].as_float() == 1.5
+    assert result[4].as_int() == 1
+    assert result[5].is_null()
+    empty = await conn.query('select * from sample where 0')
+    assert empty.columns == rows.columns and len(empty.rows) == 0
+    try:
+        await conn.execute('insert into sample (text) values (?)', [row[1]])
+        assert False
+    catch sqlite3.ConstraintError as e:
+        assert e.kind == 'unique' and e.code == 2067 and e.sql.startswith('insert')
+    try:
+        await conn.query('select ?')
+        assert False
+    catch sqlite3.SqlError as e:
+        assert e.code == 25
+    try:
+        await conn.query('select 1; select 2')
+        assert False
+    catch sqlite3.SqlError:
+        pass
+    print('typed binds and rows')
+
+async def validation(conn: Connection):
+    bindings: list[list[Value]] = [[], [Int(1)]]
+    for params in bindings:
+        try:
+            sql = 'PRAGMA foreign_keys=OFF; SELECT 1' if len(params) == 0 else 'PRAGMA foreign_keys=OFF'
+            await conn.execute(sql, params)
+            assert False
+        catch sqlite3.SqlError:
+            pass
+        assert (await conn.query('PRAGMA foreign_keys')).rows[0][0].as_int() == 1
+    assert (await conn.execute_many('PRAGMA foreign_keys=OFF', [])).count == 0
+    assert (await conn.query('PRAGMA foreign_keys')).rows[0][0].as_int() == 1
+    await conn.execute('CREATE TABLE parent (v INTEGER PRIMARY KEY)')
+    await conn.execute('CREATE TABLE child (v REFERENCES parent(v))')
+    for sql in ['PRAGMA foreign_keys=OFF junk', "PRAGMA /* comment */ 'main'.'foreign_keys'(OFF) junk"]:
+        try:
+            await conn.execute(sql)
+            assert False
+        catch sqlite3.SqlError:
+            pass
+        assert (await conn.query('PRAGMA foreign_keys')).rows[0][0].as_int() == 1
+        try:
+            await conn.execute('INSERT INTO child VALUES (1)')
+            assert False
+        catch sqlite3.ConstraintError as e:
+            assert e.kind == 'foreign_key'
+    assert (await conn.query("SELECT ';' AS semi; -- comment")).rows[0][0].as_str() == ';'
+    await conn.execute('CREATE TABLE obsolete (v)')
+    await conn.query('SELECT v FROM obsolete')
+    await conn.execute('DROP TABLE obsolete')
+    for sql in ['SELECT v FROM obsolete', 'SELECT * FROM obsolete']:
+        try:
+            await conn.query(sql)
+            assert False
+        catch sqlite3.SqlError as e:
+            assert e.code == 1
+    print('validation precedes side effects and cached SQL errors stay typed')
+
+async def cancel_statement(pool: Pool):
+    conn = await pool.writer()
+    try:
+        await conn.begin()
+        assert conn.in_transaction()
+        await conn.execute('insert into sample (text) values (?)', [Str('rolled back')])
+        slow = start conn.query('with recursive n(x) as (values(0) union all select x+1 from n where x < 20000000) select sum(x) from n')  # allow: unstable
+        await sleep(0.025)
+        assert not slow.done()
+        # Another connection can finish while the writer is busy. WAL hides uncommitted rows.
+        reader = await pool.reader()
+        try:
+            r = await reader.query('select count(*) from sample')
+            assert r.rows[0][0].as_int() == 1
+        finally:
+            reader.close()
+        slow.cancel()
+        try:
+            await slow
+            assert False
+        catch CancelledError:
+            if conn.in_transaction():
+                await conn.rollback()
+            assert not conn.in_transaction()
+    finally:
+        conn.close()
+    next = await pool.writer()
+    try:
+        assert not next.in_transaction()
+        r = await next.query('select count(*) from sample')
+        assert r.rows[0][0].as_int() == 1 and not next.in_transaction()
+        await next.execute('insert into sample (text) values (?)', [Str('next lease')])
+    finally:
+        next.close()
+    print('running cancellation, timer and rollback')
+
+async def cancel_queued(pool: Pool, path: str):
+    blocker = await sqlite3.connect(path)  # allow: unstable
+    conn = await pool.writer()
+    try:
+        await blocker.begin()
+        running = start conn.execute('insert into sample (text) values (?)', [Str('first')])  # allow: unstable
+        await sleep(0.01)
+        assert not running.done()
+        queued = start conn.execute('insert into sample (text) values (?)', [Str('skipped')])  # allow: unstable
+        await sleep(0.01)
+        queued.cancel()
+        try:
+            await queued
+            assert False
+        catch CancelledError:
+            pass
+        assert not running.done()
+        await blocker.rollback()
+        assert (await running).count == 1
+        r = await conn.query("select text from sample where text in ('first', 'skipped')")
+        assert len(r.rows) == 1 and r.rows[0][0].as_str() == 'first'
+    finally:
+        conn.close()
+        blocker.close()
+    print('queued cancellation preserves earlier operation')
+
+async def close_pool(path: str):
+    pool = await sqlite3.connect_pool(path, readers=0, busy_timeout=0.025)  # allow: unstable
+    conn = await pool.writer()
+    waiting = start pool.writer()  # allow: unstable
+    try:
+        await waiting
+        assert False
+    catch sqlite3.BusyError:
+        pass
+    cancelled = start pool.writer()  # allow: unstable
+    await sleep(0.0)
+    cancelled.cancel()
+    try:
+        await cancelled
+        assert False
+    catch CancelledError:
+        pass
+    conn.close()
+    held = await pool.writer()
+    waiter = start pool.writer()  # allow: unstable
+    closing = start pool.close()  # allow: unstable
+    await sleep(0.0)
+    closing.cancel()
+    try:
+        await closing
+        assert False
+    catch CancelledError:
+        pass
+    try:
+        await waiter
+        assert False
+    catch sqlite3.ClosedError:
+        pass
+    held.close()
+    await pool.close()
+    print('pool timeout, cancellation and close')
+
+async def read_locked(conn: Connection) -> int:
+    try:
+        return (await conn.query('SELECT count(*) FROM content')).rows[0][0].as_int()
+    finally:
+        conn.close()
+
+async def write_waiting_for_reader(writer: Connection, explicit: bool):
+    if explicit:
+        await writer.commit()
+    else:
+        await writer.execute('INSERT INTO content VALUES (1)')
+
+async def cancel_blocked_commit(path: str, explicit: bool):
+    writer = await sqlite3.connect(path, wal=False, busy_timeout=2.0)  # allow: unstable
+    reader = await sqlite3.connect(path, wal=False)  # allow: unstable
+    try:
+        await writer.execute('CREATE TABLE content (v)')
+        await reader.begin(write=False)
+        await reader.query('SELECT * FROM content')
+        if explicit:
+            await writer.begin()
+            await writer.execute('INSERT INTO content VALUES (1)')
+        blocked = start write_waiting_for_reader(writer, explicit)  # allow: unstable
+        await sleep(0.05)
+        assert not blocked.done()
+        blocked.cancel()
+        try:
+            await blocked
+            assert False
+        catch CancelledError:
+            pass
+        await reader.rollback()
+        # Wait for the cancelled job and its cleanup before checking the file from a fresh handle.
+        await writer.query('SELECT 1')
+        fresh = await sqlite3.connect(path, wal=False)  # allow: unstable
+        try:
+            assert (await fresh.query('SELECT count(*) FROM content')).rows[0][0].as_int() == 0
+        finally:
+            fresh.close()
+    finally:
+        reader.close()
+        writer.close()
+
+async def exclusive_close(path: str):
+    pool = await sqlite3.connect_pool(path, readers=4, wal=False, busy_timeout=0.7)  # allow: unstable
+    owner = await sqlite3.connect(path, wal=False)  # allow: unstable
+    try:
+        await owner.execute('PRAGMA locking_mode=EXCLUSIVE')
+        await owner.execute('CREATE TABLE content (v)')
+        assert not owner.in_transaction()
+        reads: list[task[int]] = []
+        for i in range(4):
+            reader = await pool.reader()
+            reads.append(start read_locked(reader))  # allow: unstable
+        await sleep(0.05)
+        for reading in reads:
+            assert not reading.done()
+        owner.close()
+        for reading in reads:
+            assert await reading == 0
+    finally:
+        owner.close()
+        await pool.close()
+    print('close releases exclusive locks with all regular workers occupied')
+
+async def check_busy_timeout(path: str):
+    conn = await sqlite3.connect(path, wal=False, busy_timeout=1.25)  # allow: unstable
+    blocker = await sqlite3.connect(path, wal=False)  # allow: unstable
+    try:
+        await conn.execute('CREATE TABLE content (v)')
+        assert (await conn.query('PRAGMA busy_timeout')).rows[0][0].as_int() == 1250
+        await conn.execute('PRAGMA main.busy_timeout(0)')
+        assert (await conn.query('PRAGMA busy_timeout')).rows[0][0].as_int() == 0
+        await blocker.begin()
+        immediate = start conn.execute('INSERT INTO content VALUES (1)')  # allow: unstable
+        try:
+            await asyncio.wait_for(immediate, 0.3)
+            assert False
+        catch sqlite3.BusyError:
+            pass
+        await blocker.rollback()
+        await conn.execute('PRAGMA busy_timeout=1250')
+        assert (await conn.query('SELECT timeout FROM pragma_busy_timeout')).rows[0][0].as_int() == 1250
+        await blocker.begin()
+        waiting = start conn.execute('INSERT INTO content VALUES (2)')  # allow: unstable
+        await sleep(0.05)
+        assert not waiting.done()
+        await blocker.rollback()
+        assert (await waiting).count == 1
+    finally:
+        blocker.close()
+        conn.close()
+    print('busy timeout reads and updates match lock waits')
+
+async def saturated_pool(path: str):
+    pool = await sqlite3.connect_pool(path, readers=4, wal=False, busy_timeout=1.0)  # allow: unstable
+    other_writer = await sqlite3.connect(path + '.other', wal=False, busy_timeout=3.0)  # allow: unstable
+    other_reader = await sqlite3.connect(path + '.other', wal=False)  # allow: unstable
+    try:
+        await other_writer.execute('CREATE TABLE content (v)')
+        await other_reader.begin(write=False)
+        await other_reader.query('SELECT * FROM content')
+        await other_writer.begin()
+        await other_writer.execute('INSERT INTO content VALUES (1)')
+        writer = await pool.writer()
+        try:
+            await writer.execute('CREATE TABLE content (v)')
+            await writer.execute('BEGIN EXCLUSIVE')
+            await writer.execute('INSERT INTO content VALUES (1)')
+            reads: list[task[int]] = []
+            for i in range(4):
+                reader = await pool.reader()
+                reads.append(start read_locked(reader))  # allow: unstable
+            await sleep(0.05)
+            for reading in reads:
+                assert not reading.done()
+            delayed = start other_writer.commit()  # allow: unstable
+            await sleep(0.05)
+            assert not delayed.done()
+            await writer.execute('INSERT INTO content VALUES (2)')
+            await writer.commit()
+            for reading in reads:
+                assert await reading == 2
+            assert not delayed.done()
+            await other_reader.commit()
+            await delayed
+        finally:
+            writer.close()
+    finally:
+        other_reader.close()
+        other_writer.close()
+        await pool.close()
+    print('saturated transactions make progress with independent lock timeouts')
+
+@main
+async def main(path: str):
+    pool = await sqlite3.connect_pool(path, readers=2)  # allow: unstable
+    try:
+        conn = await pool.writer()
+        try:
+            await types(conn)
+            await validation(conn)
+        finally:
+            conn.close()
+        await cancel_statement(pool)
+        await cancel_queued(pool, path)
+        reader = await pool.reader()
+        try:
+            await reader.execute('delete from sample')
+            assert False
+        catch sqlite3.SqliteError as e:  # allow: unstable
+            assert e.code % 256 == 8
+        finally:
+            reader.close()
+    finally:
+        await pool.close()
+    await close_pool(path)
+    await check_busy_timeout(path + '.timeout')
+    await saturated_pool(path + '.rollback')
+    await cancel_blocked_commit(path + '.explicit', True)
+    await cancel_blocked_commit(path + '.implicit', False)
+    print('cancelled explicit and implicit commits leave no rows on disk')
+    await exclusive_close(path + '.exclusive')

@@ -1,0 +1,436 @@
+# Native asynchronous SQLite. Queries and bindings are copied before a blocking worker receives them.
+# See docs/database-design.md for the provisional API and transaction/lease rules (U9).
+import asyncio
+import struct
+import utf8
+from value import Value, Int, Float, Str, Bin, Null, Bool
+
+!tomato_platform() -> str
+!tomato_sql_open(path: str, flags: int, timeout_ms: int, options: str) -> int
+!tomato_sql_statement(connection: int, kind: int, sql: str, params: bytes) -> int
+!tomato_sql_cleanup(connection: int, close_it: int, wait: int) -> int
+!tomato_sql_submit(job: int) -> int
+!tomato_sql_release(job: int, received: int)
+!tomato_sql_code(job: int) -> int
+!tomato_sql_preparing(job: int) -> int
+!tomato_sql_error(job: int) -> str
+!tomato_sql_result(job: int) -> bytes
+!tomato_sql_connection(job: int) -> int
+!tomato_sql_transaction(connection: int) -> int
+
+export class SqliteError(IOError):
+    const code: int
+    const sql: str
+
+    @init
+    def make_sqlite_error(self, message: str, code: int, sql: str, id: str = ''):
+        IOError.make_io(self, message, id)
+        self.code = code
+        self.sql = sql
+
+export class BusyError(SqliteError):
+    pass
+
+export class ConstraintError(SqliteError):
+    const kind: str
+    const detail: str
+
+    @init
+    def make_constraint(self, message: str, code: int, sql: str, kind: str, id: str = ''):
+        SqliteError.make_sqlite_error(self, message, code, sql, id)
+        self.kind = kind
+        self.detail = message
+
+export class SqlError(SqliteError):
+    pass
+
+export class ClosedError(SqliteError):
+    pass
+
+export class Rows:
+    const columns: list[str]
+    const rows: list[list[Value]]
+
+    @init
+    def make(self, columns: list[str], rows: list[list[Value]]):
+        self.columns = columns
+        self.rows = rows
+
+export class Changes:
+    const count: int
+    const last_id: int
+
+    @init
+    def make(self, count: int, last_id: int):
+        self.count = count
+        self.last_id = last_id
+
+# The job waits through the runtime's internal fd-wait lowering. Mode 3 selects the completion queue.
+async def _wait(job: int):
+    token = !tomato_sql_submit(job)
+    if token != 0:
+        await _fd_wait(token, 3)
+
+def _constraint(code: int) -> str:
+    if code == 2067:
+        return 'unique'
+    if code == 1555:
+        return 'primary_key'
+    if code == 787:
+        return 'foreign_key'
+    if code == 1299:
+        return 'not_null'
+    if code == 275:
+        return 'check'
+    return 'other'
+
+def _check(job: int, sql: str):
+    code = !tomato_sql_code(job)
+    if code == 0:
+        return
+    message = !tomato_sql_error(job)
+    primary = code % 256
+    if primary == 5 or primary == 6:
+        raise BusyError(message, code, sql, 'E711')
+    if primary == 19:
+        raise ConstraintError(message, code, sql, _constraint(code), 'E712')
+    if primary == 25 or !tomato_sql_preparing(job) != 0:
+        raise SqlError(message, code, sql, 'E713')
+    raise SqliteError(message, code, sql, 'E710')
+
+# SQLite's value tags and the big-endian wire format shared with the C driver.
+def _write_param(p: struct.Packer, value: Value):
+    if value is Null:
+        p.u8(5)
+    elif value is Int:
+        p.u8(1)
+        p.i64(value.as_int())
+    elif value is Bool:
+        p.u8(1)
+        p.i64(1 if value.as_bool() else 0)
+    elif value is Float:
+        if value.special != '' or abs(value.v) > 1.7976931348623157e308:
+            raise OverflowError('the SQLite parameter is outside the 64-bit float range', 'E504')
+        p.u8(2)
+        p.f64(value.v)
+    elif value is Str:
+        data = utf8.encode(value.as_str())
+        p.u8(3)
+        p.u32(len(data))
+        p.raw(data)
+    elif value is Bin:
+        data = value.as_bytes()
+        p.u8(4)
+        p.u32(len(data))
+        p.raw(data)
+    else:
+        raise ValueError(f'SQLite cannot bind a value of kind {value.kind()}', 'E715')
+
+def _pack(rows: list[list[Value]]) -> bytes:
+    p = struct.Packer()
+    p.u32(len(rows))
+    for row in rows:
+        p.u32(len(row))
+        for value in row:
+            _write_param(p, value)
+    return p.bytes()
+
+def _read_value(r: struct.Reader) -> Value:
+    kind = r.read_u8()
+    if kind == 1:
+        return Int(r.read_i64())
+    if kind == 2:
+        bits = r.read_raw(8)
+        word = struct.int_from_bytes(bits)
+        if word == 9218868437227405312:
+            return Float(0.0, 'inf')
+        if word == 18442240474082181120:
+            return Float(0.0, '-inf')
+        return Float(struct.Reader(bits).read_f64())
+    if kind == 3:
+        return Str(utf8.decode(r.read_raw(r.read_u32()), 'replace'))
+    if kind == 4:
+        return Bin(r.read_raw(r.read_u32()))
+    return Null()
+
+def _read_rows(data: bytes) -> Rows:
+    r = struct.Reader(data)
+    n = r.read_u32()
+    columns: list[str] = []
+    for i in range(n):
+        columns.append(utf8.decode(r.read_raw(r.read_u32()), 'replace'))
+    rows: list[list[Value]] = []
+    while r.remaining() > 0:
+        row: list[Value] = []
+        for i in range(n):
+            row.append(_read_value(r))
+        rows.append(row)
+    return Rows(columns, rows)
+
+class _Borrow:
+    const ticket: int
+    const ready: asyncio.Event = asyncio.Event()
+    handle: int = 0
+
+    @init
+    def make(self, ticket: int):
+        self.ticket = ticket
+
+class _LeaseLine:
+    idle: list[int] = []
+    private waiting: list[_Borrow] = []
+    private next_ticket: int = 0
+    private sealed: bool = False
+    const returned: asyncio.Event
+
+    @init
+    def make(self, returned: asyncio.Event):
+        self.returned = returned
+
+    def give(self, handle: int):
+        if not self.sealed and len(self.waiting) > 0:
+            waiter = self.waiting.pop(0)
+            waiter.handle = handle
+            waiter.ready.set()
+        else:
+            self.idle.append(handle)
+            self.returned.set()
+
+    def seal(self):
+        self.sealed = True
+        for waiter in self.waiting:
+            waiter.ready.set()
+        self.waiting = []
+
+    async def take(self, timeout: float) -> int:
+        if self.sealed:
+            raise ClosedError('the SQLite pool is closed', 21, '', 'E714')
+        if len(self.idle) > 0:
+            return self.idle.pop(0)
+        if timeout <= 0.0:
+            raise BusyError('no SQLite connection was available', 5, '', 'E711')
+        waiter = _Borrow(self.next_ticket)
+        self.next_ticket += 1
+        self.waiting.append(waiter)
+        wait = start waiter.ready.wait()  # allow: unstable
+        try:
+            await asyncio.wait_for(wait, timeout)
+            if self.sealed:
+                raise ClosedError('the SQLite pool is closed', 21, '', 'E714')
+            handle = waiter.handle
+            waiter.handle = 0
+            return handle
+        catch TimeoutError:
+            raise BusyError('no SQLite connection was available before busy_timeout', 5, '', 'E711')
+        finally:
+            wait.cancel()
+            for i in range(len(self.waiting)):
+                if self.waiting[i].ticket == waiter.ticket:
+                    self.waiting.pop(i)
+                    break
+            if waiter.handle != 0:
+                self.give(waiter.handle)
+
+class _Lease:
+    handle: int
+    const line: _LeaseLine | None
+
+    @init
+    def make(self, handle: int, line: _LeaseLine | None = None):
+        self.handle = handle
+        self.line = line
+
+export class Connection:
+    private lease: _Lease | None
+
+    @init
+    def make(self, lease: _Lease | None = None):
+        self.lease = lease
+
+    def private handle(self) -> int:
+        lease = self.lease
+        if lease is None or lease.handle == 0:
+            raise ClosedError('the SQLite connection is closed', 21, '', 'E714')
+        return lease.handle
+
+    async def private run(self, kind: int, sql: str, rows: list[list[Value]]) -> bytes:
+        handle = self.handle()
+        if chr(0) in sql:
+            raise SqlError('the statement contains a zero character', 1, sql, 'E713')
+        job = !tomato_sql_statement(handle, kind, sql, _pack(rows))
+        received = 0
+        try:
+            await _wait(job)
+            received = 1
+            _check(job, sql)
+            return !tomato_sql_result(job)
+        finally:
+            !tomato_sql_release(job, received)
+
+    async def query(self, sql: str, params: list[Value] = []) -> Rows:
+        return _read_rows(await self.run(1, sql, [params]))
+
+    async def execute(self, sql: str, params: list[Value] = []) -> Changes:
+        r = struct.Reader(await self.run(2, sql, [params]))
+        return Changes(r.read_u64(), r.read_i64())
+
+    async def execute_many(self, sql: str, rows: list[list[Value]]) -> Changes:
+        r = struct.Reader(await self.run(3, sql, rows))
+        return Changes(r.read_u64(), r.read_i64())
+
+    async def begin(self, write: bool = True):
+        await self.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
+
+    async def commit(self):
+        await self.execute('COMMIT')
+
+    async def rollback(self):
+        await self.execute('ROLLBACK')
+
+    def in_transaction(self) -> bool:
+        return !tomato_sql_transaction(self.handle()) != 0
+
+    def close(self):
+        lease = self.lease
+        if lease is None or lease.handle == 0:
+            return
+        handle = lease.handle
+        lease.handle = 0
+        line = lease.line
+        if line is None:
+            !tomato_sql_cleanup(handle, 1, 0)
+        else:
+            # A new lease can queue work immediately. The connection runs rollback before that work.
+            !tomato_sql_cleanup(handle, 0, 0)
+            line.give(handle)
+
+class _PoolState:
+    const writer: _LeaseLine
+    const reader: _LeaseLine
+    const size: int
+    const timeout: float
+    const returned: asyncio.Event
+
+    @init
+    def make(self, writer: int, readers: list[int], timeout: float):
+        returned = asyncio.Event()
+        self.returned = returned
+        self.writer = _LeaseLine(returned)
+        self.writer.give(writer)
+        self.size = 1 + len(readers)
+        self.timeout = timeout
+        if len(readers) == 0:
+            self.reader = self.writer
+        else:
+            self.reader = _LeaseLine(returned)
+            for handle in readers:
+                self.reader.give(handle)
+
+async def _close_pool(state: _PoolState):
+    # The idle lists include a shared writer/reader line for memory databases and pools with no readers.
+    while len(state.writer.idle) + (len(state.reader.idle) if state.size > 1 else 0) < state.size:
+        state.returned.clear()
+        await state.returned.wait()
+    handles = state.writer.idle[:]
+    if state.size > 1:
+        handles.extend(state.reader.idle)
+    state.writer.idle = []
+    state.reader.idle = []
+    for handle in handles:
+        job = !tomato_sql_cleanup(handle, 1, 1)
+        try:
+            await _wait(job)
+        finally:
+            !tomato_sql_release(job, 1)
+
+export class Pool:
+    private state: _PoolState | None
+    private closing: list[task[None]] = []
+
+    @init
+    def make(self, state: _PoolState | None = None):
+        self.state = state
+
+    async def reader(self) -> Connection:
+        state = self.state
+        if state is None:
+            raise ClosedError('the SQLite pool is closed', 21, '', 'E714')
+        handle = await state.reader.take(state.timeout)
+        return Connection(_Lease(handle, state.reader))
+
+    async def writer(self) -> Connection:
+        state = self.state
+        if state is None:
+            raise ClosedError('the SQLite pool is closed', 21, '', 'E714')
+        handle = await state.writer.take(state.timeout)
+        return Connection(_Lease(handle, state.writer))
+
+    async def close(self):
+        state = self.state
+        if state is None:
+            return
+        if len(self.closing) == 0:
+            state.writer.seal()
+            state.reader.seal()
+            self.closing.append(start _close_pool(state))  # allow: unstable
+        # Cancelling a waiter leaves the closing task in charge of all the handles.
+        await self.closing[0]
+
+# PRAGMA settings take an identifier and a SQL literal, even when the value is an integer.
+def _options(pragmas: dict[str, str]) -> str:
+    out: list[str] = []
+    for name in pragmas.keys():
+        val = pragmas[name]
+        if name == '' or name[0] in '0123456789' or chr(0) in val:
+            raise ValueError('invalid SQLite PRAGMA name or value', 'E715')
+        for char in name:
+            if char not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_':
+                raise ValueError('invalid SQLite PRAGMA name or value', 'E715')
+        if name.lower() in ['journal_mode', 'busy_timeout', 'foreign_keys', 'query_only']:
+            raise ValueError(f'use the SQLite connection options to set {name}', 'E715')
+        out.append('PRAGMA ' + name + "='" + val.replace("'", "''") + "';")
+    return ''.join(out)
+
+def _timeout_ms(seconds: float) -> int:
+    if seconds < 0.0 or seconds > 2147483.647:
+        raise ValueError('SQLite busy_timeout must be between 0 and 2147483.647 seconds', 'E715')
+    return int(seconds * 1000.0)
+
+async def _open(path: str, readonly: bool, wal: bool, timeout: float, foreign_keys: bool, options: str) -> int:
+    if !tomato_platform() == 'wasi':
+        raise SqliteError('SQLite is only available on native builds', 14, '', 'E710')
+    if chr(0) in path:
+        raise ValueError('the SQLite path contains a zero character', 'E715')
+    flags = (1 if readonly else 0) + (2 if wal else 0) + (4 if foreign_keys else 0)
+    job = !tomato_sql_open(path, flags, _timeout_ms(timeout), options)
+    received = 0
+    try:
+        await _wait(job)
+        received = 1
+        _check(job, '')
+        return !tomato_sql_connection(job)
+    finally:
+        !tomato_sql_release(job, received)
+
+export async def connect(path: str, readonly: bool = False, wal: bool = True, busy_timeout: float = 5.0,
+                         foreign_keys: bool = True, pragmas: dict[str, str] = {}) -> Connection:
+    handle = await _open(path, readonly, wal, busy_timeout, foreign_keys, _options(pragmas))
+    return Connection(_Lease(handle))
+
+export async def connect_pool(path: str, readers: int = 4, wal: bool = True, busy_timeout: float = 5.0,
+                              foreign_keys: bool = True, pragmas: dict[str, str] = {}) -> Pool:
+    if readers < 0:
+        raise ValueError('a SQLite pool cannot have a negative reader count', 'E715')
+    options = _options(pragmas)
+    writer = await _open(path, False, wal, busy_timeout, foreign_keys, options)
+    opened: list[int] = []
+    try:
+        if path != ':memory:' and path != '':
+            for i in range(readers):
+                opened.append(await _open(path, True, wal, busy_timeout, foreign_keys, options))
+        return Pool(_PoolState(writer, opened, busy_timeout))
+    catch Error as e:
+        !tomato_sql_cleanup(writer, 1, 0)
+        for handle in opened:
+            !tomato_sql_cleanup(handle, 1, 0)
+        raise e

@@ -1,0 +1,8 @@
+import sqlite3
+
+@main
+async def main():
+    try:
+        await sqlite3.connect(':memory:')  # allow: unstable
+    catch sqlite3.SqliteError as e:
+        print(e.id, e.code, e.message)

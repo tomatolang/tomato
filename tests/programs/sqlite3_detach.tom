@@ -1,0 +1,38 @@
+from sqlite3 import connect, Connection  # allow: unstable
+from value import Str
+
+!sqlite_gate_arm()
+!sqlite_gate_waiting() -> int
+!sqlite_gate_release()
+
+async def cancelled_query(conn: Connection):
+    await conn.query('SELECT count(*) FROM t')
+
+@main
+async def main():
+    conn = await connect(':memory:')  # allow: unstable
+    try:
+        await conn.execute('CREATE TABLE t (v)')
+        await conn.begin()
+        await conn.execute('INSERT INTO t VALUES (?)', [Str('rolled back')])
+        !sqlite_gate_arm()
+        operation = start cancelled_query(conn)  # allow: unstable
+        try:
+            for i in range(400):
+                if !sqlite_gate_waiting() == 1:
+                    break
+                await sleep(0.005)
+            assert !sqlite_gate_waiting() == 1
+            operation.cancel()
+            assert not conn.in_transaction()
+            try:
+                await operation
+                assert False
+            catch CancelledError:
+                assert !sqlite_gate_waiting() == 1
+        finally:
+            !sqlite_gate_release()
+        assert (await conn.query('SELECT count(*) FROM t')).rows[0][0].as_int() == 0
+        print('cancelled while SQLite was still blocked')
+    finally:
+        conn.close()

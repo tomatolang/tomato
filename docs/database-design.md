@@ -1,12 +1,12 @@
 # Databases for Tomato: a `sqlite3` driver and a `db` seed
 
-Status: **a design for Davis to review. Nothing here is built or decided.** Written against `main` at `a7ef1b3c` (2026-11-30).
-Every example was checked with the compiler built from that commit; Appendix B says how, and which examples needed what.
+The provisional native `sqlite3` driver is implemented as stage 1 of [the threads design](threads-design.md). The `db` seed is a proposal.
+Appendix B records how the original examples were checked against `main` at `a7ef1b3c` (2026-11-30).
 
 Two layers:
 
 1. **`sqlite3`**, a small std module: the driver. Connections, a pool with one writer and several readers, SQL text with bound
-   parameters, typed errors. Every call is `async` and runs on a thread of its own, so a slow query never holds up the scheduler.
+   parameters and typed errors. Database calls are `async` and run on the blocking-call pool, so a slow query leaves the scheduler free.
 2. **`db`**, a seed: a typed way to use a database without writing SQL. A table is a plain class; a query is built from column
    objects and operators (`users.age > 18`); one verb runs it (`await q.all(db)`). The verbs are the only database calls, and each one
    sends exactly one statement.
@@ -183,8 +183,7 @@ program can use it directly (a script, a tool, a report the seed cannot express)
 connection opens, the way `requests` loads libcurl (`runtime/tomato_rt.c`, `curl_load`), so a program that never opens a database
 needs nothing installed.
 
-It has to be in std, not a seed: it needs C in the runtime (the thread that runs each connection and the `dlopen` of libsqlite3), only
-std may call the runtime's `tomato_*` functions (E611; E612 in a seed, D112a), and seeds are Tomato source only.
+The runtime provides the blocking pool and loads libsqlite3. The driver lives in std because calling the runtime’s `tomato_*` functions is reserved for std (D112a).
 
 ### 2.2 The API
 
@@ -212,16 +211,17 @@ is INTEGER, `Float` is REAL, `Str` is TEXT, `Bin` is BLOB and `Null` is NULL. A 
 driver adds no new value type. It adds two small result classes (`Rows`, `Changes`), two classes for the objects (`Connection`,
 `Pool`) and the errors.
 
-Placeholders are `?` only. There is no `:name` form and no string formatting: the parameters always travel separately from the text.
+Pass one SQL statement per call. Use anonymous `?` placeholders and pass their values separately. `execute_many` reuses the statement across its parameter lists. Use an explicit transaction when the batch must commit or roll back as a unit. Closed leases reject further operations. Result text with invalid UTF-8 uses replacement characters.
 
 Using it directly:
 
 <!-- check: driver.tom -->
 ```tomato
 import sqlite3
+from sqlite3 import Pool
 from value import Int, Str
 
-async def report(pool: sqlite3.Pool, min_age: int):
+async def report(pool: Pool, min_age: int):
     conn = await pool.reader()
     try:
         r = await conn.query('select name, age from users where age >= ? order by name', [Int(min_age)])
@@ -230,7 +230,7 @@ async def report(pool: sqlite3.Pool, min_age: int):
     finally:
         conn.close()
 
-async def rename(pool: sqlite3.Pool, id: int, name: str):
+async def rename(pool: Pool, id: int, name: str):
     conn = await pool.writer()
     try:
         await conn.begin()
@@ -258,7 +258,7 @@ async def main():
 | Default | Why |
 | --- | --- |
 | `wal=True`: `journal_mode=WAL` | Readers and the writer do not block each other. Required for "many connectors write while the HTTP server reads". It falls back with an error, not silently, on a file system that cannot do it. |
-| `busy_timeout=5.0` seconds | SQLite waits this long for a lock held by another program before `BusyError`. The pool uses the same number for "no connection free" (4.3), so one setting means "how long may a call wait for the database". |
+| `busy_timeout=5.0` seconds | SQLite uses this initial timeout for lock waits. The pool uses the same value as its lease timeout. `PRAGMA busy_timeout` reads or changes the native handle's lock timeout in milliseconds. |
 | `BEGIN IMMEDIATE` for `begin()` | A deferred transaction that reads and then writes can fail at once with `SQLITE_BUSY` and no wait (its snapshot is stale). Taking the write lock at `BEGIN` makes `busy_timeout` apply and the failure impossible. |
 | `foreign_keys=True` | SQLite has them off by default for old compatibility, which surprises everyone. It is set on every connection, since the setting is per connection. |
 | Readers open read-only, with `query_only` | A write sent to a reader fails at once (`SqliteError`, code `SQLITE_READONLY`) instead of quietly taking the write lock beside the writer. |
@@ -280,35 +280,12 @@ call raises `CancelledError` as any cancelled `await` does (4.4).
 
 ### 2.5 How it works (for whoever builds it)
 
-- **One thread per connection.** Each `Connection` owns an OS thread that owns the `sqlite3*`. Calls are jobs on the
-  connection's first-in-first-out queue, so two tasks that use one connection are served one after the other, and SQLite never sees two
-  threads in one connection. The scheduler thread only queues the job and parks the task. When the job is done the worker posts the
-  completion, and the scheduler wakes the task, the way `socket`'s address lookup already works (`sk_lookup_worker` in
-  `runtime/tomato_rt.c`: a detached pthread and a locked result). A query that runs for ten seconds holds its own thread and
-  nothing else.
-- **Worker threads never touch Tomato values.** The SQL and the parameters are packed into one `bytes` on the task's side (a tag and
-  the payload per value) and copied into C memory before the job is queued. The rows come back as one C buffer, which is turned into
-  `Value`s on the task's side after it wakes. The worker therefore never retains or releases a reference-counted object, and the driver
-  is correct whatever the threads design does to reference counts (atomic, biased or per-thread heaps).
-- **The one compiler change.** Waiting for a job needs a wait the compiler knows, as `await _http_wait(id)` is for `requests`
-  (`compiler/src/compiler.tom`, the `_http_wait` case). A general `await _job_wait(id)` would serve `sqlite3` and later blocking
-  calls (files, DNS) alike; its name is internal to std and frozen nowhere.
-- **`close()` never waits.** It queues "roll back if a transaction is open, then hand back (or `sqlite3_close_v2`)" on the
-  connection's own queue and returns. Because the queue is ordered, the next user of the connection runs after the rollback. That is
-  what lets `finally: tx.close()` (and the 1.1 `@close` method) be a plain call that cannot fail.
-- **Cancellation.** Cancelling a task that waits on a job calls `sqlite3_interrupt` on that connection; the statement stops with
-  `SQLITE_INTERRUPT`, the task gets its `CancelledError` (D76b), and the connection is marked to be reset (rolled back) before its next
-  use, since the cancelled code cannot finish its transaction.
-- **Prepared statements** are cached per connection (about 64, least recently used, keyed by the SQL text). The seed writes the same
-  text for the same query shape, so its statements are prepared once. The cache belongs to the connection's thread.
-- **Loading.** `dlopen` of `libsqlite3.so.0`, `libsqlite3.so` or `libsqlite3.dylib` (macOS ships one; Linux needs the package), then
-  `dlsym` of the roughly 25 functions used (`sqlite3_open_v2`, `prepare_v3`, `bind_*`, `step`, `column_*`, `finalize`, `reset`,
-  `busy_timeout`, `interrupt`, `extended_errcode`, `errmsg`, `changes`, `last_insert_rowid`, `get_autocommit`, `close_v2`,
-  `libversion_number`, `threadsafe`). It refuses a library older than 3.24 (2018, the first with upsert) or one built without thread
-  support (`sqlite3_threadsafe() == 0`), with a message that says which. Connections open with `SQLITE_OPEN_NOMUTEX`: the queue already
-  guarantees one thread at a time.
-- **The browser.** The playground has no `libsqlite3`, so `connect` raises `SqliteError` there, as `requests` raises
-  `ConnectionError`. An in-browser SQLite (the official WebAssembly build) is possible later and changes no API.
+- The native runtime starts up to four regular blocking workers on first use. Each connection has a FIFO queue and at most one active job. A later call on the handle can run on a different worker. When the regular workers are occupied, closing a native handle or operating on a connection with an open transaction can use a temporary worker. A close can release locks held in exclusive locking mode between transactions. Each SQLite lock wait uses the native timeout on its own connection.
+- The scheduler copies the SQL and bindings into C buffers. Workers use those buffers and the SQLite handle, and publish results to a completion queue. `tomato_sched_idle` drains the queue and wakes the waiting tasks. Result conversion to `value.Value` runs on the scheduler thread.
+- `Connection.close()` queues rollback for a pooled lease or closing for a standalone handle. A pooled lease becomes invalid immediately. Any new work on the same handle runs after cleanup, and `await Pool.close()` waits for outstanding leases and physical closes.
+- Cancelling a waiter releases the task immediately. Queued statements are skipped and running statements receive `sqlite3_interrupt`. SQLite’s progress callback also checks for cancellation. SQLite can finish a native lock wait later, so the commit hook checks again before publishing a write and rolls it back if cancellation has arrived. This covers explicit commits and autocommit writes. Cleanup rolls back an open transaction before the next statement. A write that already passed the commit hook may still take effect.
+- A connection caches 64 prepared statements in least-recently-used order. SQLite can execute some PRAGMAs during preparation, so the driver validates each PRAGMA with its actions suppressed before preparing it for execution.
+- The runtime loads system libsqlite3 on demand and requires version 3.24 or later with thread support. It opens connections in serialized mode. The playground raises `SqliteError` when a program tries to connect.
 
 ---
 
@@ -537,8 +514,7 @@ three rules:
    and an `asyncio.Lock`, never plain fields that rely on "no `await` in between, so no other task can run". Making those
    primitives thread-safe is the threads design's job, and the pool inherits it.
 3. **A connection belongs to one task at a time.** Between `reader()`/`writer()`/`begin()` and `close()` it is that task's. The queue
-   handoff orders everything, so a connection that moves to a task on another core needs no lock of its own. Its OS thread is the same
-   throughout.
+   handoff orders everything. Each native handle runs one job at a time on the blocking pool.
 
 Rows returned by a verb are new objects owned by the caller (there is no identity map, so nothing is shared behind your back), and
 worker threads never touch a Tomato value (2.5).
@@ -547,12 +523,12 @@ worker threads never touch a Tomato value (2.5).
 
 ```text
                       ┌───────────── writer (1) ─────────────┐
-   task ─ begin() ──► │ queue (FIFO, busy_timeout) ► conn W  │ ── its own OS thread ── SQLite file
+   task ─ begin() ──► │ queue (FIFO, busy_timeout) ► conn W  │ ── blocking-call pool ── SQLite file
    task ─ insert() ─► │                                       │          (WAL)
                       └───────────────────────────────────────┘
                       ┌───────────── readers (N) ────────────┐
-   task ─ all()   ──► │ queue (FIFO, busy_timeout) ► conn R1 │ ── its own OS thread ──┘
-   task ─ first() ──► │                            ► conn R2 │ ── its own OS thread
+   task ─ all()   ──► │ queue (FIFO, busy_timeout) ► conn R1 │ ── blocking-call pool ──┘
+   task ─ first() ──► │                            ► conn R2 │ ── blocking-call pool
                       └───────────────────────────────────────┘
 ```
 
@@ -561,7 +537,7 @@ worker threads never touch a Tomato value (2.5).
   lock, where `busy_timeout` applies.
 - **N readers** (default 4). In WAL mode they never wait for the writer and see the last committed state. A read that starts after a
   commit has returned sees that commit, so a task that writes and then reads through `db` reads its own write.
-- **`':memory:'`** is one connection that serves reads and writes (each connection would otherwise have its own empty database).
+- **`':memory:'`, `''` and `readers=0`** use one connection for reads and writes. Each SQLite memory or temporary connection would otherwise see a separate database.
 - **How `Database` chooses:** a read verb on the `Database` takes a reader for one statement, a write verb takes the writer for one
   statement (autocommit), and `begin()` holds the writer until `close()`.
 
@@ -590,9 +566,8 @@ Nothing in the API. Things the implementation must keep true:
 
 - The completion of a job wakes its task through the scheduler's ready queue, whichever thread posts it. That is the same need
   `requests` and `socket` have, and the threads design provides it once for all of them.
-- Worker threads belong to connections, not to the scheduler's pool, so a statement stuck in `busy_timeout` never takes a core away
-  from tasks. Open question 7 compares this with the threads design's possible "blocking-call pool".
-- The per-connection statement cache stays confined to the connection's thread.
+- SQLite workers belong to the blocking-call pool. A statement stuck in `busy_timeout` occupies one blocking worker while Tomato tasks can continue.
+- The connection queue serializes access to its statement cache.
 - Nothing in std `sqlite3` or the seed keeps per-module state (there is none in Tomato anyway), so there is nothing global to protect.
 
 ---
@@ -748,9 +723,9 @@ async def profile(db: Database, email: str) -> str:
 
 | Piece | Where | Frozen at 1.0? | Why |
 | --- | --- | --- | --- |
-| `sqlite3` (connect, pool, connection, errors) | std | **No.** It is not built yet; it should arrive in a 1.x release on the unstable list (U9) | "Freeze less than more": the API should be used by the flight tracker before it is promised. Std only grows in 1.x, so adding it later breaks nothing. |
-| The name `sqlite3` | `std/reserved.txt` | **Yes, reserved** as `planned` (D182a) | Reserving the exact name stops a seed from taking it before std does. |
-| `_job_wait`, `tomato_sql_*` in the runtime | runtime and compiler | No (internal) | Only std calls them. |
+| `sqlite3` (connect, pool, connection, errors) | std | **No.** The driver and connection pool are on the unstable list (U9) | "Freeze less than more": the API should be used by the flight tracker before it is promised. Std only grows in 1.x, so adding it later breaks nothing. |
+| The name `sqlite3` | `std/reserved.txt` | **Yes, reserved** as a std module (D182a) | Reserving the exact name stops a seed from taking it before std does. |
+| `tomato_sql_*` and the internal job wait in the runtime | runtime and compiler | No (internal) | Only std calls them. |
 | `value.Value` as the parameter and row type | std | Already frozen (D122a) | Nothing new to freeze: the driver reuses it. |
 | L1 (comparison markers returning other types, `@ne`) | language | **`ne` is reserved before 1.0**; the rest can land in 1.x | Relaxing a check breaks nothing; a new reserved marker name does (D113a). The marker names are unstable already (U5). |
 | `with` (D159a) | language, 1.1 | Its own decision | This design only needs a `@close` that is a plain method; `Tx.close()` is one. |
@@ -1435,9 +1410,7 @@ What it does not do yet: position tracks ("one compressed blob per leg", flight-
 6. **`synchronous`.** SQLite's default (FULL) syncs on every commit; NORMAL, safe with WAL against a program crash but not a power cut,
    is several times faster for small transactions. *Recommendation:* keep FULL as the default (no surprise) and document
    `pragmas={'synchronous': 'NORMAL'}`. The flight tracker, which can re-fetch, could use NORMAL.
-7. **One OS thread per connection, or the threads design's blocking-call pool?** *Recommendation:* one per connection (a pool of 9
-   connections is 9 threads). It never starves other work, keeps each SQLite handle on one thread, and needs nothing from the threads
-   design except waking a task from another thread. Revisit if that design builds a general blocking pool with per-key ordering.
+7. **Worker assignment.** Stage 1 uses the threads design’s blocking-call pool with FIFO ordering per connection. The pool bounds the number of OS workers even when an application opens many handles.
 8. **No joins, `group by` or aggregates beyond `count` in the first version.** Related rows come from a second query with `is_in`;
    reports use `raw_rows`. *Recommendation:* yes, and add a typed join only if the flight tracker's real pages need one often.
 9. **Verbs give values back instead of changing your object** (`u.id = await t.insert(db, u)`, `u.version = await t.update(db, u)`).

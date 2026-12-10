@@ -707,3 +707,9 @@ CompileError the @open method '{}' gives no value for 'as'
 CompileError the @{} method '{}' must take only self and cannot yield
 CompileError the @close method '{}' must return no value
 CompileError the @{} method '{}' must override the inherited hook '{}'
+SqliteError SQLite could not open, close, reset or use the database: {}
+BusyError the SQLite database or a pooled connection stayed busy: {}
+ConstraintError a SQLite constraint failed: {}
+SqlError the SQLite statement or its bindings are invalid: {}
+ClosedError the SQLite connection or pool is closed
+ValueError invalid SQLite connection option, path or parameter: {}

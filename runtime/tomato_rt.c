@@ -3544,6 +3544,7 @@ static FdWait *fd_q; static int64_t fd_n, fd_cap;
 
 #if !defined(TOMATO_WASM) && !defined(__wasi__)
 #include <poll.h>
+#include <pthread.h>
 #if defined(__linux__)
 #include <sys/epoll.h>
 #elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
@@ -3612,11 +3613,290 @@ static void fd_register(int fd, int mode, int delta) {
 #else
 static void fd_register(int fd, int mode, int delta) { (void)fd; (void)mode; (void)delta; }
 #endif
+
+/* Blocking jobs own only C memory. Workers publish results under the pool mutex and signal a pipe. The scheduler owns
+ * the waiting frames, the per-resource lanes, and each caller's claim on a result. A lane advances only when both the
+ * worker and the caller have let go, so cancellation and result cleanup happen before the next job can use the resource. */
+typedef struct BlockingJob BlockingJob;
+typedef struct {
+    BlockingJob *head, *tail;
+    int holds_locks;       /* worker updates before completion; scheduler reads before dispatch */
+} BlockingLane;
+struct BlockingJob {
+    void (*run)(BlockingJob *);
+    void (*interrupt)(BlockingJob *);
+    void (*abandon)(BlockingJob *);
+    void (*dispose)(BlockingJob *);
+    BlockingLane *lane;
+    BlockingJob *lane_next, *queue_next, *wait_next;
+    BlockingJob **wait_link;             /* scheduler only */
+    void *frame;                         /* scheduler only */
+    size_t slot;                         /* scheduler only, one-based while registered */
+    int owned, complete, releases_resource; /* scheduler only */
+    int cancelled, running;              /* pool mutex */
+};
+typedef struct { BlockingJob *head, *tail; size_t count; } BlockingQueue;
+enum { BLOCKING_WORKERS = 4 };
+static pthread_mutex_t blocking_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t blocking_work = PTHREAD_COND_INITIALIZER;
+static BlockingQueue blocking_pending, blocking_urgent, blocking_done;
+static size_t blocking_idle;             /* pool mutex, regular workers waiting for work */
+static BlockingJob *blocking_waiters;
+static int blocking_events[2] = {-1, -1};
+static size_t blocking_active;           /* jobs sent to the workers, awaiting scheduler drain */
+static BlockingJob **blocking_handles;
+static size_t blocking_handles_n;
+
+static void blocking_append(BlockingQueue *q, BlockingJob *job) {
+    job->queue_next = NULL;
+    if (q->tail) q->tail->queue_next = job;
+    else q->head = job;
+    q->tail = job;
+    q->count++;
+}
+
+static int blocking_cancelled(BlockingJob *job) {
+    pthread_mutex_lock(&blocking_lock);
+    int cancelled = job->cancelled;
+    pthread_mutex_unlock(&blocking_lock);
+    return cancelled;
+}
+
+/* Called with the pool mutex. Each job belongs to one worker from dequeue through publication. */
+static BlockingJob *blocking_take(BlockingQueue *q) {
+    BlockingJob *job = q->head;
+    q->head = job->queue_next;
+    if (!q->head) q->tail = NULL;
+    q->count--;
+    job->running = !job->cancelled;
+    return job;
+}
+
+static void blocking_run(BlockingJob *job) {
+    if (job->running) job->run(job);
+    pthread_mutex_lock(&blocking_lock);
+    job->running = 0;
+    blocking_append(&blocking_done, job);
+    ssize_t written;
+    do { written = write(blocking_events[1], "j", 1); } while (written < 0 && errno == EINTR);
+    /* A full pipe already signals completion. Both ends live for the duration of the process. */
+    pthread_mutex_unlock(&blocking_lock);
+}
+
+/* Lock holders and resource cleanup must make progress when regular workers are all busy. Each lane still has
+ * at most one active job and a temporary worker exits after publishing it. */
+static void *blocking_urgent_worker(void *arg) {
+    BlockingJob *job = arg;
+    pthread_mutex_lock(&blocking_lock);
+    job->running = !job->cancelled;
+    pthread_mutex_unlock(&blocking_lock);
+    blocking_run(job);
+    return NULL;
+}
+
+static void *blocking_worker(void *unused) {
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&blocking_lock);
+        blocking_idle++;
+        while (!blocking_pending.head && !blocking_urgent.head) pthread_cond_wait(&blocking_work, &blocking_lock);
+        blocking_idle--;
+        BlockingJob *job = blocking_take(blocking_urgent.head ? &blocking_urgent : &blocking_pending);
+        pthread_mutex_unlock(&blocking_lock);
+        blocking_run(job);
+    }
+    return NULL;
+}
+
+static int blocking_launch(void *(*start)(void *), void *arg) {
+    pthread_attr_t attr;
+    int error = pthread_attr_init(&attr);
+    if (error) return error;
+    error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (!error) {
+        sigset_t signals, previous;
+        sigfillset(&signals);
+        error = pthread_sigmask(SIG_BLOCK, &signals, &previous);
+        if (!error) {
+            pthread_t thread;
+            error = pthread_create(&thread, &attr, start, arg);
+            pthread_sigmask(SIG_SETMASK, &previous, NULL);
+        }
+    }
+    pthread_attr_destroy(&attr);
+    return error;
+}
+
+/* Lazily start the regular workers. Process exit must not join a cancelled, uninterruptible C call. */
+static int blocking_start(void) {
+    if (blocking_events[0] >= 0) return 0;
+    if (pipe(blocking_events) < 0) return errno;
+    int error = 0;
+    for (int i = 0; i < 2; i++) {
+        if (fcntl(blocking_events[i], F_SETFD, FD_CLOEXEC) < 0 ||
+            fcntl(blocking_events[i], F_SETFL, O_NONBLOCK) < 0) {
+            error = errno;
+            break;
+        }
+    }
+    if (!error) {
+        for (int i = 0; i < BLOCKING_WORKERS; i++) {
+            int rc = blocking_launch(blocking_worker, NULL);
+            if (rc) { if (i == 0) error = rc; break; }
+        }
+    }
+    if (error) {
+        close(blocking_events[0]);
+        close(blocking_events[1]);
+        blocking_events[0] = blocking_events[1] = -1;
+        return error;
+    }
+    fd_register(blocking_events[0], 1, 1);
+    return 0;
+}
+
+static void blocking_dispatch(BlockingJob *job) {
+    blocking_active++;
+    pthread_mutex_lock(&blocking_lock);
+    int urgent = job->releases_resource || (job->lane && job->lane->holds_locks);
+    if (urgent && blocking_idle <= blocking_urgent.count && blocking_launch(blocking_urgent_worker, job) == 0) {
+        pthread_mutex_unlock(&blocking_lock);
+        return;
+    }
+    blocking_append(urgent ? &blocking_urgent : &blocking_pending, job);
+    pthread_cond_signal(&blocking_work);
+    pthread_mutex_unlock(&blocking_lock);
+}
+
+static void blocking_submit(BlockingJob *job) {
+    BlockingLane *lane = job->lane;
+    if (!lane) {
+        blocking_dispatch(job);
+    } else if (lane->head) {
+        lane->tail->lane_next = job;
+        lane->tail = job;
+    } else {
+        lane->head = lane->tail = job;
+        blocking_dispatch(job);
+    }
+}
+
+static void blocking_retire(BlockingJob *job) {
+    BlockingJob *next = job->lane_next;
+    if (job->lane) {
+        job->lane->head = next;
+        if (!next) job->lane->tail = NULL;
+    }
+    job->dispose(job);
+    if (next) blocking_dispatch(next);
+}
+
+static void blocking_cancel(BlockingJob *job) {
+    pthread_mutex_lock(&blocking_lock);
+    int first = !job->cancelled;
+    if (first) {
+        job->cancelled = 1;
+        if (job->running && job->interrupt) job->interrupt(job);
+    }
+    pthread_mutex_unlock(&blocking_lock);
+    if (first && job->abandon) job->abandon(job);
+}
+
+static void blocking_release(BlockingJob *job, int cancel) {
+    if (cancel) blocking_cancel(job);
+    if (job->slot) blocking_handles[job->slot - 1] = NULL;
+    job->owned = 0;
+    if (job->complete) blocking_retire(job);
+}
+
+static int64_t blocking_handle(BlockingJob *job) {
+    size_t i = 0;
+    while (i < blocking_handles_n && blocking_handles[i]) i++;
+    if (i == blocking_handles_n) {
+        size_t n = i ? i * 2 : 16;
+        blocking_handles = realloc(blocking_handles, n * sizeof *blocking_handles);
+        if (!blocking_handles) out_of_memory();
+        memset(blocking_handles + i, 0, (n - i) * sizeof *blocking_handles);
+        blocking_handles_n = n;
+    }
+    blocking_handles[i] = job;
+    job->slot = i + 1;
+    return (int64_t)job->slot;
+}
+
+static void blocking_wait(int64_t id, void *frame) {
+    if (cancelled_before_wait(frame)) return;
+    BlockingJob *job = id > 0 && (uint64_t)id <= blocking_handles_n ? blocking_handles[id - 1] : NULL;
+    if (!job || job->complete || job->frame) { tomato_q_push(frame); return; }
+    net_wait_begins();
+    tomato_retain(frame);
+    job->frame = frame;
+    job->wait_next = blocking_waiters;
+    job->wait_link = &blocking_waiters;
+    if (blocking_waiters) blocking_waiters->wait_link = &job->wait_next;
+    blocking_waiters = job;
+}
+
+static void blocking_unlink_waiter(BlockingJob *job) {
+    *job->wait_link = job->wait_next;
+    if (job->wait_next) job->wait_next->wait_link = job->wait_link;
+    job->wait_next = NULL;
+    job->wait_link = NULL;
+    tomato_release(job->frame);
+    job->frame = NULL;
+}
+
+static int blocking_cancel_frame(void *frame) {
+    for (BlockingJob *job = blocking_waiters; job; job = job->wait_next) {
+        if (job->frame != frame) continue;
+        blocking_unlink_waiter(job);
+        /* Jobs with an interrupt hook may be abandoned. Cleanup jobs always finish, even with no waiter. */
+        if (job->interrupt) blocking_cancel(job);
+        return 1;
+    }
+    return 0;
+}
+
+static int blocking_step(void) {
+    if (!blocking_active) return 0;
+    pthread_mutex_lock(&blocking_lock);
+    BlockingJob *job = blocking_done.head;
+    if (job) {
+        char drain[256];
+        ssize_t n;
+        do { n = read(blocking_events[0], drain, sizeof drain); } while (n > 0 || (n < 0 && errno == EINTR));
+        blocking_done = (BlockingQueue){0};
+    }
+    pthread_mutex_unlock(&blocking_lock);
+    int ready = 0;
+    while (job) {
+        BlockingJob *next = job->queue_next;
+        blocking_active--;
+        job->complete = 1;
+        if (job->frame) {
+            tomato_q_push(job->frame);
+            blocking_unlink_waiter(job);
+            ready++;
+        }
+        if (!job->owned) blocking_retire(job);
+        job = next;
+    }
+    return ready;
+}
+
+static int blocking_waiting(void) { return blocking_waiters != NULL; }
 #else
 static void fd_register(int fd, int mode, int delta) { (void)fd; (void)mode; (void)delta; }
+static int blocking_cancel_frame(void *frame) { (void)frame; return 0; }
+static int blocking_waiting(void) { return 0; }
+static int blocking_step(void) { return 0; }
 #endif
 
 void tomato_fd_wait(void *frame, int64_t fd, int64_t mode) {
+#if !defined(TOMATO_WASM) && !defined(__wasi__)
+    /* The internal wait shares the compiler's descriptor-wait lowering. Mode 3 takes a job handle instead of an fd. */
+    if (mode == 3) { blocking_wait(fd, frame); return; }
+#endif
     net_wait_begins();
     if (cancelled_before_wait(frame)) return;
     tomato_retain(frame);
@@ -3652,7 +3932,7 @@ static int fd_cancel_frame(void *frame) {
  * the process can have open (poll refuses more than RLIMIT_NOFILE); slot[i] says which pollfd wait i uses */
 static int64_t fd_poll_set(struct pollfd **out, int64_t **slot) {
     static int64_t *of; static int64_t of_n;      /* by descriptor: its pollfd + 1 in this set, or 0 (all 0 between calls) */
-    struct pollfd *p = malloc((size_t)(fd_n + 1) * sizeof *p);
+    struct pollfd *p = malloc((size_t)(fd_n + 2) * sizeof *p);
     int64_t *at = malloc((size_t)(fd_n + 1) * sizeof *at);
     if (!p || !at) out_of_memory();
     int64_t m = 0;
@@ -3678,7 +3958,7 @@ static int64_t fd_poll_set(struct pollfd **out, int64_t **slot) {
 /* wait up to ms for a listed descriptor (and for libcurl when requests are running) */
 static void io_block(int ms) {
     if (ms < 0) ms = 0;
-    if (fd_n == 0 && in_head >= in_n) { http_block(ms); return; }
+    if (fd_n == 0 && in_head >= in_n && !blocking_active) { http_block(ms); return; }
 #ifdef FD_KERNEL_SET
     if (fd_backend >= 0 && in_head >= in_n) {     /* a task waiting for input also watches descriptor 0: the poll set below does that */
         if (http_active > 0) {
@@ -3694,10 +3974,9 @@ static void io_block(int ms) {
     struct pollfd *p; int64_t *at;
     int64_t m = fd_poll_set(&p, &at);
     if (in_head < in_n) {
-        p = realloc(p, (size_t)(m + 1) * sizeof *p);
-        if (!p) out_of_memory();
         p[m].fd = 0; p[m].events = POLLIN; p[m].revents = 0; m++;
     }
+    if (blocking_active) p[m++] = (struct pollfd){blocking_events[0], POLLIN, 0};
     if (http_active > 0) {
         struct { int fd; short events, revents; } *w = malloc((size_t)m * sizeof *w);    /* struct curl_waitfd */
         if (!w) out_of_memory();
@@ -3849,6 +4128,7 @@ int tomato_sched_idle(void) {
         }
         if (http_active > 0) http_step();
         if (fd_n > 0) fd_step();          /* a task that keeps sleeping 0 seconds must not starve the sockets */
+        blocking_step();
         #if !defined(TOMATO_WASM) && !defined(__wasi__)
         if (in_head < in_n) {
             input_step(0);                /* nor input, including a prompt or a partial line */
@@ -3871,14 +4151,18 @@ int tomato_sched_idle(void) {
     }
     #else
     /* Step all three every time, so traffic that keeps waking tasks cannot keep a waiting input from its line */
-    int ready = 0;
+    int ready = blocking_step();
     if (http_active > 0) ready += http_step();             /* a request finished */
     if (fd_n > 0) ready += fd_step();                      /* a socket can be used */
     ready += input_step(ready == 0);
     if (ready > 0) return 1;
     if (input_waiting()) { net_wait_begins(); s = sleeper_first(); }
     #endif
-    if (http_active > 0 || fd_n > 0 || in_head < in_n) {    /* wait for I/O, but not past the first wake-up */
+    if (http_active > 0 || fd_n > 0 || in_head < in_n || blocking_waiting()
+#if !defined(TOMATO_WASM) && !defined(__wasi__)
+        || (s >= 0 && blocking_active)
+#endif
+    ) {    /* wait for I/O, but not past the first wake-up */
         for (;;) {
             int ms = 1000;
             if (s >= 0) {
@@ -3889,14 +4173,18 @@ int tomato_sched_idle(void) {
             fflush(stdout);
             io_block(ms);
             clock_catch_up(s);
-            int woke = 0;
+            int woke = blocking_step();
             if (http_active > 0) woke += http_step();
             woke += fd_step();
             #if !defined(TOMATO_WASM) && !defined(__wasi__)
             woke += input_step(woke == 0);
             #endif
             if (woke > 0) return 1;
-            if (http_active <= 0 && fd_n <= 0 && in_head >= in_n) break;
+            if (http_active <= 0 && fd_n <= 0 && in_head >= in_n && !blocking_waiting()
+#if !defined(TOMATO_WASM) && !defined(__wasi__)
+                && !(s >= 0 && blocking_active)
+#endif
+            ) break;
         }
     }
     if (s >= 0) {
@@ -3955,6 +4243,7 @@ void tomato_task_cancel(void *h) {
     if (!waiting && http_cancel_frame(h)) waiting = 1;
     if (!waiting && (((Hdr *)h)->type & F_PARKED)) { ((Hdr *)h)->type &= ~F_PARKED; lock_wait_clear(h); waiting = 1; }
     if (!waiting && fd_cancel_frame(h)) waiting = 1;
+    if (!waiting && blocking_cancel_frame(h)) waiting = 1;
     void *on = waiting ? NULL : (void *)(uintptr_t)*(uint64_t *)((char *)h + 80);
     if (on) {
         PtrVec *v = *(PtrVec **)((char *)on + 40);
@@ -4366,6 +4655,681 @@ int32_t tomato_unpark(void *frame) {
 }
 
 static int64_t int_mk_small(int64_t v);
+
+/* ---- Native SQLite (std/sqlite3.tom). The ABI uses the system library without a link or header dependency. */
+#if !defined(TOMATO_WASM) && !defined(__wasi__)
+#include <strings.h>
+typedef struct sqlite3 SqlDb;
+typedef struct sqlite3_stmt SqlStmt;
+enum {
+    SQL_OK = 0, SQL_ERROR = 1, SQL_BUSY = 5, SQL_NOMEM = 7, SQL_INTERRUPT = 9, SQL_CANTOPEN = 14,
+    SQL_TOOBIG = 18, SQL_MISUSE = 21, SQL_RANGE = 25, SQL_ROW = 100, SQL_DONE = 101,
+    SQL_INTEGER = 1, SQL_FLOAT = 2, SQL_TEXT = 3, SQL_BLOB = 4, SQL_NULL = 5
+};
+enum { SQL_AUTH_IGNORE = 2, SQL_AUTH_PRAGMA = 19 };
+enum { SQL_OPEN, SQL_QUERY, SQL_EXECUTE, SQL_MANY, SQL_RESET, SQL_CLOSE };
+enum { SQL_READONLY = 1, SQL_READWRITE = 2, SQL_CREATE = 4, SQL_FULLMUTEX = 0x10000, SQL_PERSISTENT = 1 };
+static struct {
+    int (*libversion_number)(void);
+    int (*threadsafe)(void);
+    int (*open_v2)(const char *, SqlDb **, int, const char *);
+    int (*close_v2)(SqlDb *);
+    int (*exec)(SqlDb *, const char *, int (*)(void *, int, char **, char **), void *, char **);
+    int (*busy_timeout)(SqlDb *, int);
+    int (*set_authorizer)(SqlDb *, int (*)(void *, int, const char *, const char *, const char *, const char *), void *);
+    int (*complete)(const char *);
+    int (*extended_errcode)(SqlDb *);
+    const char *(*errmsg)(SqlDb *);
+    int (*prepare_v3)(SqlDb *, const char *, int, unsigned, SqlStmt **, const char **);
+    int (*finalize)(SqlStmt *);
+    int (*reset)(SqlStmt *);
+    int (*clear_bindings)(SqlStmt *);
+    int (*bind_parameter_count)(SqlStmt *);
+    const char *(*bind_parameter_name)(SqlStmt *, int);
+    int (*bind_null)(SqlStmt *, int);
+    int (*bind_int64)(SqlStmt *, int, int64_t);
+    int (*bind_double)(SqlStmt *, int, double);
+    int (*bind_text)(SqlStmt *, int, const char *, int, void (*)(void *));
+    int (*bind_blob)(SqlStmt *, int, const void *, int, void (*)(void *));
+    int (*step)(SqlStmt *);
+    int (*column_count)(SqlStmt *);
+    const char *(*column_name)(SqlStmt *, int);
+    int (*column_type)(SqlStmt *, int);
+    int64_t (*column_int64)(SqlStmt *, int);
+    double (*column_double)(SqlStmt *, int);
+    const unsigned char *(*column_text)(SqlStmt *, int);
+    const void *(*column_blob)(SqlStmt *, int);
+    int (*column_bytes)(SqlStmt *, int);
+    int (*changes)(SqlDb *);
+    int (*total_changes)(SqlDb *);
+    int64_t (*changes64)(SqlDb *);
+    int64_t (*total_changes64)(SqlDb *);
+    int64_t (*last_insert_rowid)(SqlDb *);
+    int (*get_autocommit)(SqlDb *);
+    void (*interrupt)(SqlDb *);
+    void (*progress_handler)(SqlDb *, int, int (*)(void *), void *);
+    void *(*commit_hook)(SqlDb *, int (*)(void *), void *);
+} sq;
+static pthread_once_t sql_load_once = PTHREAD_ONCE_INIT;
+static const char *sql_load_error;
+
+static void sql_load(void) {
+#if defined(__APPLE__)
+    const char *names[] = {"/usr/lib/libsqlite3.dylib", "libsqlite3.dylib", NULL};
+#else
+    const char *names[] = {"libsqlite3.so.0", "libsqlite3.so", NULL};
+#endif
+    void *lib = NULL;
+    for (int i = 0; names[i] && !lib; i++) lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    if (!lib) { sql_load_error = "could not load the system libsqlite3"; return; }
+    sql_load_error = "libsqlite3 must be version 3.24 or later with thread support";
+#define SQL_SYMBOL(name) do { *(void **)&sq.name = dlsym(lib, "sqlite3_" #name); if (!sq.name) goto unusable; } while (0)
+    SQL_SYMBOL(libversion_number); SQL_SYMBOL(threadsafe);
+    if (sq.libversion_number() < 3024000 || !sq.threadsafe()) goto unusable;
+    SQL_SYMBOL(open_v2); SQL_SYMBOL(close_v2); SQL_SYMBOL(exec); SQL_SYMBOL(busy_timeout); SQL_SYMBOL(complete);
+    SQL_SYMBOL(set_authorizer);
+    SQL_SYMBOL(extended_errcode); SQL_SYMBOL(errmsg); SQL_SYMBOL(prepare_v3); SQL_SYMBOL(finalize);
+    SQL_SYMBOL(reset); SQL_SYMBOL(clear_bindings); SQL_SYMBOL(bind_parameter_count); SQL_SYMBOL(bind_parameter_name);
+    SQL_SYMBOL(bind_null); SQL_SYMBOL(bind_int64); SQL_SYMBOL(bind_double); SQL_SYMBOL(bind_text); SQL_SYMBOL(bind_blob);
+    SQL_SYMBOL(step); SQL_SYMBOL(column_count); SQL_SYMBOL(column_name); SQL_SYMBOL(column_type); SQL_SYMBOL(column_int64);
+    SQL_SYMBOL(column_double); SQL_SYMBOL(column_text); SQL_SYMBOL(column_blob); SQL_SYMBOL(column_bytes);
+    SQL_SYMBOL(changes); SQL_SYMBOL(total_changes); SQL_SYMBOL(last_insert_rowid); SQL_SYMBOL(get_autocommit);
+    SQL_SYMBOL(interrupt); SQL_SYMBOL(progress_handler); SQL_SYMBOL(commit_hook);
+#undef SQL_SYMBOL
+    *(void **)&sq.changes64 = dlsym(lib, "sqlite3_changes64");
+    *(void **)&sq.total_changes64 = dlsym(lib, "sqlite3_total_changes64");
+    sql_load_error = NULL;
+    return;
+unusable:
+    dlclose(lib);
+}
+
+#define SQL_CACHE_SIZE 64
+typedef struct { char *sql; SqlStmt *stmt; uint64_t used; } SqlCached;
+typedef struct {
+    BlockingLane lane;                   /* scheduler only */
+    SqlDb *db;                            /* accessed in lane order, except sqlite3_interrupt */
+    SqlCached cache[SQL_CACHE_SIZE];
+    uint64_t use_clock;
+    int broken, needs_reset;              /* transferred between jobs via the lane */
+    int in_transaction;                  /* scheduler's last completed snapshot */
+    size_t pending_rollbacks;             /* scheduler only */
+    uint64_t lease;                       /* scheduler only */
+} SqlConn;
+typedef struct {
+    BlockingJob job;
+    SqlConn *conn;
+    char *text, *options, *error;
+    unsigned char *params, *result;
+    size_t param_len, result_len, result_cap;
+    uint64_t lease;
+    int kind, code, prepare_error, submitted, took_connection;
+    int readonly, wal, foreign_keys, timeout;
+    int interruptible;                    /* pool mutex, only the statement phase may be interrupted */
+} SqlJob;
+
+static int sql_fail(SqlJob *job, int code, const char *message) {
+    job->code = code;
+    free(job->error);
+    job->error = message ? strdup(message) : NULL;
+    return code;
+}
+
+static int sql_db_error(SqlJob *job, int code) {
+    SqlDb *db = job->conn->db;
+    int extended = db ? sq.extended_errcode(db) : 0;
+    return sql_fail(job, (extended & 255) == (code & 255) ? extended : code, db ? sq.errmsg(db) : NULL);
+}
+
+static int sql_open_job(SqlJob *job) {
+    pthread_once(&sql_load_once, sql_load);
+    if (sql_load_error) return sql_fail(job, SQL_CANTOPEN, sql_load_error);
+    int flags = job->readonly ? SQL_READONLY : SQL_READWRITE | SQL_CREATE;
+    SqlConn *conn = job->conn;
+    int rc = sq.open_v2(job->text, &conn->db, flags | SQL_FULLMUTEX, NULL);
+    if (rc != SQL_OK) return sql_db_error(job, rc);
+    rc = sq.busy_timeout(conn->db, job->timeout);
+    if (rc != SQL_OK) return sql_db_error(job, rc);
+    if (job->wal && strcmp(job->text, ":memory:") != 0 && *job->text) {
+        SqlStmt *stmt = NULL;
+        rc = sq.prepare_v3(conn->db, "PRAGMA journal_mode=WAL", -1, 0, &stmt, NULL);
+        if (rc == SQL_OK) {
+            rc = sq.step(stmt);
+            if (rc == SQL_ROW) {
+                const unsigned char *mode = sq.column_text(stmt, 0);
+                if (!mode || strcmp((const char *)mode, "wal") != 0) {
+                    sq.finalize(stmt);
+                    return sql_fail(job, SQL_CANTOPEN, "the database could not use WAL journal mode");
+                }
+                rc = SQL_OK;
+            }
+        }
+        if (rc != SQL_OK) sql_db_error(job, rc);
+        sq.finalize(stmt);
+        if (rc != SQL_OK) return rc;
+    }
+    rc = sq.exec(conn->db, job->foreign_keys ? "PRAGMA foreign_keys=ON" : "PRAGMA foreign_keys=OFF",
+                 NULL, NULL, NULL);
+    if (rc == SQL_OK && job->readonly) rc = sq.exec(conn->db, "PRAGMA query_only=ON", NULL, NULL, NULL);
+    if (rc == SQL_OK && *job->options) rc = sq.exec(conn->db, job->options, NULL, NULL, NULL);
+    return rc == SQL_OK ? SQL_OK : sql_db_error(job, rc);
+}
+
+/* SQL text and public bindings are separate. Only an anonymous ? and a single statement are accepted. */
+static const char *sql_skip(const char *tail) {
+    for (;;) {
+        while (isspace((unsigned char)*tail) || *tail == ';') tail++;
+        if (strncmp(tail, "\xef\xbb\xbf", 3) == 0) {
+            tail += 3;
+        } else if (tail[0] == '-' && tail[1] == '-') {
+            while (*tail && *tail != '\n') tail++;
+        } else if (tail[0] == '/' && tail[1] == '*') {
+            const char *end = strstr(tail + 2, "*/");
+            if (!end) return tail + strlen(tail);
+            tail = end + 2;
+        } else {
+            return tail;
+        }
+    }
+}
+
+static int sql_keyword(const char *sql, const char *word) {
+    size_t n = strlen(word);
+    return strncasecmp(sql, word, n) == 0 && !isalnum((unsigned char)sql[n]) && sql[n] != '_';
+}
+
+static int sql_pragma(const char *sql) {
+    sql = sql_skip(sql);
+    if (sql_keyword(sql, "explain")) {
+        sql = sql_skip(sql + 7);
+        if (sql_keyword(sql, "query")) {
+            sql = sql_skip(sql + 5);
+            if (sql_keyword(sql, "plan")) sql = sql_skip(sql + 4);
+        }
+    }
+    return sql_keyword(sql, "pragma");
+}
+
+/* sqlite3_complete understands quoted semicolons and trigger bodies. Validate before prepare, since some PRAGMAs
+ * take effect during prepare itself. The SQL belongs to this job, so it can be terminated briefly at each boundary. */
+static int sql_single_statement(SqlJob *job) {
+    char *start = (char *)sql_skip(job->text);
+    char *end = start;
+    while ((end = strchr(end, ';')) != NULL) {
+        end++;
+        if (!*sql_skip(end)) return 1;
+        char saved = *end;
+        *end = 0;
+        int complete = sq.complete(start);
+        *end = saved;
+        if (complete) {
+            job->prepare_error = 1;
+            sql_fail(job, SQL_ERROR, "expected one SQL statement");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int sql_ignore_pragma(void *arg, int action, const char *name, const char *value,
+                             const char *schema, const char *source) {
+    (void)arg; (void)name; (void)value; (void)schema; (void)source;
+    return action == SQL_AUTH_PRAGMA ? SQL_AUTH_IGNORE : SQL_OK;
+}
+
+/* SQLite can apply a PRAGMA during prepare before encountering a syntax error. Ask the same parser to validate
+ * the entire statement with PRAGMA actions suppressed, then let SQLite prepare it normally. */
+static int sql_check_pragma(SqlJob *job) {
+    SqlDb *db = job->conn->db;
+    int rc = sq.set_authorizer(db, sql_ignore_pragma, NULL);
+    if (rc != SQL_OK) return sql_db_error(job, rc);
+    SqlStmt *stmt = NULL;
+    const char *tail = NULL;
+    rc = sq.prepare_v3(db, job->text, -1, 0, &stmt, &tail);
+    if (rc != SQL_OK) {
+        job->prepare_error = rc == SQL_ERROR;
+        sql_db_error(job, rc);
+    } else if (!stmt || *sql_skip(tail)) {
+        job->prepare_error = 1;
+        sql_fail(job, SQL_ERROR, "expected one SQL statement");
+    }
+    sq.finalize(stmt);
+    sq.set_authorizer(db, NULL, NULL);
+    return job->code;
+}
+
+static SqlStmt *sql_prepare(SqlJob *job, int *cached) {
+    SqlConn *conn = job->conn;
+    /* Some PRAGMAs execute at prepare time. Always prepare them anew. */
+    *cached = !sql_pragma(job->text);
+    SqlCached *oldest = &conn->cache[0];
+    for (size_t i = 0; i < SQL_CACHE_SIZE; i++) {
+        SqlCached *entry = &conn->cache[i];
+        if (entry->stmt && strcmp(entry->sql, job->text) == 0) {
+            entry->used = ++conn->use_clock;
+            *cached = 2;
+            return entry->stmt;
+        }
+        if (entry->used < oldest->used) oldest = entry;
+    }
+    SqlStmt *stmt = NULL;
+    const char *tail = NULL;
+    int rc = sq.prepare_v3(conn->db, job->text, -1, SQL_PERSISTENT, &stmt, &tail);
+    if (rc != SQL_OK) {
+        job->prepare_error = rc == SQL_ERROR;
+        sql_db_error(job, rc);
+    } else if (!stmt || *sql_skip(tail)) {
+        job->prepare_error = 1;
+        sql_fail(job, SQL_ERROR, "expected one SQL statement");
+    } else {
+        for (int i = 1; i <= sq.bind_parameter_count(stmt); i++) {
+            if (sq.bind_parameter_name(stmt, i)) {
+                sql_fail(job, SQL_RANGE, "use anonymous ? placeholders for SQL parameters");
+                break;
+            }
+        }
+    }
+    if (job->code) { sq.finalize(stmt); return NULL; }
+    if (!*cached) return stmt;
+    char *key = strdup(job->text);
+    if (!key) {
+        sq.finalize(stmt);
+        sql_fail(job, SQL_NOMEM, "could not cache the SQLite statement");
+        return NULL;
+    }
+    sq.finalize(oldest->stmt);
+    free(oldest->sql);
+    *oldest = (SqlCached){key, stmt, ++conn->use_clock};
+    return stmt;
+}
+
+/* Wire format with std/sqlite3.tom: big-endian lengths/numbers and SQLite type tags. Every buffer is owned by its job. */
+typedef struct { const unsigned char *at, *end; } SqlInput;
+static const unsigned char *sql_take(SqlInput *in, size_t count) {
+    if (count > (size_t)(in->end - in->at)) return NULL;
+    const unsigned char *start = in->at;
+    in->at += count;
+    return start;
+}
+
+static int sql_read(SqlInput *in, int size, uint64_t *value) {
+    const unsigned char *p = sql_take(in, (size_t)size);
+    if (!p) return 0;
+    *value = 0;
+    for (int i = 0; i < size; i++) *value = (*value << 8) | p[i];
+    return 1;
+}
+
+static int sql_pragma_bindings(SqlJob *job, SqlInput in, uint64_t rows) {
+    for (uint64_t r = 0; r < rows; r++) {
+        uint64_t count;
+        if (!sql_read(&in, 4, &count) || count)
+            return sql_fail(job, SQL_RANGE, "PRAGMA statements take no SQLite bindings");
+    }
+    return SQL_OK;
+}
+
+static int sql_bind(SqlJob *job, SqlStmt *stmt, SqlInput *in) {
+    uint64_t count;
+    if (!sql_read(in, 4, &count) || count != (uint64_t)sq.bind_parameter_count(stmt))
+        return sql_fail(job, SQL_RANGE, "the number of parameters does not match the SQL statement");
+    for (int i = 1; i <= (int)count; i++) {
+        uint64_t type, word;
+        int rc;
+        if (!sql_read(in, 1, &type)) break;
+        if (type == SQL_NULL) {
+            rc = sq.bind_null(stmt, i);
+        } else if (type == SQL_INTEGER || type == SQL_FLOAT) {
+            if (!sql_read(in, 8, &word)) break;
+            if (type == SQL_INTEGER) {
+                int64_t value;
+                memcpy(&value, &word, 8);
+                rc = sq.bind_int64(stmt, i, value);
+            } else {
+                double value;
+                memcpy(&value, &word, 8);
+                rc = sq.bind_double(stmt, i, value);
+            }
+        } else if (type == SQL_TEXT || type == SQL_BLOB) {
+            if (!sql_read(in, 4, &word)) break;
+            if (word > INT32_MAX) return sql_fail(job, SQL_TOOBIG, "a SQLite parameter is too large");
+            const unsigned char *p = sql_take(in, (size_t)word);
+            if (!p) break;
+            /* SQLITE_STATIC: the statement's bindings are cleared before this job's input is freed. */
+            rc = type == SQL_TEXT ? sq.bind_text(stmt, i, (const char *)p, (int)word, NULL)
+                                  : sq.bind_blob(stmt, i, p, (int)word, NULL);
+        } else break;
+        if (rc != SQL_OK) return sql_db_error(job, rc);
+        if (i == (int)count) return SQL_OK;
+    }
+    return count == 0 ? SQL_OK : sql_fail(job, SQL_MISUSE, "invalid SQLite parameter buffer");
+}
+
+static int sql_write(SqlJob *job, const void *data, size_t size) {
+    if (size > SIZE_MAX - job->result_len || job->result_len + size > INT64_MAX)
+        return sql_fail(job, SQL_TOOBIG, "the SQLite result is too large");
+    size_t used = job->result_len + size;
+    if (used > job->result_cap) {
+        size_t cap = job->result_cap ? job->result_cap : 128;
+        while (cap < used) cap = cap > SIZE_MAX / 2 ? used : cap * 2;
+        unsigned char *buffer = realloc(job->result, cap);
+        if (!buffer) return sql_fail(job, SQL_NOMEM, "could not allocate the SQLite result");
+        job->result = buffer;
+        job->result_cap = cap;
+    }
+    if (size) memcpy(job->result + job->result_len, data, size);
+    job->result_len = used;
+    return SQL_OK;
+}
+
+static int sql_write_number(SqlJob *job, uint64_t word, int size) {
+    unsigned char bytes[8];
+    for (int i = size - 1; i >= 0; i--) { bytes[i] = (unsigned char)word; word >>= 8; }
+    return sql_write(job, bytes, (size_t)size);
+}
+
+static int sql_write_data(SqlJob *job, const void *data, size_t size) {
+    int rc = sql_write_number(job, size, 4);
+    return rc == SQL_OK ? sql_write(job, data, size) : rc;
+}
+
+static int sql_columns(SqlJob *job, SqlStmt *stmt) {
+    int count = sq.column_count(stmt);
+    int rc = sql_write_number(job, (uint64_t)count, 4);
+    for (int i = 0; i < count && rc == SQL_OK; i++) {
+        const char *name = sq.column_name(stmt, i);
+        rc = name ? sql_write_data(job, name, strlen(name)) : sql_db_error(job, SQL_NOMEM);
+    }
+    return rc;
+}
+
+static int sql_row(SqlJob *job, SqlStmt *stmt) {
+    int rc = SQL_OK;
+    for (int i = 0; i < sq.column_count(stmt) && rc == SQL_OK; i++) {
+        int type = sq.column_type(stmt, i);
+        rc = sql_write_number(job, (uint64_t)type, 1);
+        if (rc != SQL_OK) break;
+        if (type == SQL_INTEGER) rc = sql_write_number(job, (uint64_t)sq.column_int64(stmt, i), 8);
+        else if (type == SQL_FLOAT) {
+            double value = sq.column_double(stmt, i);
+            uint64_t bits;
+            memcpy(&bits, &value, 8);
+            rc = sql_write_number(job, bits, 8);
+        } else if (type == SQL_TEXT || type == SQL_BLOB) {
+            const void *p = type == SQL_TEXT ? sq.column_text(stmt, i) : sq.column_blob(stmt, i);
+            int size = sq.column_bytes(stmt, i);
+            if (!p && (type == SQL_TEXT || sq.extended_errcode(job->conn->db) == SQL_NOMEM))
+                rc = sql_db_error(job, SQL_NOMEM);
+            else rc = sql_write_data(job, p, (size_t)size);
+        }
+    }
+    return rc;
+}
+
+static int sql_cancel_requested(void *arg) { return blocking_cancelled(arg); }
+
+static int64_t sql_total_changes(SqlDb *db) {
+    return sq.total_changes64 ? sq.total_changes64(db) : sq.total_changes(db);
+}
+
+static void sql_step_error(SqlJob *job, int rc, int cached) {
+    sql_db_error(job, rc);
+    if (rc == SQL_ERROR && cached == 2) {
+        /* A cached statement can fail to reprepare during step. Probe the same text after saving the original error. */
+        SqlStmt *probe = NULL;
+        job->prepare_error = sq.prepare_v3(job->conn->db, job->text, -1, 0, &probe, NULL) == SQL_ERROR;
+        sq.finalize(probe);
+    }
+}
+
+static void sql_statement(SqlJob *job) {
+    SqlDb *db = job->conn->db;
+    uint64_t rows = 0, count = 0;
+    SqlInput in = {job->params, job->params + job->param_len};
+    if (!sql_read(&in, 4, &rows)) {
+        sql_fail(job, SQL_MISUSE, "invalid SQLite parameter buffer");
+        return;
+    }
+    if (!rows) {
+        if (sql_write_number(job, 0, 8) == SQL_OK)
+            sql_write_number(job, (uint64_t)sq.last_insert_rowid(db), 8);
+        return;
+    }
+    if (!sql_single_statement(job) ||
+        (sql_pragma(job->text) && (sql_pragma_bindings(job, in, rows) != SQL_OK || sql_check_pragma(job) != SQL_OK))) return;
+    sq.progress_handler(db, 1000, sql_cancel_requested, &job->job);
+    /* A native busy wait can outlast sqlite3_interrupt. Check again at the commit boundary, after SQLite
+     * has obtained the locks it needs, for both explicit COMMIT and an autocommit write. */
+    sq.commit_hook(db, sql_cancel_requested, &job->job);
+    int cached;
+    SqlStmt *stmt = sql_prepare(job, &cached);
+    for (uint64_t row = 0; stmt && !job->code && row < rows; row++) {
+        if (blocking_cancelled(&job->job)) { sql_fail(job, SQL_INTERRUPT, "the SQLite statement was cancelled"); break; }
+        if (sql_bind(job, stmt, &in) != SQL_OK) break;
+        int64_t before = sql_total_changes(db);
+        int rc = sq.step(stmt);
+        if (rc != SQL_ROW && rc != SQL_DONE) sql_step_error(job, rc, cached);
+        if (!job->code && job->kind == SQL_QUERY) sql_columns(job, stmt);
+        while (rc == SQL_ROW && !job->code) {
+            if (blocking_cancelled(&job->job)) { sql_fail(job, SQL_INTERRUPT, "the SQLite statement was cancelled"); break; }
+            if (job->kind == SQL_QUERY && sql_row(job, stmt) != SQL_OK) break;
+            rc = sq.step(stmt);
+        }
+        if (rc != SQL_ROW && rc != SQL_DONE && !job->code) sql_step_error(job, rc, cached);
+        if (rc == SQL_DONE && sql_total_changes(db) != before)
+            count += (uint64_t)(sq.changes64 ? sq.changes64(db) : sq.changes(db));
+        sq.reset(stmt);
+        sq.clear_bindings(stmt);
+    }
+    if (cached && stmt) sq.clear_bindings(stmt);     /* a partially bound row can fail before step */
+    if (!cached) sq.finalize(stmt);
+    sq.commit_hook(db, NULL, NULL);
+    sq.progress_handler(db, 0, NULL, NULL);
+    if (!job->code && job->kind != SQL_QUERY) {
+        if (sql_write_number(job, count, 8) == SQL_OK)
+            sql_write_number(job, (uint64_t)sq.last_insert_rowid(db), 8);
+    }
+}
+
+static void sql_run(BlockingJob *base) {
+    SqlJob *job = (SqlJob *)base;
+    SqlConn *conn = job->conn;
+    if (job->kind == SQL_OPEN) {
+        sql_open_job(job);
+        return;
+    }
+    if (job->kind == SQL_CLOSE) {
+        for (size_t i = 0; i < SQL_CACHE_SIZE; i++) {
+            sq.finalize(conn->cache[i].stmt);
+            free(conn->cache[i].sql);
+        }
+        sq.close_v2(conn->db);             /* SQLite also rolls back any open transaction on close */
+        conn->db = NULL;
+        return;
+    }
+    if (conn->needs_reset || job->kind == SQL_RESET) {
+        if (!sq.get_autocommit(conn->db)) {
+            int rc = sq.exec(conn->db, "ROLLBACK", NULL, NULL, NULL);
+            if (rc != SQL_OK) conn->broken = sql_db_error(job, rc);
+        }
+        conn->needs_reset = 0;
+    }
+    if (job->kind != SQL_RESET && !job->code) {
+        if (conn->broken) {
+            sql_fail(job, conn->broken, "the SQLite connection could not be reset after rollback");
+        } else {
+            pthread_mutex_lock(&blocking_lock);
+            job->interruptible = !base->cancelled;
+            pthread_mutex_unlock(&blocking_lock);
+            if (job->interruptible) sql_statement(job);
+            pthread_mutex_lock(&blocking_lock);
+            job->interruptible = 0;
+            pthread_mutex_unlock(&blocking_lock);
+        }
+    }
+    conn->lane.holds_locks = !sq.get_autocommit(conn->db);
+}
+
+static void sql_interrupt(BlockingJob *base) {
+    SqlJob *job = (SqlJob *)base;
+    if (job->interruptible) sq.interrupt(job->conn->db);
+}
+
+static void sql_abandon(BlockingJob *base) {
+    SqlJob *job = (SqlJob *)base;
+    job->conn->pending_rollbacks++;
+}
+
+static SqlJob *sql_new_job(SqlConn *conn, int kind);
+static void sql_detached(SqlConn *conn, int kind) {
+    SqlJob *job = sql_new_job(conn, kind);
+    job->job.owned = 0;
+    job->submitted = 1;
+    blocking_submit(&job->job);
+}
+
+static void sql_dispose(BlockingJob *base) {
+    SqlJob *job = (SqlJob *)base;
+    SqlConn *conn = job->conn;
+    if (job->kind == SQL_CLOSE) {
+        free(conn);
+    } else if (job->kind == SQL_OPEN && !job->took_connection) {
+        if (conn->db) sql_detached(conn, SQL_CLOSE);
+        else free(conn);
+    } else if (job->kind != SQL_OPEN && job->submitted) {
+        /* A cancelled job may have been skipped entirely. The next job must roll back before it uses the handle. */
+        if (base->cancelled) {
+            conn->pending_rollbacks--;
+            conn->in_transaction = 0;
+            conn->needs_reset = 1;
+            if (!conn->lane.head) sql_detached(conn, SQL_RESET);
+        } else if (job->lease == conn->lease) conn->in_transaction = conn->lane.holds_locks;
+    }
+    free(job->text);
+    free(job->options);
+    free(job->params);
+    free(job->result);
+    free(job->error);
+    free(job);
+}
+
+static SqlJob *sql_new_job(SqlConn *conn, int kind) {
+    SqlJob *job = calloc(1, sizeof *job);
+    if (!job) out_of_memory();             /* allocation on the scheduler, never on a worker */
+    job->kind = kind;
+    job->conn = conn;
+    job->lease = conn->lease;
+    job->job.lane = &conn->lane;
+    job->job.owned = 1;
+    job->job.run = sql_run;
+    job->job.dispose = sql_dispose;
+    /* An exclusive-mode handle can retain file locks even in autocommit mode. */
+    job->job.releases_resource = kind == SQL_CLOSE;
+    if (kind < SQL_RESET) job->job.interrupt = sql_interrupt;
+    if (kind > SQL_OPEN && kind < SQL_RESET) job->job.abandon = sql_abandon;
+    return job;
+}
+
+static char *sql_copy(Str *value) {
+    char *copy = malloc((size_t)value->bytes + 1);
+    if (!copy) out_of_memory();
+    memcpy(copy, value->data, (size_t)value->bytes);
+    copy[value->bytes] = 0;
+    return copy;
+}
+
+int64_t tomato_sql_open(void *path, int64_t flags, int64_t timeout, void *options) {
+    SqlConn *conn = calloc(1, sizeof *conn);
+    if (!conn) out_of_memory();
+    SqlJob *job = sql_new_job(conn, SQL_OPEN);
+    job->text = sql_copy(path);
+    job->options = sql_copy(options);
+    job->readonly = (flags & 1) != 0;
+    job->wal = (flags & 2) != 0;
+    job->foreign_keys = (flags & 4) != 0;
+    job->timeout = (int)timeout;
+    return (int64_t)(intptr_t)job;
+}
+
+int64_t tomato_sql_statement(int64_t handle, int64_t kind, void *text, void *params) {
+    SqlJob *job = sql_new_job((SqlConn *)(intptr_t)handle, (int)kind);
+    job->text = sql_copy(text);
+    job->params = (unsigned char *)sql_copy(params);
+    job->param_len = (size_t)((Str *)params)->bytes;
+    return (int64_t)(intptr_t)job;
+}
+
+int64_t tomato_sql_cleanup(int64_t handle, int64_t close_it, int64_t wait) {
+    SqlConn *conn = (SqlConn *)(intptr_t)handle;
+    int kind = close_it ? SQL_CLOSE : SQL_RESET;
+    if (kind == SQL_RESET) {
+        conn->lease++;
+        conn->in_transaction = 0;
+    }
+    if (!wait) { sql_detached(conn, kind); return 0; }
+    return (int64_t)(intptr_t)sql_new_job(conn, kind);
+}
+
+int64_t tomato_sql_submit(int64_t id) {
+    SqlJob *job = (SqlJob *)(intptr_t)id;
+    int error = blocking_start();
+    if (error) {
+        sql_fail(job, SQL_CANTOPEN, strerror(error));
+        return 0;
+    }
+    job->submitted = 1;
+    blocking_submit(&job->job);
+    return blocking_handle(&job->job);
+}
+
+void tomato_sql_release(int64_t id, int64_t received) {
+    SqlJob *job = (SqlJob *)(intptr_t)id;
+    if (job->submitted) {
+        blocking_release(&job->job, !received && job->job.interrupt != NULL);
+    } else if (job->kind >= SQL_RESET) {
+        /* Cleanup of an open handle still runs if its caller unwinds before registering the wait. */
+        job->job.owned = 0;
+        job->submitted = 1;
+        blocking_submit(&job->job);
+    } else {
+        sql_dispose(&job->job);
+    }
+}
+
+int64_t tomato_sql_code(int64_t id) { return ((SqlJob *)(intptr_t)id)->code; }
+int64_t tomato_sql_preparing(int64_t id) { return ((SqlJob *)(intptr_t)id)->prepare_error; }
+void *tomato_sql_error(int64_t id) {
+    SqlJob *job = (SqlJob *)(intptr_t)id;
+    const char *message = job->error ? job->error : "SQLite operation failed";
+    return utf8_lossy((const unsigned char *)message, (int64_t)strlen(message));
+}
+void *tomato_sql_result(int64_t id) {
+    SqlJob *job = (SqlJob *)(intptr_t)id;
+    return bytes_new(job->result, (int64_t)job->result_len);
+}
+int64_t tomato_sql_connection(int64_t id) {
+    SqlJob *job = (SqlJob *)(intptr_t)id;
+    job->took_connection = 1;
+    return (int64_t)(intptr_t)job->conn;
+}
+int64_t tomato_sql_transaction(int64_t handle) {
+    SqlConn *conn = (SqlConn *)(intptr_t)handle;
+    return conn->in_transaction && !conn->pending_rollbacks;
+}
+#else
+/* connect() reports the native-only driver before calling any of these in the playground. */
+int64_t tomato_sql_open(void *p, int64_t f, int64_t t, void *o) { (void)p; (void)f; (void)t; (void)o; return 0; }
+int64_t tomato_sql_statement(int64_t h, int64_t k, void *s, void *p) { (void)h; (void)k; (void)s; (void)p; return 0; }
+int64_t tomato_sql_cleanup(int64_t h, int64_t c, int64_t w) { (void)h; (void)c; (void)w; return 0; }
+int64_t tomato_sql_submit(int64_t id) { (void)id; return 0; }
+void tomato_sql_release(int64_t id, int64_t received) { (void)id; (void)received; }
+int64_t tomato_sql_code(int64_t id) { (void)id; return 14; }
+int64_t tomato_sql_preparing(int64_t id) { (void)id; return 0; }
+void *tomato_sql_error(int64_t id) { (void)id; return tomato_str_from_cstr("SQLite is only available on native builds"); }
+void *tomato_sql_result(int64_t id) { (void)id; return bytes_new("", 0); }
+int64_t tomato_sql_connection(int64_t id) { (void)id; return 0; }
+int64_t tomato_sql_transaction(int64_t h) { (void)h; return 0; }
+#endif
 
 /* ---- sockets (std/socket.tom): TCP over non-blocking descriptors. Every call returns at once; when it would block it
  * fails with kind SK_AGAIN and the library waits with await _fd_wait(fd, mode), then calls it again. A failing call sets
