@@ -15,8 +15,8 @@
 !tomato_proc_text_size(text: str) -> int
 !tomato_proc_write(fd: int, text: str, off: int) -> int
 !tomato_proc_close(fd: int)
-!tomato_proc_poll(pid: int, info: list[int]) -> int
-!tomato_proc_reap(pid: int, info: list[int]) -> int
+!tomato_proc_poll(pid: int, report: int, info: list[int]) -> int
+!tomato_proc_reap(pid: int, report: int, info: list[int]) -> int
 !tomato_proc_kill(pid: int, sig: int) -> int
 !tomato_pstream_close(h: int)
 !tomato_pstream_fd(h: int) -> int
@@ -436,13 +436,15 @@ export class Process:
     signal: int = 0
     cpu: float = 0.0             # once it has ended: the CPU time (seconds) it and the programs it waited for used
     private fd_in: int = -1      # the write end of its standard input; -1 once closed or when it is not a pipe
+    private report: int = -1     # the native REPL's exit record, if a monitor owns the program
     private pipe_in: bool = False
     private ended: bool = False
 
     @init
-    def make(self, pid: int, fd_in: int, out_h: int, err_h: int):
+    def make(self, pid: int, fd_in: int, out_h: int, err_h: int, _report: int = -1):
         self.pid = pid
         self.fd_in = fd_in
+        self.report = _report
         self.pipe_in = fd_in >= 0
         self.stdout = PipeReader('standard output', out_h)
         self.stderr = PipeReader('standard error', err_h)
@@ -481,7 +483,7 @@ export class Process:
             self.stdout.pull()         # full pipe while wait() or done() is waiting for it to end
             self.stderr.pull()
         info: list[int] = []
-        r = !tomato_proc_poll(self.pid, info)
+        r = !tomato_proc_poll(self.pid, self.report, info)
         if r == 1:
             self.status = info[0]
             self.signal = info[1]
@@ -528,7 +530,7 @@ export class Process:
         if not self.reap():
             _r = !tomato_proc_kill(self.pid, 9)
             info: list[int] = []
-            if !tomato_proc_reap(self.pid, info) == 1:
+            if !tomato_proc_reap(self.pid, self.report, info) == 1:
                 self.status = info[0]
                 self.signal = info[1]
                 self.cpu = float(info[2]) / 1000000.0
@@ -573,7 +575,7 @@ export def spawn(args: list[str], capture: bool = True, cwd: str | None = None, 
         if info[0] == 1:
             _raise(kind, !tomato_os_error(f"change to the directory '{where}' to run '{args[0]}'"))
         _raise_start(kind, args[0], where, cwd is not None, !tomato_os_error(f"run '{args[0]}'"))
-    return Process(info[0], info[1], info[2], info[3])
+    return Process(info[0], info[1], info[2], info[3], info[4])
 
 # collects what a stream writes, for run_async
 async def _collect(r: PipeReader) -> str:
@@ -650,7 +652,7 @@ export async def run_async(args: list[str], capture: bool = True, cwd: str | Non
         if info[0] == 1:
             _raise(kind, !tomato_os_error(f"change to the directory '{where}' to run '{args[0]}'"))
         _raise_start(kind, args[0], where, cwd is not None, !tomato_os_error(f"run '{args[0]}'"))
-    p = Process(info[0], info[1], info[2], info[3])
+    p = Process(info[0], info[1], info[2], info[3], info[4])
     readers: list[task[str]] = []
     feeders: list[task[str]] = []
     timers: list[task[str]] = []

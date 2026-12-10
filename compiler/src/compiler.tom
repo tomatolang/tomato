@@ -1617,6 +1617,11 @@ class Mod:
     src_dir: str = ''                  # the src/ folder of the project (with its closing slash), searched after the program's own folder (D94b): a test in tests/ imports the modules of src/
     src_used: list[str] = []           # the modules that were read from src_dir
     repl_session: bool = False          # a generated native or web REPL candidate
+    repl_line: int = 0                 # first source line to execute when resuming a REPL checkpoint
+    repl_native: bool = False
+    repl_entry: str = ''
+    repl_inputs: list[str] = []
+    repl_outputs: list[str] = []
     all_entries: bool = False          # a built program (D94b): every entry is in it, and its first command-line word names the one to run
     test_driver: bool = False          # the entry is `test` (D122a): the generated driver calls testing._run_all, which testing does not export; compile_with lets that one name through
     entry_map: list[str] = []          # all_entries: for each entry, `NAME TAB FUNCTION`: the function (or the generated driver of a group) that NAME runs
@@ -1689,6 +1694,9 @@ class Mod:
         code = len(self.codes) + 1
         self.code_index[t] = code
         return code
+
+    def repl_metadata(self) -> str:
+        return ''.join([f';~type {t}\n' for t in self.codes] + [f';~in {s}\n' for s in self.repl_inputs] + [f';~out {s}\n' for s in self.repl_outputs])
 
     def error_kind(self, message: str) -> int:
         # compiler-emitted runtime failures use the longest matching runtime prefix in std/errors.txt
@@ -2541,6 +2549,8 @@ class Mod:
         self.instance_count += 1
         info.targs = binds
         info.key = f'{self.base_of(gkey)}.g{self.instance_count}'
+        if self.repl_line > 0:
+            info.key = f'{self.base_of(gkey)}.g.' + encode(name).hex()
         self.instance_funcs[name] = info.key
         self.infos.append(info)
         self.func_nodes.append(node)
@@ -2928,6 +2938,9 @@ class Gen:
     slot_count: int = 0
     line: int = 0
     fname: str = ''           # the function's name as a call trace shows it (Class.method for a method)
+    repl_scope: str = ''
+    repl_lambdas: int = 0
+    repl_bound: list[str] = []
     in_const: str = ''        # the constant whose expression is being compiled (D181a), or ''
     owner: str = ''           # the class whose method is being compiled, or ''
     in_init: bool = False
@@ -8590,12 +8603,16 @@ class Gen:
             if res == '' or res == 'None':
                 raise CompileError('the body of this lambda gives no value', n.line)
         self.mod.lambda_count += 1
-        fname = f'_lambda{self.mod.lambda_count}'
+        serial = str(self.mod.lambda_count)
+        if self.mod.repl_line > 0 and self.repl_scope != '':
+            self.repl_lambdas += 1
+            serial = encode(self.repl_scope).hex() + '.' + str(self.repl_lambdas)
+        fname = '_lambda' + serial
         # the captured values, read now (by value), in the order the body first uses them
         held_before = len(self.held)
         values: list[Ex] = []
         fields: list[FieldInfo] = []
-        cname = f'def.lambda.{self.mod.lambda_count}'
+        cname = 'def.lambda.' + serial
         for u in caps:
             rd = mk('Name', n.line, [vs(u)])
             rd.unset = name_unset(body, u)
@@ -8745,6 +8762,10 @@ class Gen:
         self.emit(f'{at} = getelementptr i8, ptr {fv.reg}, i64 16')
         callee = self.tmp('code')
         self.emit(f'{callee} = load ptr, ptr {at}')
+        if self.mod.repl_native:
+            actual = self.tmp('currentcode')
+            self.emit(f'{actual} = call ptr @tomato_repl_function(ptr {callee})')
+            callee = actual
         result = ex('', '')
         if res == 'None':
             self.emit('call void ' + callee + '(' + ', '.join(parts) + ')')
@@ -10670,6 +10691,59 @@ class Gen:
         self.opt_end = self.opt_on_names()
         self.opt_pop_to(opt_depth)
         self.end_block_narrowing(depth)
+
+    def repl_slots(self, call: str) -> list[str]:
+        # The slot owns its value before and after a cell. Transfer that ownership between the
+        # saved session and the normal locals so the function's usual cleanup still applies.
+        names = [n for n in self.slots if n in self.repl_bound]
+        names.sort()
+        meta: list[str] = []
+        for i, name in enumerate(names):
+            ty = self.types[name]
+            slot = self.slots[name]
+            lt = llvm_type(ty)
+            size = self.tmp('replsize')
+            self.emit(f'{size} = ptrtoint ptr getelementptr ({lt}, ptr null, i32 1) to i32')
+            self.emit(f'call void @tomato_repl_{call}(i32 {i}, ptr {slot}, i32 {size})')
+            meta.append(name + ' ' + ty)
+        return meta
+
+    def repl_block(self, body: list[Node]):
+        for stmt in body:
+            bound_names(stmt, self.repl_bound)
+        split = 0
+        while split < len(body) and body[split].line < self.mod.repl_line:
+            split += 1
+        resume = self.tmp('resume')
+        has = self.tmp('resuming')
+        self.emit(f'{resume} = call i32 @tomato_repl_resuming()')
+        self.emit(f'{has} = icmp ne i32 {resume}, 0')
+        self.cond_br(has, 'repl.load', 'repl.history')
+        self.place('repl.history')
+        self.block(body[:split])
+        if not self.terminated:
+            self.br('repl.cell')
+        self.place('repl.load')
+        self.mod.repl_inputs = self.repl_slots('take')
+        self.br('repl.cell')
+        self.place('repl.cell')
+        self.block(body[split:])
+
+    def repl_finish(self):
+        if self.mod.repl_native:
+            # Even on error, keep cell locals alive until the worker exits. Releasing a File
+            # here would close it and flush its buffers before the backup can resume.
+            self.mod.repl_outputs = self.repl_slots('save')
+            return
+        pending = self.tmp('pending')
+        failed = self.tmp('failed')
+        self.emit(f'{pending} = load ptr, ptr @tomato_exc')
+        self.emit(f'{failed} = icmp ne ptr {pending}, null')
+        self.cond_br(failed, 'repl.release', 'repl.save')
+        self.place('repl.save')
+        self.mod.repl_outputs = self.repl_slots('save')
+        self.br('repl.release')
+        self.place('repl.release')
 
     def push_loop(self, brk: str, cont: str):
         if self.loop_depth < len(self.breaks):
@@ -13806,7 +13880,9 @@ def finish_function(g: Gen, symbol: str, sig: list[str], ret: str):
     b = Body()
     b.symbol = symbol
     b.epilogue = len(g.lines)
-    g.lines.append('epilogue:')
+    g.place('epilogue')
+    if g.mod.repl_line > 0 and symbol == '@tomato.' + g.mod.repl_entry:
+        g.repl_finish()
     for reg in g.rc_slots:
         o = g.tmp('rel')
         g.lines.append(f'  {o} = load ptr, ptr {reg}')
@@ -14069,6 +14145,8 @@ def compile_function(f: Node, mod: Mod, info: FuncInfo, small: bool = False):
     if info.access != '':
         g.owner = info.access         # a lambda written in a method may use its class's private names
     g.fname = trace_name(info)
+    if mod.repl_line > 0:
+        g.repl_scope = info.owner + ':' + info.key
     g.in_init = info.is_init
     g.ret = info.ret
     big = ''
@@ -14122,7 +14200,10 @@ def compile_function(f: Node, mod: Mod, info: FuncInfo, small: bool = False):
                 g.facts = facts_set(g.facts, name, rng(SMALL_LO, SMALL_HI))
     if restart:
         g.bail = 'restart'
-    g.block(val_nodes(f.fields[3]))
+    if mod.repl_line > 0 and info.key == mod.repl_entry:
+        g.repl_block(val_nodes(f.fields[3]))
+    else:
+        g.block(val_nodes(f.fields[3]))
     g.bail = ''
     # a parameter that the body never assigns keeps the caller's reference for as long as the call lasts (the caller holds one
     # during the call), so it needs no reference of its own: no retain now and no release in the epilogue
@@ -14195,6 +14276,8 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     if info.access != '':
         g.owner = info.access         # a lambda written in a method may use its class's private names
     g.fname = trace_name(info)
+    if mod.repl_line > 0:
+        g.repl_scope = info.owner + ':' + info.key
     g.is_async = True
     g.ret = info.ret
     g.ret_yields = info.yields
@@ -14212,7 +14295,10 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
         sig.append(f'{llvm_type(types[k])} %arg.{name}')
     g.line = f.line
     g.check_cancel()                  # cancelled before it ever ran
-    g.block(val_nodes(f.fields[3]))
+    if mod.repl_line > 0 and info.key == mod.repl_entry:
+        g.repl_block(val_nodes(f.fields[3]))
+    else:
+        g.block(val_nodes(f.fields[3]))
     end_body(g, f, info)
     # the frame's type: the fixed fields, then one per variable
     result_ty = info.ret if info.ret != '' else 'u64'
@@ -14236,6 +14322,9 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
         if ' ; @tomato.' in line:               # a check_error: it stays a test (see finish_bodies)
             g.lines[k] = line[:line.find(' ; @tomato.')]
     # the resume function
+    g.place('epilogue')
+    if mod.repl_line > 0 and info.key == mod.repl_entry:
+        g.repl_finish()
     text = f'define void {sym}.resume(ptr %frame) {{\nentry:\n'
     if info.ret != '':
         # in the frame, not on the stack: a finally that runs after the return can wait, and the value must still be there
@@ -14246,7 +14335,6 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
         text += f' i64 {str(i + 1)}, label %rs.{str(i + 1)}'
     text += ' ]\nstart:\n'
     text += '\n'.join(g.lines) + '\n'
-    text += 'epilogue:\n'
     for reg in g.rc_slots:
         o = g.tmp('rel')
         text += f'  {o} = load ptr, ptr {reg}\n  store ptr null, ptr {reg}\n  call void @{g.slot_release(reg)}(ptr {o})\n'
@@ -14411,7 +14499,8 @@ def fn_statics(mod: Mod) -> str:
             for k, t in enumerate(info.ptypes):
                 sig.append(f'{llvm_type(t)} %a{k}')
                 args.append(f'{llvm_type(t)} %a{k}')
-            text += f'define private {ret} {target}(' + ', '.join(sig) + ') {\n'
+            visibility = '' if mod.repl_native else 'private '
+            text += f'define {visibility}{ret} {target}(' + ', '.join(sig) + ') {\n'
             if ret == 'void':
                 text += f'  tail call void {sym}(' + ', '.join(args) + ')\n  ret void\n}\n'
             else:
@@ -14514,7 +14603,7 @@ def runtime_tables(mod: Mod) -> str:
             kinds[slot] = 'i32 16385'         # bit 14: a File, whose stream the runtime closes when it is freed; it has no fields to walk
             extra += '@tomato.offs.' + str(slot) + ' = constant [2 x i32] [i32 -1, i32 -1]\n'
             offsets[slot] = f'ptr @tomato.offs.{slot}'
-        elif is_class(code):
+        elif is_class(code) and mod.has_class(code[1:]):
             c = mod.find_class(code[1:], 0)
             kinds[slot] = 'i32 1'
             if c.is_frame:
@@ -14584,6 +14673,11 @@ def runtime_tables(mod: Mod) -> str:
     t += '@tomato_exc_line = global i32 0\n'
     t += '@tomato_exc_rt = global i32 0\n'
     t += '@tomato_exc_seen = global i32 0\n'
+    if mod.repl_line > 0:
+        t = '@tomato_exc = external global ptr\n'
+        t += '@tomato_exc_line = external global i32\n'
+        t += '@tomato_exc_rt = external global i32\n'
+        t += '@tomato_exc_seen = external global i32\n'
     t += extra
     t += '@tomato_class_names = constant [' + count + ' x ptr] [' + ', '.join(names) + ']\n'
     t += '@tomato_parents = global [' + count + ' x i64] [' + ', '.join(zeros) + ']\n'
@@ -14899,6 +14993,14 @@ def entry_wrapper(info: FuncInfo, mod: Mod, symbol: str = '') -> str:
     if mod.repl_session:
         mod.declare('declare void @tomato_repl_exit_track()')
         out += '  call void @tomato_repl_exit_track()\n'
+    if mod.repl_line > 0:
+        mod.declare('declare void @tomato_set_tables(ptr, ptr, ptr, ptr)')
+        mod.declare('declare i32 @tomato_repl_resuming()')
+        mod.declare('declare void @tomato_repl_take(i32, ptr, i32)')
+        mod.declare('declare void @tomato_repl_save(i32, ptr, i32)')
+        if mod.repl_native:
+            mod.declare('declare ptr @tomato_repl_function(ptr)')
+        out += '  call void @tomato_set_tables(ptr @tomato_kinds, ptr @tomato_offsets, ptr @tomato_parents, ptr @tomato_class_names)\n'
     out += f'  call void @tomato_set_usage(ptr @.u.{sym}.entry, ptr @.u.{sym}.names, ptr @.u.{sym}.args, ptr {prog})\n'
     if info.has_varargs:
         out += f'  %ok = icmp sge i32 %n, {low}\n'
@@ -15018,7 +15120,9 @@ def entry_wrapper(info: FuncInfo, mod: Mod, symbol: str = '') -> str:
         out += f'  call void @tomato_bf_free(i64 {reg})\n'
     if mod.cinit:
         out += '  call void @tomato.const.fini()\n'
-    out += '  call void @tomato_leak_check()\n  %rc = call i32 @tomato_exit_code()\n  ret i32 %rc\n}\n'
+    if mod.repl_line == 0:
+        out += '  call void @tomato_leak_check()\n'
+    out += '  %rc = call i32 @tomato_exit_code()\n  ret i32 %rc\n}\n'
     return out
 
 def set_args_text() -> str:
@@ -16463,6 +16567,8 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
                 raise CompileError('an entry point (a function marked with @main or similar) cannot return a value', item.line)
     if entry == '':
         no_entry_error(entry_name, entries_hint(user))
+    if mod.repl_line > 0:
+        mod.repl_entry = mod.find(entry, 1).key
     # the output is collected in a list and joined once: appending to one string that grows to megabytes copies it every time
     bodies: list[str] = []
     for k, f in enumerate(funcs):
@@ -16527,6 +16633,8 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
     out.append('\n')
     out.extend(bodies)
     out.append(wrapper)
+    if mod.repl_line > 0:
+        out.append(mod.repl_metadata())
     if mod.mode == 2:
         out.append('!0 = !{!"branch_weights", i32 1, i32 100000}\n')      # loop bailouts, see Gen.cold_br
         out.append('!1 = !{!"branch_weights", i32 1, i32 10}\n')          # runtime errors, see Gen.fail_with
@@ -16558,6 +16666,17 @@ export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: s
         mod.embedded = embedded
         mod.all_entries = all_entries
         mod.repl_session = src.endswith('\n# tomato-repl-session\n')
+        if mod.repl_session:
+            trailer = src.rfind('\n# tomato-repl-step ')
+            if trailer >= 0:
+                rows = src[trailer + 20:].split('\n')
+                if rows[0].isdigit():
+                    mod.repl_line = int(rows[0])
+                    for row in rows[1:]:
+                        if row.startswith('# tomato-repl-type '):
+                            mod.code_of(row[19:])
+                        elif row == '# tomato-repl-native':
+                            mod.repl_native = True
         for seed_line in seeds:
             seed_parts = seed_line.split('\t')
             mod.seed_files[seed_parts[0]] = seed_parts[1]

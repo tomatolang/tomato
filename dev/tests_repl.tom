@@ -4,8 +4,10 @@
 import os
 import ospath
 import host
-from suite import Test, Run, holds_in_order
+from suite import Test, Run
 from tests_cli import tom, cli_setup, head
+
+const REPLAY_NOTICE = 'note: applying this replacement reruns earlier cells.'
 
 export def names() -> list[str]:
     return ['t_cli_repl_1', 't_cli_repl_2', 't_cli_repl_host', 't_cli_repl_redef', 't_cli_repl_polish']
@@ -130,6 +132,10 @@ async def repl_2(r: Run, t: Test, part: str):
         t.check('repl: += works', '8', await repl(r, t, 'x = 5\nx += 3\nx\n', False))
         t.check('repl: input asks once, then the answer is replayed', 'Name? Ann\nhi Ann\nAnn', await repl(r, t, "name = await input('Name? ')\nAnn\nprint('hi', name)\nprint(name)\n", False))
         t.check('repl: async functions and start work', '3\n6', await repl(r, t, 'async def f(x: int) -> int:\n    return x + 1\n\nprint(await f(2))\nt = start f(5)\nprint(await t)\n', False))
+        cells = "async def ask() -> str:\n    return await input('first? ')\n\nprint(await ask())\nfirst\nprint(await input('second? '))\nsecond\n"
+        cells += "async def ask() -> str:\n    return 'fixed'\n\nprint(await input('third? '))\nthird\n"
+        t.check('repl: a new cell reads fresh input after a redefinition',
+            'first? first\nfirst\nsecond? second\nsecond\nthird? third\nthird', await repl(r, t, cells, False))
     elif part == '3':
         env: dict[str, str] = {}
         env['TOMATO_JSC'] = '/nonexistent'
@@ -152,31 +158,96 @@ async def repl_host(r: Run, t: Test):
     t.check('repl: the environment is the real one', 'from-the-test True', await repl(r, t, "import os\nprint(os.getenv('TOMATO_REPL_HOST_TEST'), os.getpid() > 1)\n", True, [], env2))
     t.check('repl: sys.run starts a process', 'x 0', await repl(r, t, "import sys\nr = sys.run(['echo', 'x'])\nprint(r.stdout.strip(), r.status)\n"))
     t.check("repl: the platform is the real one, not the browser's", 'True', await repl(r, t, "import sys\nprint(sys.platform() != 'wasi')\n"))
+    writes = hd + '/writes'
+    cells = "import os\nfile = open('" + writes + "', 'a')\nfile.write('once\\n')\nfile.close()\n"
+    cells += "pid = os.getpid()\nvalues = [1]\nalias = values\nprint(pid == os.getpid())\n"
+    cells += "if True:\n    values.append(2)\n    print(1 // int('0'))\n\nprint(values, alias)\nvalues.append(3)\nprint(alias)\n"
+    t.check('repl: successful cells keep their process and aliases, and a failed mutation rolls back',
+        'True\nerror[E01]: division by zero\n[1] [1]\n[1, 3]', await repl(r, t, cells))
+    t.check('repl: a completed cell writes to disk once', 'once\n', os.read_text(writes))
+    reading = hd + '/reading'
+    os.write_text(reading, 'first\n' + 'x' * 16000)
+    cells = "f = open('" + reading + "', 'r')\nprint(f.readline().strip())\n"
+    cells += "if True:\n    f.read()\n    print(1 // int('0'))\n\nprint(len(f.read()))\nf.close()\n"
+    t.check('repl: a failed cell restores an open file at its previous read position',
+        'first\nerror[E01]: division by zero\n16000', await repl(r, t, cells))
+    cells = "import sys\np = sys.spawn(['sh', '-c', 'sleep 1; exit 3'])\n"
+    cells += "if True:\n    print('candidate', await p.wait())\n    print(1 // int('0'))\n\n"
+    cells += "print('saved', await p.wait())\n"
+    t.check('repl: a subprocess exit can still be read after the cell that waited for it fails',
+        'candidate 3\nerror[E01]: division by zero\nsaved 3', await repl(r, t, cells))
+    cells = "import sys\np = sys.spawn(['sh', '-c', 'sleep 1; exit 4'])\n"
+    cells += "name: str = await input('name? ')\nBob\nprint(name, await p.wait())\n"
+    t.check('repl: a saved subprocess keeps its status across an input retry',
+        'name? Bob\nBob 4', await repl(r, t, cells))
+    cells = "import sys\nimport socket\nprint(1 // int('0'))\n"
+    cells += "print(sys.run(['echo', 'sync']).stdout.strip())\np = sys.spawn(['echo', 'async'])\n"
+    cells += "print((await p.stdout.read()).strip(), await p.wait())\n"
+    cells += "listener = await socket.listen('127.0.0.1', 0)\nclient = await socket.connect('127.0.0.1', listener.port)\n"
+    cells += "peer = await listener.accept()\nawait client.send_text('loopback\\n')\nprint((await peer.recv_line()).strip())\n"
+    cells += "client.close()\npeer.close()\nlistener.close()\n"
+    t.check('repl: subprocesses and loopback networking work after a failed cell',
+        'error[E01]: division by zero\nsync\nasync 0\nloopback', await repl(r, t, cells))
+    cells = "import sqlite3\ndb = await sqlite3.connect('" + hd + "/cells.db')\n"
+    cells += "created = await db.execute('CREATE TABLE sample (n INTEGER)')\nprint('next cell')\n"
+    cells += "await db.begin()\ninserted = await db.execute('INSERT INTO sample VALUES (23)')\n"
+    cells += "print(1 // int('0'))\nprint(db.in_transaction())\n"
+    cells += "print((await db.query('SELECT n FROM sample')).rows[0][0].as_int())\nawait db.commit()\n"
+    t.check('repl: table creation runs once and a live SQLite transaction survives rollback',
+        'next cell\nerror[E01]: division by zero\nTrue\n23', await repl(r, t, cells))
+    cells = "import sqlite3\ndb = await sqlite3.connect(':memory:')\n"
+    cells += "created = await db.execute('CREATE TABLE sample (n INTEGER)')\n"
+    cells += "await db.begin()\ninserted = await db.execute('INSERT INTO sample VALUES (7)')\n"
+    cells += "if True:\n    db.close()\n    print(1 // int('0'))\n\n"
+    cells += "print(db.in_transaction())\nprint((await db.query('SELECT n FROM sample')).rows[0][0].as_int())\n"
+    cells += "await db.commit()\ndb.close()\n"
+    t.check('repl: a failed close preserves an earlier SQLite connection and its transaction',
+        'error[E01]: division by zero\nTrue\n7', await repl(r, t, cells))
+    cells = "import sqlite3\ndb = await sqlite3.connect('" + hd + "/close.db')\n"
+    cells += "created = await db.execute('CREATE TABLE sample (n INTEGER)')\nawait db.begin()\n"
+    cells += "inserted = await db.execute('INSERT INTO sample VALUES (9)')\ndb.close()\n"
+    cells += "other = await sqlite3.connect('" + hd + "/close.db')\nawait other.begin()\n"
+    cells += "print(len((await other.query('SELECT n FROM sample')).rows))\nawait other.commit()\nother.close()\n"
+    t.check('repl: a successful close rolls back its transaction and releases the database',
+        '0', await repl(r, t, cells))
+    writing = hd + '/writing'
+    cells = "import sys\nf = open('" + writing + "', 'w')\nf.write('keep\\n')\n"
+    cells += "if True:\n    f.write('discard this buffered line\\n')\n    sys.run(['true'])\n    print(1 // int('0'))\n\n"
+    cells += "f.write('ok\\n')\nf.close()\n"
+    t.check('repl: the cell with a buffered write fails', 'error[E01]: division by zero', await repl(r, t, cells))
+    t.check('repl: a failed cell discards buffered writes even if it started a subprocess', 'keep\nok\n', os.read_text(writing))
+    classes = "class A:\n    def value(self) -> int:\n        return 1\n\ndef score(a: A) -> int:\n    return a.value()\n\n"
+    classes += "offset = 3\nsaved: fn(A) -> int = a -> a.value() + offset\nnamed: fn(A) -> int = score\n"
+    classes += "class B(A):\n    override def value(self) -> int:\n        return 2\n\nprint(saved(B()), named(B()))\n"
+    t.check('repl: saved functions keep their captures and dispatch methods of later subclasses', '5 2', await repl(r, t, classes))
     # without a usable compiler (a clang that fails) the repl falls back to the WebAssembly build through jsc, and says so once; jsc is macOS's, else
     # a stand-in that runs node (native/jsc-on-node.js), so the fallback is covered where there is no Mac
     fbjsc = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc'
     host.make_dir(t.work + '/noclang')
+    os.write_text(t.work + '/noclang/clang', '#!/bin/sh\n[ "$1" = --version ] && { echo "clang version 0 (test)"; exit 0; }\nexit 1\n')
+    os.chmod(t.work + '/noclang/clang', 493)    # allow: unstable
+    path = os.getenv('PATH')
+    no_clang_path = t.work + '/noclang:' + (path if path is not None else '')
+    replay_env = {'PATH': no_clang_path, 'TOMATO_CACHE_DIR': t.work + '/noclang/replay-cache', 'TOMATO_JSC': '/nonexistent'}
+    t.check('repl: the fallback without checkpoints warns that earlier cells rerun',
+        'note: no REPL checkpoint runtime is available. Each cell reruns the session, so file writes and other effects can repeat.',
+        await repl(r, t, '', True, [], replay_env))
     if not ospath.isfile(fbjsc) and host.which('node') is not None:
         fbjsc = t.work + '/noclang/jsc'
         os.write_text(fbjsc, '#!/bin/sh\nexec node "' + r.root + '/native/jsc-on-node.js" "$@"\n')
         os.chmod(fbjsc, 493)           # allow: unstable
     if ospath.isfile(fbjsc):
-        os.write_text(t.work + '/noclang/clang', '#!/bin/sh\n[ "$1" = --version ] && { echo "clang version 0 (test)"; exit 0; }\nexit 1\n')
-        os.chmod(t.work + '/noclang/clang', 493)    # allow: unstable
-        path = os.getenv('PATH')
-        env3: dict[str, str] = {}
-        env3['PATH'] = t.work + '/noclang:' + (path if path is not None else '')
-        env3['TOMATO_CACHE_DIR'] = t.work + '/noclang/cache'
-        env3['TOMATO_JSC'] = fbjsc
-        got = await repl(r, t, "print(1 + 2)\nimport os\nprint(os.getenv('HOME'))\n", True, [], env3)
+        wasm_env = {'PATH': no_clang_path, 'TOMATO_CACHE_DIR': t.work + '/noclang/cache', 'TOMATO_JSC': fbjsc}
+        got = await repl(r, t, "from time import monotonic_ns\nvalue = monotonic_ns()\nprint(value)\nimport os\nprint(os.getenv('HOME'))\nprint(value)\n", True, [], wasm_env)
         if got.startswith('note: no C compiler could be used, so this session runs in the WebAssembly build'):
             t.ok('repl: without a compiler it falls back to WebAssembly and says so')
         else:
             t.bad('repl: without a compiler it falls back to WebAssembly and says so', got)
-        if holds_in_order(got, ['3', 'None']):
-            t.ok('repl: the WebAssembly fallback runs the session')
+        lines = got.split('\n')
+        if len(lines) == 4 and lines[1].isdigit() and lines[2] == 'None' and lines[1] == lines[3]:
+            t.ok('repl: the WebAssembly fallback keeps the original value across cells')
         else:
-            t.bad('repl: the WebAssembly fallback runs the session', got)
+            t.bad('repl: the WebAssembly fallback keeps the original value across cells', got)
     else:
         ci = os.getenv('CI')
         if ci is not None and ci != '':
@@ -190,35 +261,35 @@ async def repl_redef(r: Run, t: Test):
     p2 = 'class P:\n    x: int\n    y: int\n    @init\n    def make(self, x: int, y: int):\n        self.x = x\n        self.y = y\n\n'
     p3 = 'class P:\n    x: int\n    @init\n    def make(self, x: int):\n        self.x = x * 2\n    def get(self) -> int:\n        return self.x\n\n'
     hint = 'hint: the earlier lines of the session run again with the new '
-    t.check('repl: a function defined again replaces the earlier one, and shows no output of its own', '1\n2\n3', await repl(r, t, 'def f() -> int:\n    return 1\n\nprint(f())\ndef f() -> int:\n    return 2\n\nprint(f())\nf() + 1\n'))
-    t.check('repl: a class defined again: the object an earlier line made is built by the new class, and the old output is not shown again', '5\n10', await repl(r, t, p1 + 'p = P(5)\nprint(p.x)\n' + p3 + 'p.get()\n'))
-    t.check('repl: a definition that calls a redefined function uses the new one', '4', await repl(r, t, 'def one() -> int:\n    return 1\n\ndef two() -> int:\n    return one()\n\ndef one() -> int:\n    return 4\n\ntwo()\n'))
-    t.check('repl: a redefinition an earlier line does not fit is refused at that line, with a hint, and the old one stays', joined(["error[E128]: 'P' takes 2 arguments, but 1 given", ' --> session:1:5', '  |', '1 | p = P(5)', '  |     ^', hint + 'P, and one of them does not work with it; the earlier definition is kept', '5']), await repl(r, t, p1 + 'p = P(5)\n' + p2 + 'p.x\n'))
-    t.check('repl: a refused redeclaration of a variable keeps the old variable and its value', joined(['error[E324]: the value has type str, but int is expected', ' --> repl:1:10', '  |', '1 | x: int = "a"', '  |          ^^^', '2']), await repl(r, t, 'x: int = 1\nx: int = "a"\nx + 1\n'))
-    t.check('repl: a redeclared variable takes the place of the old one, so an earlier line that used it runs with the new value', '1\n2', await repl(r, t, 'x: int = 1\nprint(x)\nx: int = 2\nprint(x)\n'))
-    t.check('repl: a variable redeclared with another type, with every earlier line fitting it', '1\n2.5', await repl(r, t, 'x: int = 1\nprint(x)\nx: float = 2.5\nx\n'))
-    t.check('repl: a redeclaration an earlier line does not fit is refused at that line, with a hint, and the old variable and its value stay', joined(["error[E190]: cannot use '+' with str and int", ' --> session:2:7', '  |', '2 | y = x + 1', '  |       ^', hint + 'declaration of x, and one of them does not work with it; the earlier declaration is kept', '2']), await repl(r, t, 'x: int = 1\ny = x + 1\nx: str = "a"\ny\n'))
+    t.check('repl: a function redefinition warns about replay and shows no earlier output again', joined(['1', REPLAY_NOTICE, '2', '3']), await repl(r, t, 'def f() -> int:\n    return 1\n\nprint(f())\ndef f() -> int:\n    return 2\n\nprint(f())\nf() + 1\n'))
+    t.check('repl: a class defined again: the object an earlier line made is built by the new class, and the old output is not shown again', joined(['5', REPLAY_NOTICE, '10']), await repl(r, t, p1 + 'p = P(5)\nprint(p.x)\n' + p3 + 'p.get()\n'))
+    t.check('repl: a definition that calls a redefined function uses the new one', joined([REPLAY_NOTICE, '4']), await repl(r, t, 'def one() -> int:\n    return 1\n\ndef two() -> int:\n    return one()\n\ndef one() -> int:\n    return 4\n\ntwo()\n'))
+    t.check('repl: a redefinition an earlier line does not fit is refused at that line, with a hint, and the old one stays', joined([REPLAY_NOTICE, "error[E128]: 'P' takes 2 arguments, but 1 given", ' --> session:1:5', '  |', '1 | p = P(5)', '  |     ^', hint + 'P, and one of them does not work with it; the earlier definition is kept', '5']), await repl(r, t, p1 + 'p = P(5)\n' + p2 + 'p.x\n'))
+    t.check('repl: a refused redeclaration of a variable keeps the old variable and its value', joined([REPLAY_NOTICE, 'error[E324]: the value has type str, but int is expected', ' --> repl:1:10', '  |', '1 | x: int = "a"', '  |          ^^^', '2']), await repl(r, t, 'x: int = 1\nx: int = "a"\nx + 1\n'))
+    t.check('repl: a redeclared variable takes the place of the old one, so an earlier line that used it runs with the new value', joined(['1', REPLAY_NOTICE, '2']), await repl(r, t, 'x: int = 1\nprint(x)\nx: int = 2\nprint(x)\n'))
+    t.check('repl: a variable redeclared with another type, with every earlier line fitting it', joined(['1', REPLAY_NOTICE, '2.5']), await repl(r, t, 'x: int = 1\nprint(x)\nx: float = 2.5\nx\n'))
+    t.check('repl: a redeclaration an earlier line does not fit is refused at that line, with a hint, and the old variable and its value stay', joined([REPLAY_NOTICE, "error[E190]: cannot use '+' with str and int", ' --> session:2:7', '  |', '2 | y = x + 1', '  |       ^', hint + 'declaration of x, and one of them does not work with it; the earlier declaration is kept', '2']), await repl(r, t, 'x: int = 1\ny = x + 1\nx: str = "a"\ny\n'))
     os.write_text(t.work + '/v1.tom', 'x: int = 1\nprint(x)\n')
     os.write_text(t.work + '/v2.tom', 'x: int = 3\nprint(x + 1)\n')
-    t.check('repl: a variable redeclared from one declared after it is put at the end of the session instead', '20', await repl(r, t, 'x: int = 1\ny: int = 2\nx: int = y * 10\nx\n'))
-    t.check('repl: a piece that redeclares a variable and has statements shows only the output of the statements after it', '1\n4', await repl(r, t, '', True, [t.work + '/v1.tom', t.work + '/v2.tom']))
+    t.check('repl: a variable redeclared from one declared after it is put at the end of the session instead', joined([REPLAY_NOTICE, '20']), await repl(r, t, 'x: int = 1\ny: int = 2\nx: int = y * 10\nx\n'))
+    t.check('repl: a piece that redeclares a variable and has statements shows only the output of the statements after it', joined(['1', REPLAY_NOTICE, '4']), await repl(r, t, '', True, [t.work + '/v1.tom', t.work + '/v2.tom']))
     got = await repl_quiet(r, t, 'def f(n: int) -> int:\n    return n\n\nprint(f(1))\ndef f(n: int, m: int) -> int:\n    return n\n\nprint(f(2))\n')
     t.check('repl: a refused redefinition keeps the old function', '1\n2', got)
-    t.check('repl: a function that now fails at run time is refused too', joined(['2', 'error[E01]: division by zero', hint + 'f, and one of them does not work with it; the earlier definition is kept']), await repl(r, t, 'def f(n: int) -> int:\n    return 10 // n\n\nprint(f(5))\ndef f(n: int) -> int:\n    return 10 // (n - 5)\n\n'))
+    t.check('repl: a function that now fails at run time is refused too', joined(['2', REPLAY_NOTICE, 'error[E01]: division by zero', hint + 'f, and one of them does not work with it; the earlier definition is kept']), await repl(r, t, 'def f(n: int) -> int:\n    return 10 // n\n\nprint(f(5))\ndef f(n: int) -> int:\n    return 10 // (n - 5)\n\n'))
     os.write_text(t.work + '/twice.tom', 'def f() -> int:\n    return 1\n\ndef f() -> int:\n    return 2\n')
     t.check('repl: a name defined twice in one piece is still an error', "error[E120]: 'f' is defined twice in module 'main'", head(await repl(r, t, '', True, [t.work + '/twice.tom']), 1))
     os.write_text(t.work + '/mixed.tom', 'def f() -> int:\n    return 2\n\nprint(f())\n')
     os.write_text(t.work + '/first.tom', 'def f() -> int:\n    return 1\n\nprint(f())\n')
-    t.check('repl: a piece with a redefinition and statements shows only its statements', '1\n2', await repl(r, t, '', True, [t.work + '/first.tom', t.work + '/mixed.tom']))
+    t.check('repl: a piece with a redefinition and statements shows only its statements', joined(['1', REPLAY_NOTICE, '2']), await repl(r, t, '', True, [t.work + '/first.tom', t.work + '/mixed.tom']))
     got = await repl(r, t, 'def my_f() -> int:\n    return 5\n\ndef f() -> int:\n    return 1\n\ndef f() -> int:\n    return 2\n\nprint(my_f(), f())\n')
-    t.check('repl: a redefined function keeps its own name', '5 2', got)
+    t.check('repl: a redefined function keeps its own name', joined([REPLAY_NOTICE, '5 2']), got)
 
 async def repl_polish(r: Run, t: Test):
     t.check('repl: an open bracket goes on to the next line of piped input', '[1, 2, 3]', await repl(r, t, 'a = [1, 2,\n3]\na\n'))
     t.check('repl: a bracket inside a text or a comment does not continue the piece', '(\n2', await repl(r, t, 'print("(")\nprint(1 + 1)   # (\n'))
     t.check('repl: defining print shows no earlier output again, and the echo still uses the built-in', '3\nhi\n7', await repl(r, t, '1 + 2\nprint("hi")\ndef print(s: str):\n    pass\n\n7\n'))
-    t.check('repl: a refused redefinition shows the echo as it was typed', joined(['1', "error[E324]: argument 1 of 'g' (the parameter 's') has type int, but str is expected", ' --> session:1:7', '  |', '1 | print(g(1))', '  |       ^', 'hint: the earlier lines of the session run again with the new g, and one of them does not work with it; the earlier definition is kept']), await repl(r, t, 'def g(x: int) -> int:\n    return x\n\ng(1)\ndef g(s: str) -> str:\n    return s\n\n'))
-    t.check('repl: an annotated redeclaration replaces a first assignment made without an annotation', 'now str', await repl(r, t, 'x = 4\nx: str = "now str"\nx\n'))
+    t.check('repl: a refused redefinition shows the echo as it was typed', joined(['1', REPLAY_NOTICE, "error[E324]: argument 1 of 'g' (the parameter 's') has type int, but str is expected", ' --> session:1:7', '  |', '1 | print(g(1))', '  |       ^', 'hint: the earlier lines of the session run again with the new g, and one of them does not work with it; the earlier definition is kept']), await repl(r, t, 'def g(x: int) -> int:\n    return x\n\ng(1)\ndef g(s: str) -> str:\n    return s\n\n'))
+    t.check('repl: an annotated redeclaration replaces a first assignment made without an annotation', joined([REPLAY_NOTICE, 'now str']), await repl(r, t, 'x = 4\nx: str = "now str"\nx\n'))
     t.check('repl: a use of a class whose definition was refused says why it was refused (fourth audit P22), and a good definition clears that', joined(['error[E324]: the default of field v has type str, but int is expected', ' --> repl:1:1', '  |', '1 | class A:', '  | ^^^^^^^^', "error[E340]: the function 'A' is not defined", ' --> repl:1:1', '  |', '1 | A(v)', '  | ^', "hint: the class 'A' was not defined: its definition was refused with error[E324]: the default of field v has type str, but int is expected", "error[E128]: 'A' takes 0 arguments, but 1 given", ' --> repl:1:1', '  |', '1 | A(2)', '  | ^']), await repl(r, t, 'class A:\n    v: int = "x"\n\nv = 3\nA(v)\nclass A:\n    v: int = 1\n\nA(2)\n'))
 
 # Startup files are tested through the CLI's piped-input entry point.

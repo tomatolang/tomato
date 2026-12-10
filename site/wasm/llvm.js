@@ -121,7 +121,9 @@
     this.named = {}; this.layout = new Layout(this.named);
     this.globals = {};            // name -> address
     this.funcs = {};              // name -> {params, blocks, order}
-    this.fnAddr = {}; this.fnByAddr = {};
+    this.fnAddr = opts && opts.fnAddr || {};
+    this.fnByAddr = Object.fromEntries(Object.keys(this.fnAddr).map(function (name) { return [this.fnAddr[name], name]; }, this));
+    this.replGlobals = opts && opts.replGlobals;
     this.stackBase = 0; this.sp = 0; this.stackEnd = 0;
   }
   Machine.prototype.dv = function () {
@@ -251,15 +253,28 @@
     }
     // layout globals
     var layouts = [];
+    var repl = this.replGlobals;
+    if (repl) {
+      repl.module.forEach(function (base) { self.ex.free(base); });
+      repl.module = [];
+    }
     gdefs.forEach(function (g) {
       var m2 = /^(?:(?:private|internal|external|linkonce_odr|dso_local|unnamed_addr|local_unnamed_addr)\s+)*(constant|global)\s+(.*)$/.exec(g[1]);
       if (!m2) { self.globals[g[0]] = 0; return; }
       var r = parseType(m2[2], 0), t = r[0], init = m2[2].slice(r[1]).trim();
       if (/external\s/.test(g[1]) && init === "") { return; }
-      var size = L.size(t), al = Math.max(L.align(t), 8), a = self.ex.malloc(size + al) >>> 0;
-      a = Math.ceil(a / al) * al;
+      // These are the compiler's static strings, bytes, and function objects.
+      // Saved values can refer to them. Their initializers are independent of
+      // the module layout because a function symbol has a session-wide address.
+      var literal = repl && m2[1] === "constant" && /^(\.str\.|\.bytes\.|tomato\.fv\.)/.exec(g[0]);
+      var key = literal && literal[0] + g[1];
+      if (key && key in repl.literals) { self.globals[g[0]] = repl.literals[key]; return; }
+      var size = L.size(t), al = Math.max(L.align(t), 8), base = self.ex.malloc(size + al) >>> 0;
+      var a = Math.ceil(base / al) * al;
       new Uint8Array(self.mem.buffer, a, size).fill(0);
       self.globals[g[0]] = a; layouts.push([t, init, a]);
+      if (key) repl.literals[key] = a;
+      else if (repl) repl.module.push(base);
     });
     // functions: register names first (calls and function pointers may refer forward)
     var parsed = fdefs.map(function (ls) { return self.parseFunction(ls); });
@@ -695,7 +710,9 @@
   // Runs the IR's @main with the given inputs; returns the exit code. Output goes through the WASI host.
   Machine.prototype.runMain = function (inputs) {
     var stackSize = 4 * 1024 * 1024;
-    this.stackBase = this.ex.malloc(stackSize) >>> 0; this.stackBase = Math.ceil(this.stackBase / 16) * 16;
+    if (!this.stackBase) {
+      this.stackBase = this.ex.malloc(stackSize) >>> 0; this.stackBase = Math.ceil(this.stackBase / 16) * 16;
+    }
     this.sp = this.stackBase; this.stackEnd = this.stackBase + stackSize - 64;
     var argv = ["program"].concat(inputs || []), self = this;
     var tbl = this.ex.malloc(4 * (argv.length + 1)) >>> 0, dv, ptrs = [];
@@ -708,6 +725,8 @@
     if (!main) throw new Error("the program has no main");
     var r = this.exec(main, [BigInt(argv.length), tbl]);
     if (this.ex.fflush) this.ex.fflush(0);
+    ptrs.forEach(function (p) { self.ex.free(p); });
+    this.ex.free(tbl);
     return Number(r === undefined ? 0n : BigInt.asIntN(32, r));
   };
 

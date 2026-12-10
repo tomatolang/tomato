@@ -7,12 +7,10 @@
 # An error shows the piece you typed: what is wrong, --> repl:LINE:COL, your line and a caret (the format of docs/errors.md); one in a file
 # given to the REPL names the file and its own line.
 # TERM and HUP end the session (143 and 129, its folder removed) wherever it is: at the prompt, while a piece runs, when the terminal closes.
-# Every piece you enter is added to the session. The session is a program (your definitions, then your statements), and each time it is
-# compiled (in this process) and run from the top; only the output that is new is shown, so earlier lines do not print twice. A bare
-# expression shows its value. Because the whole session re-runs, a line with a side effect outside the program (writing a file, say)
-# happens again with every later line.
+# The compiler checks a piece with the earlier source in scope. The runtime takes the values from the last successful piece and executes
+# the new statements. A bare expression shows its value. A failed or interrupted piece leaves the earlier bindings and heap intact.
 #
-# What a piece prints comes up while it runs: the program's standard output is read as it is written (run_program) and what follows the mark is
+# What a piece prints comes up while it runs: the program's standard output is read as it is written and what follows the mark is
 # shown at once (stream_step), except for a redefinition, which shows nothing of its own. The earlier lines that run again do not draw their progress
 # bars (the runtime knows, until the mark is printed: TOMATO_REPL_MARK) and what they wrote to standard error is not shown again. Ctrl-C ends the
 # piece that runs, not the session.
@@ -26,12 +24,13 @@
 # earlier lines that used the variable run again with the new one. If one of them does not work with it (the type changed, say), or the
 # new line itself is wrong, it is refused with that error and the old variable and its value are still there.
 #
-# The session runs as a native program: the runtime is compiled to an object once (kept in the cache folder that `tomato run` uses), and
-# each line then costs one in-process compile plus a quick unoptimized link. Real files, the environment, processes, real sleeping, sockets
+# The session runs in a native runtime process. Each cell is compiled in-process and linked as a shared library. Real files, the
+# environment, processes, real sleeping, sockets
 # and progress bars all work, as on Linux (D133). Where no native program can be had (no working C compiler) a Mac runs the session in the
 # website's WebAssembly build through its jsc (wasm/tomato-jsc.js), which has an in-memory file system, no processes and a clock that does
 # not wait: the repl says so once.
 import os
+import signal
 import sys
 import terminal
 from ospath import isfile
@@ -66,7 +65,14 @@ class State:
     version: str = ''
     std: str = ''
     fast: int = 0                      # 1 native, 2 the WebAssembly build through jsc, 0 `tomato run`
-    rt_o: str = ''
+    host: sys.Process | None = None
+    cell_number: int = 0
+    resume_cell: bool = False
+    codes: list[str] = []
+    codes_try: list[str] = []
+    slots: list[str] = []
+    slots_try: list[str] = []
+    wasm_checkpoint: str = ''
     jsc: str = ''
     wasmdir: str = ''
     jsc_js: str = ''
@@ -315,8 +321,8 @@ def clean_err(text: str) -> str:
         out.append(l)
     return '\n'.join(out)
 
-# What the session prints when the earlier lines have run and the new ones begin. The earlier lines run again with every piece and may print
-# something else than the last time (the time, a random number); only what follows the mark is the output of the piece just entered.
+# The boundary between the history and the new statements. After a redefinition
+# the history runs again, and the REPL shows only what follows the mark.
 def mark() -> str:
     return '\0tomato-repl-new\0\n'                   # (print ends it with a line end)
 
@@ -373,7 +379,14 @@ async def try_once(st: State, decl: list[str], stmts: list[str], earlier: str) -
     lines.append("    _core_print('" + mark_source() + "')")
     for l in stmts:
         lines.append('    ' + l)
-    lines.append('# tomato-repl-session')
+    if st.fast == 1:
+        lines.append(f'# tomato-repl-step {st.stmt_base - 1}')
+        lines.append('# tomato-repl-native')
+        if st.resume_cell:
+            for code in st.codes:
+                lines.append('# tomato-repl-type ' + code)
+    if st.fast != 2:
+        lines.append('# tomato-repl-session')
     prog = st.tmp + '/try.tom'
     os.write_text(prog, '\n'.join(lines) + '\n')
     answers = ''.join([a + '\n' for a in st.inputs_try])
@@ -395,8 +408,22 @@ async def try_once(st: State, decl: list[str], stmts: list[str], earlier: str) -
         if st.intr:
             st.run_rc = 130
             return False
+        rows = ir.split('\n')
+        inputs = [l[5:] for l in rows if l.startswith(';~in ')]
+        if st.resume_cell and inputs != st.slots:
+            st.errtext = 'error: the new piece changes the type of a saved variable'
+            st.out = ''
+            st.run_rc = 1
+            return False
+        st.codes_try = [l[7:] for l in rows if l.startswith(';~type ')]
+        st.slots_try = [l[6:] for l in rows if l.startswith(';~out ')]
         os.write_text(st.tmp + '/try.ll', ir)
-        link = run_kept(st, ['clang', '-O0', '-w', '-o', st.tmp + '/try', st.tmp + '/try.ll', st.rt_o, '-pthread', '-lm'] + system_libs())
+        st.cell_number += 1
+        lib = st.tmp + '/cell-' + str(st.cell_number)
+        flags = ['-shared', '-fPIC', '-Wl,-Bsymbolic']
+        if sys.platform() == 'darwin':
+            flags = ['-dynamiclib', '-Wl,-undefined,dynamic_lookup']
+        link = run_kept(st, ['clang', '-O0', '-w'] + flags + ['-o', lib, st.tmp + '/try.ll'])
         if link.status != 0:
             st.errtext = link.stderr
             st.out = ''
@@ -407,7 +434,10 @@ async def try_once(st: State, decl: list[str], stmts: list[str], earlier: str) -
             st.run_rc = 130
             return False
         st.ran = True
-        return await run_program(st, [st.tmp + '/try'], answers)
+        try:
+            return await run_cell(st, answers)
+        finally:
+            os.remove(lib)
     st.ran = True
     return await run_program(st, [exe_path(), 'run', prog, '--no-warnings'], answers)
 
@@ -428,9 +458,11 @@ def interrupted_run(st: State, e: sys.Interrupted) -> sys.RunResult:      # allo
     st.intr = True
     return sys.RunResult(130, 0, '', '')
 
-# What the session wrote to standard error, less what the run before it wrote (the session runs again from the top: the same text comes first).
-# The standard error of a run that is kept is what the next run is compared with (commit).
+# An append produces only new standard error. When a redefinition rebuilds the session, strip a matching prefix from its standard error.
 def new_stderr(st: State, raw: str) -> str:
+    if st.resume_cell:
+        st.err_run = st.err_seen + raw
+        return raw
     st.err_run = raw
     if len(st.err_seen) > 0 and raw.startswith(st.err_seen):
         return raw[len(st.err_seen):]
@@ -467,6 +499,104 @@ def stream_step(st: State, out: str):
         write_out(st, out[st.mark_at + start:])
         sys.flush()
         st.streamed = have
+
+def signal_cell(pid: int, name: str):
+    try:
+        signal.send(pid, name)        # allow: unstable
+    catch IOError:
+        pass                         # the cell exited before the signal reached it
+
+def read_status(path: str) -> int:
+    try:
+        return int(os.read_text(path).strip())
+    catch IOError:
+        return -1
+
+def remove_status(path: str):
+    try:
+        os.remove(path)
+    catch IOError:
+        pass
+
+async def close_host(host: sys.Process | None):
+    if host is not None:
+        host.close_stdin()
+        try:
+            await host.wait()
+        finally:
+            host.stop()
+
+async def run_cell(st: State, answers: str) -> bool:
+    status_path = st.tmp + '/status'
+    pid_path = st.tmp + '/pid'
+    cancel_path = st.tmp + '/cancel'
+    remove_status(status_path)
+    remove_status(pid_path)
+    remove_status(cancel_path)
+    os.write_text(st.tmp + '/inputs.try', answers)
+    prior = st.host
+    host = prior if st.resume_cell else None
+    fresh = host is None
+    if host is None:
+        host = sys.spawn([st.tmp + '/host', st.tmp], env={'TOMATO_INPUT_ASK': '1'}, stdin=True)
+    proc = host
+    out = ''
+    errs = ''
+    rc = -1
+    pid = -1
+    sig_at = 0.0
+    kept = False
+    try:
+        await proc.write(str(st.cell_number) + '\n')
+        nap = 0.002
+        while rc < 0 and not proc.done():
+            rc = read_status(status_path)
+            got = proc.stdout.read_available()
+            more = proc.stderr.read_available()
+            out += got
+            errs += more
+            stream_step(st, out)
+            if rc >= 0:
+                break
+            pid = read_status(pid_path)
+            poll(st)
+            if st.intr and pid > 0:
+                if sig_at == 0.0:
+                    sig_at = clock()
+                    signal_cell(pid, 'INT')
+                elif clock() - sig_at > 5.0:
+                    signal_cell(pid, 'KILL')
+            nap = 0.002 if got != '' or more != '' else min(nap * 1.5, 0.02)
+            await sleep(nap)
+        out += proc.stdout.read_available()
+        errs += proc.stderr.read_available()
+        if rc < 0:
+            errs += 'error: the REPL runtime stopped unexpectedly\n'
+        kept = rc == 0
+        if fresh and kept:
+            st.host = proc
+            await close_host(prior)
+    finally:
+        if rc < 0:
+            os.write_text(cancel_path, '')
+            pid = read_status(pid_path)
+            if pid > 0:
+                signal_cell(pid, 'KILL')
+        if fresh and not kept:
+            await close_host(proc)
+    stream_step(st, out)
+    st.out = out
+    exit_mark = '\0tomato-repl-exit\0'
+    st.explicit_exit = rc >= 0 and errs.endswith(exit_mark)
+    if st.explicit_exit:
+        errs = errs[:len(errs) - len(exit_mark)]
+    st.errtext = clean_err(new_stderr(st, errs))
+    st.run_rc = rc if rc >= 0 else 1
+    if kept:
+        st.intr = False               # a signal after the checkpoint committed arrived between cells
+    else:
+        poll(st)
+    return kept or st.explicit_exit
 
 # a program of the session run with its answers as standard input. Its standard output is read while it runs, so that what the piece prints
 # comes up as it is printed (stream_step), and a Ctrl-C ends the program (it gets the signal from the terminal too) and not the session.
@@ -533,7 +663,10 @@ async def run_program(st: State, argv: list[str], answers: str) -> bool:
 # (--timeout-ms: the tests give the build 5 seconds, a piece of the repl can be stopped with Ctrl-C, and the limit is there for one nobody watches)
 def run_jsc(st: State, prog: str, answers: str) -> bool:
     os.write_text(st.tmp + '/inputs.try', answers)
-    r = run_kept(st, [st.jsc, st.jsc_js, '--', '--timeout-ms=600000', st.wasmdir, 'run', prog, st.tmp + '/inputs.try', 'ask', 'repl'])
+    st.cell_number += 1
+    next = st.tmp + '/wasm-' + str(st.cell_number)
+    previous = st.wasm_checkpoint if st.resume_cell else ''
+    r = run_kept(st, [st.jsc, st.jsc_js, '--', '--timeout-ms=600000', st.wasmdir, 'repl-step', prog, st.tmp + '/inputs.try', 'ask', 'repl', previous, next, str(st.stmt_base - 1)])
     rc = ''
     keep: list[str] = []
     for l in r.stderr.split('\n'):
@@ -541,6 +674,8 @@ def run_jsc(st: State, prog: str, answers: str) -> bool:
             rc = l[4:]
         elif l == '~repl-exit':
             st.explicit_exit = True
+        elif l == '~compile':
+            st.ran = False
         elif not l.startswith('Could not open file: '):
             keep.append(l)
     st.errtext = clean_err(new_stderr(st, '\n'.join(keep)))
@@ -548,6 +683,14 @@ def run_jsc(st: State, prog: str, answers: str) -> bool:
     if rc == '75' and not st.explicit_exit and len(st.out) > 0:         # jsc added a newline after the prompt
         st.out = st.out[:len(st.out) - 1]
     st.run_rc = int(rc) if rc.isdigit() else 1
+    if rc == '0' and not st.explicit_exit and not st.intr:
+        if st.wasm_checkpoint != '':
+            remove_status(st.wasm_checkpoint + '.json')
+            remove_status(st.wasm_checkpoint + '.wasm-memory')
+        st.wasm_checkpoint = next
+    else:
+        remove_status(next + '.json')
+        remove_status(next + '.wasm-memory')
     return rc == '0' or st.explicit_exit
 
 # the output of the new lines that was not shown yet: prev is the output of an earlier run of the same piece (it asked for input), or ''
@@ -620,10 +763,12 @@ async def read_line(st: State, prompt: str) -> str | None:
     finally:
         w.cancel()
 
-# Run the candidate; each time the program wants input there is no answer for, show what it printed so far (ending with its prompt), read
-# the answer and run it again with that answer added (the earlier answers are replayed, so nothing asks twice).
+# Retry the candidate from its checkpoint when it needs an answer. Start with no
+# answers on an append, or with the session's earlier answers on a rebuild.
 async def try_run(st: State, decl: list[str], stmts: list[str]) -> bool:
-    st.inputs_try = st.inputs[:]
+    has_checkpoint = st.host is not None or st.wasm_checkpoint != ''
+    st.resume_cell = has_checkpoint and not st.has_keep and len(st.redef) == 0
+    st.inputs_try = [] if st.resume_cell else st.inputs[:]
     shown_try = st.shown
     asked = False
     while True:
@@ -810,7 +955,10 @@ def commit(st: State, decl: list[str]):
             d.lines = c.lines[:]
             st.decls.append(d)
     st.shown = ''
-    st.inputs = st.inputs_try[:]
+    st.inputs = st.inputs + st.inputs_try if st.resume_cell else st.inputs_try[:]
+    if st.fast == 1:
+        st.slots = st.slots_try
+        st.codes = st.codes_try
     st.err_seen = st.err_run
 
 # the output of a candidate that is kept or refused. A redefinition runs the earlier lines again with the new definition, so the part of the
@@ -1079,6 +1227,8 @@ async def submit_piece(st: State, text: str):
                 if d.key == c.key:
                     st.redef.append(c.key + '')
                     break
+    if st.inplace and (len(st.redef) > 0 or st.has_keep):
+        sys.write_stderr('note: applying this replacement reruns earlier cells.\n')
     if (len(st.redef) > 0 or st.redecl != '') and len(cb) > 0:
         if await try_run(st, cd, []):
             commit(st, cd)
@@ -1260,7 +1410,10 @@ export async def repl_command(s: Settings, words: list[str], home: str, version:
     try:
         return await session(s, st, words, home)
     finally:
-        rmtree(st.tmp)
+        try:
+            await close_host(st.host)
+        finally:
+            rmtree(st.tmp)
 
 async def session(s: Settings, st: State, words: list[str], home: str) -> int:
     # the session runs with standard error captured (its errors are shown by the repl), so a progress bar draws on the terminal instead
@@ -1283,10 +1436,11 @@ async def session(s: Settings, st: State, words: list[str], home: str) -> int:
     os.putenv('TOMATO_COLOR', 'never')
     # where the session runs: native when the runtime can be compiled, else the WebAssembly build through jsc, else a `tomato run` per line
     sources = runtime_sources(home, st.tmp)
-    obj = runtime_object(st.tmp, 'o', sources[0], ['-O0', '-pthread', '-w'])
+    obj = runtime_object(st.tmp, 'o', sources[0], ['-O0', '-pthread', '-w', '-DTOMATO_REPL_HOST'])
     if obj != '':
-        st.rt_o = obj
-        st.fast = 1
+        linked = run_kept(st, ['clang', '-rdynamic', '-o', st.tmp + '/host', obj, '-pthread', '-lm'] + system_libs())
+        if linked.status == 0:
+            st.fast = 1
     jsc_env = os.getenv('TOMATO_JSC')
     st.jsc = jsc_env if jsc_env is not None and jsc_env != '' else '/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc'
     st.wasmdir = home + '/wasm'
@@ -1294,6 +1448,8 @@ async def session(s: Settings, st: State, words: list[str], home: str) -> int:
     if st.fast == 0 and isfile(st.jsc) and isfile(st.wasmdir + '/tomatoc.wasm') and isfile(st.wasmdir + '/current') and isfile(st.jsc_js):
         st.fast = 2
         sys.write_stderr('note: no C compiler could be used, so this session runs in the WebAssembly build: it has no real files, environment or processes (and sleep does not wait). Install the compiler (on a Mac: xcode-select --install) and start the repl again.\n')
+    elif st.fast == 0:
+        sys.write_stderr('note: no REPL checkpoint runtime is available. Each cell reruns the session, so file writes and other effects can repeat.\n')
     st.interactive = terminal.is_tty(0)
     h = os.getenv('TOMATO_HISTORY')
     st.history = h if h is not None else ''
@@ -1312,7 +1468,7 @@ async def session(s: Settings, st: State, words: list[str], home: str) -> int:
         if not loaded and not st.interactive:
             return 1
     if st.interactive:
-        say('Tomato repl (each line re-runs the whole session, so file writes repeat). Use exit() or Ctrl-D to leave.')
+        say('Tomato repl. Use exit() or Ctrl-D to leave.')
     modules = std_modules()
     modules.sort()
     while True:

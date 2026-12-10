@@ -17,7 +17,7 @@ def main():
 </section>
 
 <section id="repl-pane" hidden>
-  <p class="status">Each line you enter is added to your session and the whole session is re-run in this page; only the new output is shown, so a line that prints is not shown twice. A bare expression shows its value. A running line can be stopped with Stop; the session is then as it was. Call <code>exit()</code> to end the session. Reload the page to start a new one.</p>
+  <p class="status">Each entry uses the values saved by earlier entries. Replacing a definition reruns earlier entries. A bare expression shows its value. Stop interrupts the current entry and keeps the last successful state. Call <code>exit()</code> to end the session. Reload the page to start a new one.</p>
   <div id="repl-log" aria-live="polite"></div>
   <form class="repl-line" id="repl-form"><input id="repl-in" autocomplete="off" spellcheck="false" aria-label="Tomato input" placeholder="x = 3"><button class="primary" id="repl-enter">Enter</button><button type="button" id="repl-stop" hidden>Stop</button></form>
 </section>
@@ -31,6 +31,7 @@ $("where").textContent = "Nothing is sent to a server. A program needs a functio
 // as it runs); the watchdog also covers the compile and a program stuck inside the runtime, where the worker cannot check.
 var LIMIT_MS = 10 * 60 * 1000, OUTPUT_LIMIT = 4 * 1024 * 1024;
 var worker = null, pending = {}, nextId = 1;
+var replCheckpoint = null, workerHasRepl = false;
 function stopWorker(result) {
   if (worker) worker.terminate();
   worker = null;
@@ -45,10 +46,15 @@ function stopWorker(result) {
 function startWorker() {
   var current = new Worker("wasm/worker.js");
   worker = current;
+  workerHasRepl = false;
   current.onmessage = function (e) {
     var p = pending[e.data.id];
     if (!p) return;
     if (e.data.chunks) { if (p.onOutput) e.data.chunks.forEach(function (c) { p.onOutput(c[0], c[1]); }); return; }
+    if (e.data.result.checkpoint) {
+      replCheckpoint = e.data.result.checkpoint;
+      workerHasRepl = true;
+    }
     delete pending[e.data.id]; clearTimeout(p.timer); p.resolve(e.data.result);
     if (!Object.keys(pending).length) showStop(false);
   };
@@ -60,7 +66,7 @@ function showStop(on) { $("stop").hidden = !on || !$("repl-pane").hidden; $("rep
 function stopRun() { stopWorker({ ok: true, stage: "run", stdout: "", stderr: "", exit: 130, stopped: "user" }); }
 $("stop").onclick = stopRun; $("repl-stop").onclick = stopRun;
 // onOutput(stream, text) is called while the program runs: stream is "out", "err" or "tty" (what the progress bar draws)
-function runProgram(source, repl, inputs, stdin, onOutput) {
+function runProgram(source, repl, inputs, stdin, onOutput, replStep) {
   if (!worker) startWorker();
   return new Promise(function (resolve) {
     var id = nextId++;
@@ -69,7 +75,8 @@ function runProgram(source, repl, inputs, stdin, onOutput) {
     }, LIMIT_MS + 60000);
     pending[id] = { resolve: resolve, timer: timer, onOutput: onOutput };
     showStop(true);
-    worker.postMessage({ id: id, source: source, repl: !!repl, inputs: inputs || [], stdin: stdin || "", ask: true, timeoutMs: LIMIT_MS, tty: true, outputLimit: OUTPUT_LIMIT });
+    worker.postMessage({ id: id, source: source, repl: !!repl, inputs: inputs || [], stdin: stdin || "", ask: true, timeoutMs: LIMIT_MS, tty: true,
+      outputLimit: OUTPUT_LIMIT, replStep: replStep, checkpoint: replStep && !workerHasRepl ? replCheckpoint : null });
   });
 }
 // Output as a terminal shows it: "\n" ends a line and "\r" goes back to the start of it, so the next text overwrites the line (a progress bar redraws
@@ -178,11 +185,10 @@ function execute() {
 }
 $("run").onclick = function () { answers = []; execute(); };
 
-// ---- repl: definitions and statements accumulate; the session is re-run and only new output is shown
+// Definitions and statements accumulate for type checking. New statements run from the last checkpoint.
 var defs = [], stmts = [], shown = "", shownBars = 0, replAnswers = [], replEnded = false;
-// The output of one entry is a block of the log that is made when the first text arrives, and grows while the program runs. The session runs again from
-// the top for each entry, so the start of what comes is what the earlier entries printed: a Replay passes on only the text after it (and `skip`, in a
-// Term, does the same for the bars). If the text is not the same as last time (the program prints the time, say), it is all new.
+// A Replay suppresses matching output when a cell retries for input or a redefinition rebuilds the session.
+// If the output differs from the previous run, show it in full. Term handles repeated progress bars.
 function Replay(skipText, emit) { this.skip = skipText; this.emit = emit; this.acc = ""; this.diverged = false; }
 Replay.prototype.write = function (t) {
   var before = this.acc.length, k = this.skip.length;
@@ -202,8 +208,7 @@ Cell.prototype.tty = function (t) { if (this.muted) return; this.open().draw(t);
 Cell.prototype.begin = function (skipBars) { if (this.term) this.term.begin(skipBars); this.skipBars = skipBars; };
 Cell.prototype.bars = function () { return this.term ? this.term.sessionBars() : this.skipBars; };
 Cell.prototype.finish = function () { if (this.term) { this.term.finish(); this.term.show(); } };
-// Run the candidate session. Each time it wants input that has no answer yet, show a field after what it printed so far, read the answer, and run it
-// again with the answer added; the earlier answers are replayed silently, so a line that asked is never asked again.
+// When a cell needs another answer, show an input field after its output and retry with that answer added.
 function askLine(cell, fresh) {
   return new Promise(function (resolve) {
     if (cell.muted) { cell.muted = false; if (fresh) cell.open().write(fresh); }   // (a definition shows nothing of its own, unless it asks)
@@ -212,14 +217,14 @@ function askLine(cell, fresh) {
     f.onkeydown = function (ev) { if (ev.key === "Enter") { ev.preventDefault(); var v = f.value; cell.div.removeChild(f); t.write(v + "\n"); resolve(v); } };
   });
 }
-function runCandidate(src, cell) {
-  var cand = replAnswers.slice(), skipText = shown, skipBars = shownBars;
+function runCandidate(src, cell, step) {
+  var cand = step.reset ? replAnswers.slice() : [], skipText = step.reset ? shown : "", skipBars = step.reset ? shownBars : 0;
   function go() {
     var replay = new Replay(skipText, function (t) { cell.out(t); });
     cell.begin(skipBars);
     return runProgram(src, true, [], stdinText(cand), function (stream, text) {
       if (stream === "out") replay.write(text); else if (stream === "tty") cell.tty(text);
-    }).then(function (d) {
+    }, step).then(function (d) {
       if (d.ok && (d.stdout || "").length > replay.acc.length) replay.write(d.stdout.slice(replay.acc.length));   // (when nothing came while it ran, as in a test)
       d.out = replay.acc; d.bars = cell.bars();
       if (d.ok && !d.explicitExit && d.exit === 75 && !d.timed_out && !d.stopped) {
@@ -271,6 +276,7 @@ function submit(text, echoed) {
   var firstError = "";
   function tryOne(k) {
     var t = attempt[k], isD = isDef(t), at = isD ? defIndex(t) : -1;
+    if (at >= 0) log("status", "Applying this replacement reruns earlier entries.");
     // the session program: the definitions (the new one in the place of the old one it replaces), then the statements, then a new statement
     var nd = defs.slice(); if (isD) { if (at >= 0) nd[at] = t; else nd.push(t); }
     var chunks = nd.map(function (c, i) { return { text: c, label: isD && i === (at >= 0 ? at : nd.length - 1) ? "repl" : "session" }; })
@@ -279,7 +285,8 @@ function submit(text, echoed) {
     var line = 1, ranges = chunks.map(function (c) { var n = c.text.split("\n").length, r = { start: line, n: n, label: c.label }; line += n; return r; });
     var src = chunks.map(function (c) { return c.text; }).join("\n") + "\n";
     var cell = new Cell(isD);   // (a definition shows nothing of its own: what the earlier lines print again is not new)
-    return runCandidate(src, cell).then(function (d) {
+    var step = { line: isD ? line : ranges[ranges.length - 1].start, reset: at >= 0 };
+    return runCandidate(src, cell, step).then(function (d) {
       function refuse(msg) {
         var r = relocate(msg, ranges), text = plain(r.text);
         if (isD && at >= 0 && r.where === "session") text += "\nhint: the earlier lines of the session run again with the new " + keyOf(t) + ", and one of them does not work with it; the earlier definition is kept";
@@ -303,15 +310,18 @@ function submit(text, echoed) {
       if (note) { log("e", note); return; }
       if (d.explicitExit) {
         replEnded = true;
+        replCheckpoint = null;
         $("repl-in").disabled = true;
         $("repl-enter").disabled = true;
         if (d.stderr) log("e", plain(d.stderr.trim()));
         log("out", "Session ended with status " + d.exit + ". Reload the page to start a new one.");
         return;
       }
-      if (d.exit !== 0) { log("e", plain((d.stderr || "error").trim())); return; }
+      if (d.exit !== 0) { log("e", plain(d.stderr || "error").trim()); return; }
       if (isD) { if (at >= 0) defs[at] = t; else defs.push(t); delete failedDefs[keyOf(t)]; } else stmts.push(t);
-      shown = d.out; shownBars = d.bars; replAnswers = d.answers;
+      shown = step.reset ? d.out : shown + d.out;
+      shownBars = step.reset ? d.bars : shownBars + d.bars;
+      replAnswers = step.reset ? d.answers : replAnswers.concat(d.answers);
     });
   }
   return tryOne(0).catch(function (e) { log("e", "Could not run: " + e.message); });

@@ -6,6 +6,11 @@ const out = (fd) => (s) => fs.writeSync(fd, String(s) + "\n");   // like jsc, on
 Object.assign(globalThis, {
   print: out(1), printErr: out(2),
   read: (p, mode) => mode === "binary" ? new Uint8Array(fs.readFileSync(p)) : fs.readFileSync(p, "utf8"),
+  writeFile: (p, data) => {
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+    fs.writeFileSync(p, bytes);
+    return typeof bytes === "string" ? Buffer.byteLength(bytes) : bytes.byteLength;
+  },
   load: (p) => vm.runInThisContext(fs.readFileSync(p, "utf8"), { filename: p }),   // a global script, so its top-level declarations are shared like jsc's
 });
 const [script, ...rest] = process.argv.slice(2);

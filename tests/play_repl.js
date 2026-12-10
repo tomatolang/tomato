@@ -55,6 +55,22 @@ async function checkWorkerRecovery() {
 
 // what the page shows while a program runs: the text of a Term, a Replay that skips what an earlier run showed, and the Stop button
 function shownText(el) { return el.children.map((c) => (c.text !== undefined ? c.text : "")).join(""); }
+function checkGlobalLifetime() {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const freed = [];
+  let next = 8;
+  const inst = { exports: { memory, malloc: size => { const base = next; next += size; return base; }, free: base => freed.push(base) } };
+  const replGlobals = { literals: Object.create(null), module: [] };
+  const first = new ctx.LlvmMachine(inst, {}, { replGlobals });
+  first.loadModule('@.str.0.c = private constant [2 x i8] c"a\\00"\n@cell = global i64 1');
+  const oldModule = Array.from(replGlobals.module);
+  const second = new ctx.LlvmMachine(inst, {}, { replGlobals });
+  second.loadModule('@.str.1.c = private constant [2 x i8] c"a\\00"\n@cell = global i64 2');
+  assert.equal(second.globals['.str.1.c'], first.globals['.str.0.c']);
+  assert.deepEqual(freed, oldModule);
+  assert.equal(new Uint8Array(memory.buffer)[second.globals['.str.1.c']], 97);
+  assert.equal(new DataView(memory.buffer).getBigUint64(second.globals.cell, true), 2n);
+}
 async function checkOutput() {
   const mk = () => { const el = ctx.document.createElement("div"); const t = new ctx.Term(el); t.begin(0); return [el, t]; };
   // "\r" goes back to the start of the line and the next text overwrites it; "\n" ends it
@@ -105,12 +121,20 @@ async function checkOutput() {
 
 (async () => {
   await checkWorkerRecovery();
+  checkGlobalLifetime();
   await checkOutput();
   // Call the actual toolchain with the worker's arguments to test session behavior.
-  ctx.runProgram = function (source, repl, inputs, stdin, onOutput) {
-    ctx.__args = { source, repl, inputs, stdin, onOutput };
-    return vm.runInContext("toolchain.build(__args.source, { repl: !!__args.repl, inputs: __args.inputs || [], stdin: __args.stdin || '', ask: true, timeoutMs: 5000, tty: true, onOutput: function (chunks) { chunks.forEach(function (c) { __args.onOutput(c[0], c[1]); }); } })", ctx)
-      .catch((e) => ({ ok: false, stage: "run", error: String(e && e.message || e) }));
+  vm.runInContext("var replSession = new TomatoWasm.ReplSession();", ctx);
+  ctx.runProgram = function (source, repl, inputs, stdin, onOutput, step) {
+    ctx.__args = { source, repl, inputs, stdin, onOutput, step };
+    return vm.runInContext(`(function (a) {
+      var candidate = a.step.reset ? new TomatoWasm.ReplSession() : replSession;
+      return toolchain.build(a.source, { repl: !!a.repl, session: candidate, step: a.step.line, inputs: a.inputs || [],
+        stdin: a.stdin || '', ask: true, timeoutMs: 5000, tty: true, onOutput: function (chunks) { chunks.forEach(function (c) {
+          a.onOutput(c[0], c[1]);
+        }); }
+      }).then(function (r) { if (r.ok && r.exit === 0 && !r.explicitExit) replSession = candidate; return r; });
+    })(__args)`, ctx).catch((e) => ({ ok: false, stage: "run", error: String(e && e.message || e) }));
   };
   for (const p of pieces) {
     if (Array.isArray(p)) {

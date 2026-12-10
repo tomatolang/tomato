@@ -4,6 +4,9 @@
  * (D35a); the type code indexes compiler-generated tables that describe the object's fields. A negative count
  * marks an immortal object, such as a string literal. A cycle collector frees reference cycles (D29d), and debug
  * mode reports objects that were never freed (D29c). */
+#if defined(TOMATO_REPL_HOST) && defined(__linux__)
+#define _GNU_SOURCE
+#endif
 #include <ctype.h>
 #define NOINLINE __attribute__((noinline))
 #define ALWAYS __attribute__((always_inline))
@@ -26,6 +29,17 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
+#endif
+
+#ifdef TOMATO_REPL_HOST
+#include <sys/socket.h>
+#include <sys/uio.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+static void repl_cell_exit(int status) __attribute__((noreturn));
+void *tomato_repl_function(void *code);
+#define exit(status) repl_cell_exit(status)
 #endif
 
 typedef struct { int64_t rc; int64_t type; } Hdr;
@@ -89,14 +103,14 @@ static void print_head(const char *label, const char *color, const char *text, i
  * and bit 13 that the object owns float words, and bit 14 that it is a File (a class with no fields the runtime walks: the
  * stream is closed when the object is freed). For a class, tomato_offsets[type] lists reference fields, int fields,
  * and, when bit 13 is set, float fields; each list ends with -1. */
-#ifdef TOMATO_WASM
-/* In the browser the program is run by an IR interpreter that lays out the generated tables itself, so the runtime
- * holds pointers to them (set once by tomato_set_tables) instead of linking against arrays. */
-const int32_t *tomato_kinds;
-const int32_t *const *tomato_offsets;
-int64_t *tomato_parents;
-const char **tomato_class_names;
-int32_t tomato_exc_seen;
+#if defined(TOMATO_WASM) || defined(TOMATO_REPL_HOST)
+/* A REPL cell and the interpreter supply their own tables. */
+static const int32_t *tomato_kinds;
+static const int32_t *const *tomato_offsets;
+static int64_t *tomato_parents;
+static const char **tomato_class_names;
+void *tomato_exc;
+int32_t tomato_exc_line, tomato_exc_rt, tomato_exc_seen;
 void tomato_set_tables(const int32_t *kinds, const int32_t *const *offsets, int64_t *parents, const char **names) {
     tomato_kinds = kinds; tomato_offsets = offsets; tomato_parents = parents; tomato_class_names = names;
 }
@@ -525,7 +539,7 @@ ALWAYS void tomato_release(void *p) {
 }
 
 /* Debug mode: objects still alive at exit were never released, usually a reference cycle (D29c). */
-#ifndef TOMATO_WASM
+#if !defined(TOMATO_WASM) && !defined(TOMATO_REPL_HOST)
 extern int32_t tomato_exc_seen;   /* set when any error was raised during the run */
 extern const char *tomato_class_names[];
 #endif
@@ -2677,16 +2691,42 @@ static int std_stream_fd(const char *path) {
  * file is closed. close() on a closed file does nothing; any other operation on one raises a ValueError (the compiled code asks
  * tomato_file_closed first, so the functions below only ever see an open stream). The stream is closed when the last
  * reference to the File goes away (file_dropped, called when the object is freed). */
-typedef struct { Hdr h; FILE *f; } File;
+typedef struct File {
+    Hdr h;
+    FILE *f;
+#ifdef TOMATO_REPL_HOST
+    struct File *previous, *next;
+    off_t repl_offset;
+#endif
+} File;
+#ifdef TOMATO_REPL_HOST
+static File *repl_files;
+
+static void repl_close_file(File *file) {
+    if (file->previous) file->previous->next = file->next;
+    else repl_files = file->next;
+    if (file->next) file->next->previous = file->previous;
+}
+#endif
+
+static File *file_object(FILE *stream, int64_t code) {
+    File *file = tomato_alloc((int64_t)sizeof(File), code);
+    file->f = stream;
+#ifdef TOMATO_REPL_HOST
+    file->next = repl_files;
+    if (repl_files) repl_files->previous = file;
+    repl_files = file;
+#endif
+    return file;
+}
+
 static void plus_register(FILE *f);   /* files opened with +, see file_to_reading */
 static void plus_forget(FILE *f);
 static FILE *file_stream(const char *p, const char *m);
 void *tomato_file_open(void *path, void *mode, int64_t code) {
     FILE *f = file_stream(((Str *)path)->data, ((Str *)mode)->data);
     if (!f) return NULL;
-    File *o = tomato_alloc((int64_t)sizeof(File), code);
-    o->f = f;
-    return o;
+    return file_object(f, code);
 }
 /* an entry input of type File (D94b): the file the word names, opened for reading as text before the entry runs (`-` is standard input);
  * one that cannot be opened stops the program with a message that names the input */
@@ -2697,14 +2737,18 @@ void *tomato_input_file(const char *word, int32_t position, int64_t code) {
         snprintf(msg, sizeof msg, "input %d must be a file that can be read, but '%s' cannot be opened: %s", position, word, strerror(open_errno));
         tomato_fail_id(592, msg);
     }
-    File *o = tomato_alloc((int64_t)sizeof(File), code);
-    o->f = f;
-    return o;
+    return file_object(f, code);
 }
 int32_t tomato_file_closed(void *fp) { return ((File *)fp)->f == NULL; }
 static void file_dropped(Hdr *h) {
     File *o = (File *)h;
-    if (o->f) { plus_forget(o->f); fclose(o->f); o->f = NULL; }   /* a flush that fails here has nobody to tell: close() reports it */
+    if (!o->f) return;
+#ifdef TOMATO_REPL_HOST
+    repl_close_file(o);
+#endif
+    plus_forget(o->f);
+    fclose(o->f);   /* a flush that fails here has nobody to tell: close() reports it */
+    o->f = NULL;
 }
 static FILE *file_stream(const char *p, const char *m) {
     FILE *f;
@@ -2853,9 +2897,13 @@ int tomato_file_flush(void *fo) {
 }
 /* close(): the second one, and any later, does nothing. The stream is gone after fclose whether or not it reported a failure. */
 int tomato_file_close(void *fo) {
-    FILE *f = ((File *)fo)->f;
+    File *file = fo;
+    FILE *f = file->f;
     if (!f) return 0;
-    ((File *)fo)->f = NULL;
+#ifdef TOMATO_REPL_HOST
+    repl_close_file(file);
+#endif
+    file->f = NULL;
     plus_forget(f);
     errno = 0;
     int bad = fflush(f) != 0;
@@ -3895,7 +3943,14 @@ static int blocking_step(void) { return 0; }
 void tomato_fd_wait(void *frame, int64_t fd, int64_t mode) {
 #if !defined(TOMATO_WASM) && !defined(__wasi__)
     /* The internal wait shares the compiler's descriptor-wait lowering. Mode 3 takes a job handle instead of an fd. */
-    if (mode == 3) { blocking_wait(fd, frame); return; }
+    if (mode == 3) {
+#ifdef TOMATO_REPL_HOST
+        /* SQLite jobs in the REPL signal completion on a socket from the supervisor. */
+        if (fd < 0) { fd = -(fd + 1); mode = 1; }
+        else
+#endif
+        { blocking_wait(fd, frame); return; }
+    }
 #endif
     net_wait_begins();
     if (cancelled_before_wait(frame)) return;
@@ -4766,6 +4821,11 @@ typedef struct {
     int kind, code, prepare_error, submitted, took_connection;
     int readonly, wal, foreign_keys, timeout;
     int interruptible;                    /* pool mutex, only the statement phase may be interrupted */
+#ifdef TOMATO_REPL_HOST
+    FILE *exchange;
+    uint64_t repl_id, repl_connection;
+    int reply_socket, reply_read, repl_in_transaction;
+#endif
 } SqlJob;
 
 static int sql_fail(SqlJob *job, int code, const char *message) {
@@ -5238,10 +5298,203 @@ static char *sql_copy(Str *value) {
     return copy;
 }
 
+#ifdef TOMATO_REPL_HOST
+/* The supervisor owns SQLite and its threads. A checkpoint copies only the
+ * client's IDs and job descriptors. Replies live in an unlinked file and
+ * completion closes a socket, so a restored worker can read a reply again. */
+enum { REPL_SQL_JOB = 1, REPL_SQL_RELEASE, REPL_SQL_FINISH };
+enum { REPL_SQL_TRANSACTION = -1 };
+typedef struct {
+    uint64_t id, connection, cell;
+    size_t text, options, params;
+    int action, kind, readonly, wal, foreign_keys, timeout;
+} ReplSqlRequest;
+typedef struct {
+    size_t error_len, result_len;
+    int written, code, preparing, transaction;
+} ReplSqlReply;
+
+static int repl_sql_socket = -1;
+static uint64_t repl_sql_cell;
+static uint32_t repl_sql_serial;
+
+static int repl_sql_transfer(int fd, void *data, size_t count, off_t *offset, int writing) {
+    unsigned char *p = data;
+    while (count) {
+        ssize_t n = writing ? pwrite(fd, p, count, *offset) : pread(fd, p, count, *offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        *offset += n;
+        p += n;
+        count -= (size_t)n;
+    }
+    return 0;
+}
+
+static int repl_sql_pair(int kind, int pair[2]) {
+    if (socketpair(AF_UNIX, kind, 0, pair) < 0) return -1;
+    if (fcntl(pair[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(pair[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(pair[0]); close(pair[1]);
+        return -1;
+    }
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(pair[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    return 0;
+}
+
+static int repl_sql_send(ReplSqlRequest *request, const int fds[2]) {
+    struct iovec iov = {request, sizeof *request};
+    struct msghdr message = {.msg_iov = &iov, .msg_iovlen = 1};
+    union { struct cmsghdr align; char data[CMSG_SPACE(2 * sizeof(int))]; } control = {0};
+    if (fds) {
+        message.msg_control = control.data;
+        message.msg_controllen = sizeof control.data;
+        struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(2 * sizeof(int));
+        memcpy(CMSG_DATA(header), fds, 2 * sizeof(int));
+    }
+    ssize_t n;
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_NOSIGNAL;
+#else
+    const int flags = 0;
+#endif
+    for (;;) {
+        n = sendmsg(repl_sql_socket, &message, flags);
+        if (n >= 0) break;
+        if (errno == EINTR) continue;
+        if (errno != ENOBUFS && errno != EAGAIN) break;
+        /* Some kernels report a full receiver queue even on a blocking
+         * datagram socket. Keep cancellation and cell boundaries ordered. */
+        struct timespec pause = {0, 1000000};
+        nanosleep(&pause, NULL);
+    }
+    return n == (ssize_t)sizeof *request ? 0 : -1;
+}
+
+static void repl_sql_finish(uint64_t cell, int committed) {
+    ReplSqlRequest request = {.action = REPL_SQL_FINISH, .cell = cell, .kind = committed};
+    repl_sql_send(&request, NULL);
+}
+
+static SqlJob *repl_sql_job(int kind, uint64_t connection) {
+    SqlJob *job = calloc(1, sizeof *job);
+    if (!job) out_of_memory();
+    job->kind = kind;
+    job->repl_connection = connection;
+    job->reply_socket = -1;
+    return job;
+}
+
+static int64_t repl_sql_submit(SqlJob *job) {
+    char *absolute = NULL;
+    char *text = job->text;
+    if (job->kind == SQL_OPEN && text[0] && text[0] != '/' && strcmp(text, ":memory:") != 0) {
+        char *cwd = getcwd(NULL, 0);
+        if (!cwd) goto failed;
+        int n = asprintf(&absolute, "%s/%s", cwd, text);
+        free(cwd);
+        if (n < 0) out_of_memory();
+        text = absolute;
+    }
+    job->exchange = tmpfile();
+    if (!job->exchange) goto failed;
+    int fd = fileno(job->exchange);
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) goto failed;
+    size_t text_len = text ? strlen(text) + 1 : 0;
+    size_t options_len = job->options ? strlen(job->options) + 1 : 0;
+    off_t offset = sizeof(ReplSqlReply);
+    if (ftruncate(fd, offset) < 0) goto failed;
+    if (repl_sql_transfer(fd, text, text_len, &offset, 1) ||
+        repl_sql_transfer(fd, job->options, options_len, &offset, 1) ||
+        repl_sql_transfer(fd, job->params, job->param_len, &offset, 1)) goto failed;
+    int signal[2];
+    if (repl_sql_pair(SOCK_STREAM, signal) < 0) goto failed;
+    uint64_t id = (repl_sql_cell << 32) | ++repl_sql_serial;
+    ReplSqlRequest request = {
+        .id = id, .connection = job->repl_connection, .cell = repl_sql_cell,
+        .text = text_len, .options = options_len, .params = job->param_len,
+        .action = REPL_SQL_JOB, .kind = job->kind, .readonly = job->readonly,
+        .wal = job->wal, .foreign_keys = job->foreign_keys, .timeout = job->timeout
+    };
+    int fds[2] = {fd, signal[1]};
+    int sent = repl_sql_send(&request, fds);
+    close(signal[1]);
+    if (sent < 0) { close(signal[0]); goto failed; }
+    free(absolute);
+    job->reply_socket = signal[0];
+    job->repl_id = id;
+    return -((int64_t)signal[0] + 1);
+failed:
+    free(absolute);
+    sql_fail(job, SQL_CANTOPEN, "could not submit a SQLite job to the REPL supervisor");
+    return 0;
+}
+
+static void repl_sql_read_reply(SqlJob *job) {
+    if (job->reply_read || !job->repl_id) return;
+    job->reply_read = 1;
+    ReplSqlReply reply;
+    off_t offset = 0;
+    int fd = fileno(job->exchange);
+    struct stat info;
+    if (repl_sql_transfer(fd, &reply, sizeof reply, &offset, 0) || reply.written != 1 ||
+        fstat(fd, &info) || info.st_size < offset) goto failed;
+    uint64_t available = (uint64_t)(info.st_size - offset);
+    if (reply.error_len > available || reply.result_len > available - reply.error_len) goto failed;
+    if (reply.error_len) {
+        job->error = malloc(reply.error_len);
+        if (!job->error) out_of_memory();
+        if (repl_sql_transfer(fd, job->error, reply.error_len, &offset, 0) ||
+            job->error[reply.error_len - 1] != 0) goto failed;
+    }
+    if (reply.result_len) {
+        job->result = malloc(reply.result_len);
+        if (!job->result) out_of_memory();
+        if (repl_sql_transfer(fd, job->result, reply.result_len, &offset, 0)) goto failed;
+    }
+    job->code = reply.code;
+    job->prepare_error = reply.preparing;
+    job->result_len = reply.result_len;
+    job->repl_in_transaction = reply.transaction;
+    return;
+failed:
+    sql_fail(job, SQL_CANTOPEN, "the SQLite job did not return a result from the REPL supervisor");
+}
+
+static void repl_sql_release(SqlJob *job, int received) {
+    if (job->repl_id && (job->kind == SQL_OPEN ? !job->took_connection : !received && job->kind < SQL_RESET)) {
+        ReplSqlRequest request = {
+            .action = REPL_SQL_RELEASE, .cell = repl_sql_cell, .id = job->repl_id, .kind = job->kind
+        };
+        repl_sql_send(&request, NULL);
+    }
+    if (job->reply_socket >= 0) close(job->reply_socket);
+    if (job->exchange) fclose(job->exchange);
+    free(job->text);
+    free(job->options);
+    free(job->params);
+    free(job->error);
+    free(job->result);
+    free(job);
+}
+#endif
+
 int64_t tomato_sql_open(void *path, int64_t flags, int64_t timeout, void *options) {
-    SqlConn *conn = calloc(1, sizeof *conn);
-    if (!conn) out_of_memory();
-    SqlJob *job = sql_new_job(conn, SQL_OPEN);
+    SqlJob *job;
+#ifdef TOMATO_REPL_HOST
+    if (repl_sql_socket >= 0) job = repl_sql_job(SQL_OPEN, 0);
+    else
+#endif
+    {
+        SqlConn *conn = calloc(1, sizeof *conn);
+        if (!conn) out_of_memory();
+        job = sql_new_job(conn, SQL_OPEN);
+    }
     job->text = sql_copy(path);
     job->options = sql_copy(options);
     job->readonly = (flags & 1) != 0;
@@ -5252,7 +5505,12 @@ int64_t tomato_sql_open(void *path, int64_t flags, int64_t timeout, void *option
 }
 
 int64_t tomato_sql_statement(int64_t handle, int64_t kind, void *text, void *params) {
-    SqlJob *job = sql_new_job((SqlConn *)(intptr_t)handle, (int)kind);
+    SqlJob *job;
+#ifdef TOMATO_REPL_HOST
+    if (repl_sql_socket >= 0) job = repl_sql_job((int)kind, (uint64_t)handle);
+    else
+#endif
+    job = sql_new_job((SqlConn *)(intptr_t)handle, (int)kind);
     job->text = sql_copy(text);
     job->params = (unsigned char *)sql_copy(params);
     job->param_len = (size_t)((Str *)params)->bytes;
@@ -5260,8 +5518,17 @@ int64_t tomato_sql_statement(int64_t handle, int64_t kind, void *text, void *par
 }
 
 int64_t tomato_sql_cleanup(int64_t handle, int64_t close_it, int64_t wait) {
-    SqlConn *conn = (SqlConn *)(intptr_t)handle;
     int kind = close_it ? SQL_CLOSE : SQL_RESET;
+#ifdef TOMATO_REPL_HOST
+    if (repl_sql_socket >= 0) {
+        SqlJob *job = repl_sql_job(kind, (uint64_t)handle);
+        if (wait) return (int64_t)(intptr_t)job;
+        repl_sql_submit(job);
+        repl_sql_release(job, 1);
+        return 0;
+    }
+#endif
+    SqlConn *conn = (SqlConn *)(intptr_t)handle;
     if (kind == SQL_RESET) {
         conn->lease++;
         conn->in_transaction = 0;
@@ -5272,6 +5539,9 @@ int64_t tomato_sql_cleanup(int64_t handle, int64_t close_it, int64_t wait) {
 
 int64_t tomato_sql_submit(int64_t id) {
     SqlJob *job = (SqlJob *)(intptr_t)id;
+#ifdef TOMATO_REPL_HOST
+    if (repl_sql_socket >= 0) return repl_sql_submit(job);
+#endif
     int error = blocking_start();
     if (error) {
         sql_fail(job, SQL_CANTOPEN, strerror(error));
@@ -5284,6 +5554,13 @@ int64_t tomato_sql_submit(int64_t id) {
 
 void tomato_sql_release(int64_t id, int64_t received) {
     SqlJob *job = (SqlJob *)(intptr_t)id;
+#ifdef TOMATO_REPL_HOST
+    if (repl_sql_socket >= 0) {
+        if (!job->exchange && job->kind >= SQL_RESET) repl_sql_submit(job);
+        repl_sql_release(job, (int)received);
+        return;
+    }
+#endif
     if (job->submitted) {
         blocking_release(&job->job, !received && job->job.interrupt != NULL);
     } else if (job->kind >= SQL_RESET) {
@@ -5296,7 +5573,13 @@ void tomato_sql_release(int64_t id, int64_t received) {
     }
 }
 
-int64_t tomato_sql_code(int64_t id) { return ((SqlJob *)(intptr_t)id)->code; }
+int64_t tomato_sql_code(int64_t id) {
+    SqlJob *job = (SqlJob *)(intptr_t)id;
+#ifdef TOMATO_REPL_HOST
+    if (repl_sql_socket >= 0) repl_sql_read_reply(job);
+#endif
+    return job->code;
+}
 int64_t tomato_sql_preparing(int64_t id) { return ((SqlJob *)(intptr_t)id)->prepare_error; }
 void *tomato_sql_error(int64_t id) {
     SqlJob *job = (SqlJob *)(intptr_t)id;
@@ -5310,12 +5593,239 @@ void *tomato_sql_result(int64_t id) {
 int64_t tomato_sql_connection(int64_t id) {
     SqlJob *job = (SqlJob *)(intptr_t)id;
     job->took_connection = 1;
+#ifdef TOMATO_REPL_HOST
+    if (repl_sql_socket >= 0) return (int64_t)job->repl_id;
+#endif
     return (int64_t)(intptr_t)job->conn;
 }
 int64_t tomato_sql_transaction(int64_t handle) {
+#ifdef TOMATO_REPL_HOST
+    if (repl_sql_socket >= 0) {
+        SqlJob *job = repl_sql_job(REPL_SQL_TRANSACTION, (uint64_t)handle);
+        if (repl_sql_submit(job)) {
+            struct pollfd ready = {job->reply_socket, POLLIN, 0};
+            int n;
+            do n = poll(&ready, 1, -1); while (n < 0 && errno == EINTR);
+            if (n > 0) repl_sql_read_reply(job);
+        }
+        int active = job->repl_in_transaction;
+        repl_sql_release(job, 1);
+        return active;
+    }
+#endif
     SqlConn *conn = (SqlConn *)(intptr_t)handle;
     return conn->in_transaction && !conn->pending_rollbacks;
 }
+
+#ifdef TOMATO_REPL_HOST
+typedef struct ReplSqlConnection {
+    struct ReplSqlConnection *next;
+    SqlConn *conn;
+    uint64_t id, born, closed;
+    int opening, discard;
+} ReplSqlConnection;
+
+typedef struct ReplSqlPending {
+    struct ReplSqlPending *next;
+    SqlJob *job;
+    uint64_t id, cell;
+    int fds[2];
+} ReplSqlPending;
+
+static ReplSqlConnection *repl_sql_connections;
+static ReplSqlPending *repl_sql_pending;
+
+static ReplSqlConnection **repl_sql_find(uint64_t id) {
+    ReplSqlConnection **at = &repl_sql_connections;
+    while (*at && (*at)->id != id) at = &(*at)->next;
+    return at;
+}
+
+static void repl_sql_remove(ReplSqlConnection **at, int close_conn) {
+    ReplSqlConnection *entry = *at;
+    *at = entry->next;
+    if (close_conn) sql_detached(entry->conn, SQL_CLOSE);
+    free(entry);
+}
+
+static void repl_sql_respond(int fds[2], int code, int preparing, int tx,
+                             const char *error, unsigned char *result, size_t size) {
+    ReplSqlReply reply = { .error_len = error ? strlen(error) + 1 : 0, .result_len = size,
+                           .written = 1, .code = code, .preparing = preparing, .transaction = tx };
+    off_t offset = sizeof reply;
+    if (repl_sql_transfer(fds[0], (void *)error, reply.error_len, &offset, 1) == 0 &&
+        repl_sql_transfer(fds[0], result, size, &offset, 1) == 0) {
+        offset = 0;
+        repl_sql_transfer(fds[0], &reply, sizeof reply, &offset, 1);
+    }
+    close(fds[0]);
+    close(fds[1]);
+}
+
+static char *repl_sql_argument(int fd, size_t len, off_t *offset) {
+    if (!len) return NULL;
+    char *text = malloc(len);
+    if (!text) out_of_memory();
+    if (repl_sql_transfer(fd, text, len, offset, 0)) { free(text); return NULL; }
+    return text;
+}
+
+static void repl_sql_queue(ReplSqlRequest *request, int fds[2]) {
+    int kind = request->kind;
+    ReplSqlConnection **link = repl_sql_find(request->connection);
+    ReplSqlConnection *entry = *link;
+    if (kind != SQL_OPEN && (!entry || entry->closed || entry->opening || entry->discard)) {
+        repl_sql_respond(fds, SQL_MISUSE, 0, 0, "the SQLite connection is closed", NULL, 0);
+        return;
+    }
+    if (kind == SQL_CLOSE && entry->born != request->cell) {
+        /* The checkpoint still owns this connection and any open transaction.
+         * Hide it from this cell and close it only when the cell commits. */
+        entry->closed = request->cell;
+        repl_sql_respond(fds, 0, 0, 0, NULL, NULL, 0);
+        return;
+    }
+    if (kind == REPL_SQL_TRANSACTION) {
+        SqlConn *conn = entry->conn;
+        repl_sql_respond(fds, 0, 0, conn->in_transaction && !conn->pending_rollbacks, NULL, NULL, 0);
+        return;
+    }
+    int error = blocking_start();
+    if (error) {
+        repl_sql_respond(fds, SQL_CANTOPEN, 0, 0, strerror(error), NULL, 0);
+        return;
+    }
+    off_t offset = sizeof(ReplSqlReply);
+    char *text = repl_sql_argument(fds[0], request->text, &offset);
+    char *options = repl_sql_argument(fds[0], request->options, &offset);
+    char *params = repl_sql_argument(fds[0], request->params, &offset);
+    if ((request->text && (!text || text[request->text - 1])) ||
+        (request->options && (!options || options[request->options - 1])) ||
+        (request->params && !params)) {
+        free(text); free(options); free(params);
+        repl_sql_respond(fds, SQL_CANTOPEN, 0, 0, "could not read the SQLite job request", NULL, 0);
+        return;
+    }
+    if (kind == SQL_OPEN) {
+        entry = calloc(1, sizeof *entry);
+        if (!entry) out_of_memory();
+        entry->conn = calloc(1, sizeof *entry->conn);
+        if (!entry->conn) out_of_memory();
+        entry->id = request->id;
+        entry->born = request->cell;
+        entry->opening = 1;
+        entry->next = repl_sql_connections;
+        repl_sql_connections = entry;
+    }
+    SqlConn *conn = entry->conn;
+    if (kind == SQL_CLOSE) {
+        /* No earlier checkpoint can refer to a connection opened in this cell. */
+        repl_sql_remove(link, 0);
+    } else if (kind == SQL_RESET) {
+        /* Returning a pooled connection resets it before the next lease. */
+        conn->lease++;
+        conn->in_transaction = 0;
+    }
+    SqlJob *job = sql_new_job(conn, kind);
+    job->text = text;
+    job->options = options;
+    job->params = (unsigned char *)params;
+    job->param_len = request->params;
+    job->readonly = request->readonly;
+    job->wal = request->wal;
+    job->foreign_keys = request->foreign_keys;
+    job->timeout = request->timeout;
+    job->submitted = 1;
+    ReplSqlPending *pending = malloc(sizeof *pending);
+    if (!pending) out_of_memory();
+    *pending = (ReplSqlPending){
+        .next = repl_sql_pending, .job = job, .id = request->id,
+        .cell = request->cell, .fds = {fds[0], fds[1]}
+    };
+    repl_sql_pending = pending;
+    blocking_submit(&job->job);
+}
+
+static void repl_sql_complete(void) {
+    ReplSqlPending **at = &repl_sql_pending;
+    while (*at) {
+        ReplSqlPending *pending = *at;
+        SqlJob *job = pending->job;
+        if (!job->job.complete) { at = &pending->next; continue; }
+        if (job->job.cancelled && !job->code)
+            sql_fail(job, SQL_INTERRUPT, "the SQLite job was cancelled");
+        if (job->kind == SQL_OPEN) {
+            ReplSqlConnection **entry = repl_sql_find(pending->id);
+            if (!job->code && (*entry)->discard) sql_fail(job, SQL_INTERRUPT, "the SQLite job was cancelled");
+            if (job->code) repl_sql_remove(entry, 0);
+            else { (*entry)->opening = 0; job->took_connection = 1; }
+        }
+        repl_sql_respond(pending->fds, job->code, job->prepare_error, 0, job->error, job->result, job->result_len);
+        blocking_release(&job->job, 0);
+        *at = pending->next;
+        free(pending);
+    }
+}
+
+static void repl_sql_end_cell(uint64_t cell, int committed) {
+    if (!committed) {
+        for (ReplSqlPending *p = repl_sql_pending; p; p = p->next)
+            if (p->cell == cell && p->job->job.interrupt) blocking_cancel(&p->job->job);
+    }
+    ReplSqlConnection **at = &repl_sql_connections;
+    while (*at) {
+        ReplSqlConnection *entry = *at;
+        if (committed ? entry->closed == cell : entry->born == cell) {
+            if (!entry->opening) { repl_sql_remove(at, 1); continue; }
+            entry->discard = 1;
+        } else if (!committed && entry->closed == cell) {
+            entry->closed = 0;
+        }
+        at = &entry->next;
+    }
+}
+
+static void repl_sql_cancel(ReplSqlRequest *request) {
+    for (ReplSqlPending *p = repl_sql_pending; p; p = p->next) {
+        if (p->id == request->id && p->job->job.interrupt) {
+            blocking_cancel(&p->job->job);
+            break;
+        }
+    }
+    if (request->kind == SQL_OPEN) {
+        ReplSqlConnection **at = repl_sql_find(request->id);
+        if (*at) {
+            if ((*at)->opening) (*at)->discard = 1;
+            else repl_sql_remove(at, 1);
+        }
+    }
+}
+
+static int repl_sql_receive(int control) {
+    ReplSqlRequest request;
+    struct iovec iov = {&request, sizeof request};
+    union { struct cmsghdr align; char data[CMSG_SPACE(2 * sizeof(int))]; } ancillary = {0};
+    struct msghdr message = {
+        .msg_iov = &iov, .msg_iovlen = 1, .msg_control = ancillary.data, .msg_controllen = sizeof ancillary.data
+    };
+    ssize_t n;
+    do n = recvmsg(control, &message, 0); while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)sizeof request) return -1;
+    if (request.action == REPL_SQL_JOB) {
+        struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+        if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+            header->cmsg_len != CMSG_LEN(2 * sizeof(int))) return -1;
+        int fds[2];
+        memcpy(fds, CMSG_DATA(header), sizeof fds);
+        repl_sql_queue(&request, fds);
+    } else if (request.action == REPL_SQL_RELEASE) {
+        repl_sql_cancel(&request);
+    } else if (request.action == REPL_SQL_FINISH) {
+        repl_sql_end_cell(request.cell, request.kind);
+    }
+    return 0;
+}
+#endif
 #else
 /* connect() reports the native-only driver before calling any of these in the playground. */
 int64_t tomato_sql_open(void *p, int64_t f, int64_t t, void *o) { (void)p; (void)f; (void)t; (void)o; return 0; }
@@ -8118,6 +8628,9 @@ static void cmp_drop(int rc, int64_t *a, int64_t n) {
 void *tomato_list_sorted_cmp(void *src, void *fn, void **exc, int rc) {
     List *l = src;
     CmpFn f = *(CmpFn *)((char *)fn + 16);
+#ifdef TOMATO_REPL_HOST
+    f = (CmpFn)tomato_repl_function((void *)f);
+#endif
     int64_t n = l->len;
     List *r = tomato_list_new(((Hdr *)l)->type & TYPE_MASK);
     if (n == 0) return r;
@@ -9505,6 +10018,9 @@ void tomato_repl_exit_track(void) { repl_track_exit = 1; }
 /* flushes standard output and error and every open file (exit does), then ends the process */
 int64_t tomato_exit(int64_t code) {
     if (stdout_end_check() && code == 0) code = 1;
+#ifdef TOMATO_REPL_HOST
+    fflush(NULL);                    /* explicit exit keeps the writes made before it */
+#endif
     if (repl_track_exit) {
         static const char mark[] = "\0tomato-repl-exit\0";
         fwrite(mark, 1, sizeof mark - 1, stderr);
@@ -9532,6 +10048,9 @@ int64_t tomato_write_fd(int64_t fd, void *text) {
     return ferror(stdout) ? stdout_failed(errno) : 0;
 }
 int64_t tomato_flush_std(void) { int bad = stdout_failed(0); fflush(stderr); return bad; }
+#ifdef TOMATO_WASM
+void tomato_flush_stdout(void) { fflush(stdout); }
+#endif
 
 int64_t tomato_env_has(void *name) { return getenv(((Str *)name)->data) != NULL; }
 void *tomato_env_get(void *name) {
@@ -10758,8 +11277,8 @@ int64_t tomato_pstream_fd(int64_t h) { (void)h; return -1; }
 int64_t tomato_pstream_fill(int64_t h) { (void)h; return 2; }
 int64_t tomato_pstream_line(int64_t h, void *out) { (void)h; (void)out; return 2; }
 int64_t tomato_pstream_take(int64_t h, void *out) { (void)h; (void)out; return 0; }
-int64_t tomato_proc_poll(int64_t pid, void *info) { (void)pid; (void)info; return -1; }
-int64_t tomato_proc_reap(int64_t pid, void *info) { (void)pid; (void)info; return -1; }
+int64_t tomato_proc_poll(int64_t pid, int64_t report, void *info) { (void)pid; (void)report; (void)info; return -1; }
+int64_t tomato_proc_reap(int64_t pid, int64_t report, void *info) { (void)pid; (void)report; (void)info; return -1; }
 int64_t tomato_proc_kill(int64_t pid, int64_t sig) { (void)pid; (void)sig; return -1; }
 #else
 #include <fcntl.h>
@@ -10780,17 +11299,26 @@ static void run_buf_add(RunBuf *b, const char *s, size_t n) {
     memcpy(b->p + b->n, s, n);
     b->n += n;
 }
-/* a pipe whose two descriptors are close-on-exec and above 2, so that making the child's standard streams cannot clobber one */
-static int run_pipe(int fds[2]) {
-    int p[2];
-    if (pipe(p) != 0) return -1;
+/* put both descriptors above 2 and close-on-exec, so making the child's standard streams cannot clobber one */
+static int run_pair_fds(int p[2], int fds[2]) {
     for (int k = 0; k < 2; k++) {
         int d = fcntl(p[k], F_DUPFD_CLOEXEC, 3);
-        if (d < 0) { int e = errno; close(p[k]); if (k == 0) close(p[1]); else close(fds[0]); errno = e; return -1; }
+        if (d < 0) {
+            int e = errno;
+            close(p[k]);
+            if (k == 0) close(p[1]);
+            else { close(fds[0]); fds[0] = -1; }
+            errno = e;
+            return -1;
+        }
         close(p[k]);
         fds[k] = d;
     }
     return 0;
+}
+static int run_pipe(int fds[2]) {
+    int p[2];
+    return pipe(p) == 0 ? run_pair_fds(p, fds) : -1;
 }
 static void run_close(int *fd) { if (*fd >= 0) { close(*fd); *fd = -1; } }
 static int64_t run_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000 + (int64_t)(t.tv_nsec / 1000000); }
@@ -10929,9 +11457,37 @@ int64_t tomato_proc_redirect(int64_t which, void *path, int64_t append) {
 static int64_t run_cpu_us(const struct rusage *ru) {
     return (int64_t)ru->ru_utime.tv_sec * 1000000 + ru->ru_utime.tv_usec + (int64_t)ru->ru_stime.tv_sec * 1000000 + ru->ru_stime.tv_usec;
 }
+typedef struct { int64_t wait_status, cpu_us; } RunExit;
+
+static pid_t run_wait(pid_t pid, int flags, RunExit *result) {
+    int ws = 0;
+    struct rusage ru = {0};
+    pid_t w;
+    do w = wait4(pid, &ws, flags, &ru); while (w < 0 && errno == EINTR);
+    if (w > 0) {
+        result->wait_status = ws;
+        result->cpu_us = run_cpu_us(&ru);
+    }
+    return w;
+}
+
+#ifdef TOMATO_REPL_HOST
+/* The cell worker can be replaced by its checkpoint. Keep a separate parent
+ * for async children and leave their exit record readable by either worker. */
+static _Noreturn void repl_monitor(pid_t child, int report, const int *open_fds, int n_open) {
+    run_close_others(open_fds, n_open, report);
+    close(0); close(1); close(2);
+    /* Signals are blocked in the monitor, including SIGPIPE if the cell died. */
+    (void)write(report, &child, sizeof child);
+    RunExit result;
+    if (run_wait(child, 0, &result) > 0) (void)write(report, &result, sizeof result);
+    _exit(0);
+}
+#endif
+
 /* what the parent holds of a started program: its pid and its ends of the pipes (-1 for a stream that is not a pipe) */
-typedef struct { pid_t pid; int in_w, out_r, err_r; } RunProc;
-enum { RS_IN = 1, RS_OUT = 2, RS_ERR = 4, RS_NULL_IN = 8 };     /* pipes for standard input, output and error; standard input from /dev/null */
+typedef struct { pid_t pid; int in_w, out_r, err_r, report; } RunProc;
+enum { RS_IN = 1, RS_OUT = 2, RS_ERR = 4, RS_NULL_IN = 8, RS_MONITOR = 16 };
 /* Starts the program (cargv, extra environment, directory or NULL) with the standard streams that flags say, and closes every other
  * descriptor in the child. Returns 0 with p filled, or the errno that kept the program from running (*stage is then 1 when it was the
  * directory that could not be entered); nothing is left running or open. The pipes are close-on-exec and above 2 in this process. */
@@ -10942,6 +11498,10 @@ static int run_spawn(char **cargv, List *extra, const char *dir, int flags, RunP
     int ep[2] = { -1, -1 }, in_fd[2] = { -1, -1 }, out_fd[2] = { -1, -1 }, err_fd[2] = { -1, -1 }, devnull = -1;
     int *open_fds = NULL, n_open = 0;
     pid_t pid = -1;
+#ifdef TOMATO_REPL_HOST
+    int report[2] = { -1, -1 };
+    sigset_t blocked, restore;
+#endif
     int rin = redirect_fd[0], rout = redirect_fd[1], rerr = redirect_fd[2], join = redirect_join;
     redirect_fd[0] = redirect_fd[1] = redirect_fd[2] = -1;      /* this start takes them: they are closed here at the end */
     redirect_join = 0;
@@ -10949,7 +11509,7 @@ static int run_spawn(char **cargv, List *extra, const char *dir, int flags, RunP
     if (rout >= 0) flags &= ~RS_OUT;
     if (rerr >= 0 || join) flags &= ~RS_ERR;
     *stage = 0;
-    p->pid = -1; p->in_w = p->out_r = p->err_r = -1;
+    p->pid = -1; p->in_w = p->out_r = p->err_r = p->report = -1;
     if (!exe) { fail = errno; goto done; }
     if (run_pipe(ep) != 0 || ((flags & RS_IN) && run_pipe(in_fd) != 0) || ((flags & RS_OUT) && run_pipe(out_fd) != 0) || ((flags & RS_ERR) && run_pipe(err_fd) != 0)) { fail = errno; goto done; }
     if (flags & RS_NULL_IN) {
@@ -10959,11 +11519,43 @@ static int run_spawn(char **cargv, List *extra, const char *dir, int flags, RunP
         if (devnull < 0) { fail = errno; close(nul); goto done; }
         close(nul);
     }
+#ifdef TOMATO_REPL_HOST
+    if (flags & RS_MONITOR) {
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0 || run_pair_fds(pair, report) != 0) { fail = errno; goto done; }
+    }
+#endif
     open_fds = run_open_fds(&n_open);
+#ifdef TOMATO_REPL_HOST
+    /* Output must precede the child's output. The cell still owns its file buffers. */
+    fflush(stdout);
+    fflush(stderr);
+    if (flags & RS_MONITOR) {
+        sigfillset(&blocked);
+        if (sigprocmask(SIG_BLOCK, &blocked, &restore) != 0) { fail = errno; goto done; }
+    }
+#else
     fflush(NULL);                               /* what this process has printed must come before what the child prints */
+#endif
     pid = fork();
-    if (pid < 0) { fail = errno; goto done; }
+    if (pid < 0) fail = errno;
+#ifdef TOMATO_REPL_HOST
+    if (pid != 0 && (flags & RS_MONITOR)) sigprocmask(SIG_SETMASK, &restore, NULL);
+#endif
+    if (pid < 0) goto done;
     if (pid == 0) {
+#ifdef TOMATO_REPL_HOST
+        if (flags & RS_MONITOR) {
+            signal(SIGCHLD, SIG_DFL);
+            pid_t child = fork();
+            if (child > 0) repl_monitor(child, report[1], open_fds, n_open);
+            if (child < 0) {
+                int rec[2] = { 0, errno };
+                (void)write(ep[1], rec, sizeof rec);
+                _exit(127);
+            }
+        }
+#endif
         struct sigaction dfl;
         memset(&dfl, 0, sizeof dfl);
         dfl.sa_handler = SIG_DFL;
@@ -10983,6 +11575,9 @@ static int run_spawn(char **cargv, List *extra, const char *dir, int flags, RunP
         if (write(ep[1], rec, sizeof rec) < 0) { /* nothing more to do */ }
         _exit(127);
     }
+#ifdef TOMATO_REPL_HOST
+    run_close(&report[1]);
+#endif
     run_close(&ep[1]); run_close(&in_fd[0]); run_close(&out_fd[1]); run_close(&err_fd[1]); run_close(&devnull);
     {   /* the child's end of this pipe closes when it runs the program, or says why it could not */
         int rec[2];
@@ -10998,6 +11593,17 @@ static int run_spawn(char **cargv, List *extra, const char *dir, int flags, RunP
         }
     }
     p->pid = pid; p->in_w = in_fd[1]; p->out_r = out_fd[0]; p->err_r = err_fd[0];
+#ifdef TOMATO_REPL_HOST
+    if (flags & RS_MONITOR) {
+        pid_t child;
+        ssize_t got;
+        do got = recv(report[0], &child, sizeof child, MSG_WAITALL); while (got < 0 && errno == EINTR);
+        if (got != (ssize_t)sizeof child) { fail = EIO; goto done; }
+        p->pid = child;
+        p->report = report[0];
+        report[0] = -1;
+    }
+#endif
     in_fd[1] = out_fd[0] = err_fd[0] = -1;      /* now the caller's */
     pid = -1;
 done:
@@ -11005,6 +11611,9 @@ done:
     run_close(&ep[0]); run_close(&ep[1]); run_close(&in_fd[0]); run_close(&in_fd[1]); run_close(&out_fd[0]); run_close(&out_fd[1]);
     run_close(&err_fd[0]); run_close(&err_fd[1]); run_close(&devnull);
     run_close(&rin); run_close(&rout); run_close(&rerr);
+#ifdef TOMATO_REPL_HOST
+    run_close(&report[0]); run_close(&report[1]);
+#endif
     free(open_fds); free(env); free(exe);
     return fail;
 }
@@ -11173,6 +11782,9 @@ int64_t tomato_proc_spawn(void *argv, void *extra_env, void *cwd, int64_t has_cw
     char **cargv = run_argv(argv);
     RunProc pr;
     int stage = 0;
+#ifdef TOMATO_REPL_HOST
+    flags |= RS_MONITOR;
+#endif
     int fail = run_spawn(cargv, extra_env, has_cwd ? ((Str *)cwd)->data : NULL, (int)flags, &pr, &stage);
     free(cargv);
     if (fail) { push_int(info, stage); return os_fail(fail); }
@@ -11182,6 +11794,7 @@ int64_t tomato_proc_spawn(void *argv, void *extra_env, void *cwd, int64_t has_cw
     push_int(info, pr.in_w);
     push_int(info, pr.out_r >= 0 ? pstream_new(pr.out_r) : 0);
     push_int(info, pr.err_r >= 0 ? pstream_new(pr.err_r) : 0);
+    push_int(info, pr.report);
     return 0;
 }
 int64_t tomato_proc_text_size(void *text) { return ((Str *)text)->bytes; }
@@ -11265,36 +11878,37 @@ int64_t tomato_pstream_take(int64_t h, void *out) {
     if (s) { s->off += use; if (s->off == s->b.n) { s->off = 0; s->b.n = 0; } }
     return 0;
 }
-/* the exit of the program, without waiting: 1 when it ended (info gets [status, signal], as for tomato_run), 0 while it runs, -1 when pid is not
- * a child of ours */
-int64_t tomato_proc_poll(int64_t pid, void *info) {
-    int ws = 0;
-    pid_t w;
-    struct rusage ru;
-    memset(&ru, 0, sizeof ru);
-    do w = wait4((pid_t)pid, &ws, WNOHANG, &ru); while (w < 0 && errno == EINTR);
-    if (w == 0) return 0;
-    if (w < 0) return -1;
+/* 1 when it ended (info gets status, signal and CPU time), 0 while running, -1 if the result is unavailable */
+static int64_t proc_result(int64_t pid, int64_t report, int blocking, void *info) {
+    RunExit result;
+#ifdef TOMATO_REPL_HOST
+    if (report >= 0) {
+        /* A candidate may get this result and subsequently fail. Closing its
+         * copy leaves the backup's descriptor and unread record intact. */
+        int flags = MSG_PEEK | (blocking ? MSG_WAITALL : MSG_DONTWAIT);
+        ssize_t n;
+        do n = recv((int)report, &result, sizeof result, flags); while (n < 0 && errno == EINTR);
+        if (n < 0 && !blocking && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+        close((int)report);
+        if (n != (ssize_t)sizeof result) return -1;
+    } else
+#else
+    (void)report;
+#endif
+    {
+        pid_t w = run_wait((pid_t)pid, blocking ? 0 : WNOHANG, &result);
+        if (w <= 0) return w;
+    }
+    int ws = (int)result.wait_status;
     int sig = WIFSIGNALED(ws) ? WTERMSIG(ws) : 0;
     push_int(info, sig ? 128 + sig : WEXITSTATUS(ws));
     push_int(info, sig);
-    push_int(info, run_cpu_us(&ru));
+    push_int(info, result.cpu_us);
     return 1;
 }
+int64_t tomato_proc_poll(int64_t pid, int64_t report, void *info) { return proc_result(pid, report, 0, info); }
 /* waits for the program to end (after it was killed, in clean-up code that cannot wait in a task) */
-int64_t tomato_proc_reap(int64_t pid, void *info) {
-    int ws = 0;
-    pid_t w;
-    struct rusage ru;
-    memset(&ru, 0, sizeof ru);
-    while ((w = wait4((pid_t)pid, &ws, 0, &ru)) < 0 && errno == EINTR) { }
-    if (w < 0) return -1;
-    int sig = WIFSIGNALED(ws) ? WTERMSIG(ws) : 0;
-    push_int(info, sig ? 128 + sig : WEXITSTATUS(ws));
-    push_int(info, sig);
-    push_int(info, run_cpu_us(&ru));
-    return 1;
-}
+int64_t tomato_proc_reap(int64_t pid, int64_t report, void *info) { return proc_result(pid, report, 1, info); }
 int64_t tomato_proc_kill(int64_t pid, int64_t sig) { return kill((pid_t)pid, (int)sig) == 0 ? 0 : -1; }
 #endif
 
@@ -12766,3 +13380,212 @@ int64_t tomato_hash_bf(int64_t x) {
     }
     return int_mk_small(hash_key(4, x) & 0x3fffffffffffffffLL);
 }
+
+#if defined(TOMATO_WASM) || defined(TOMATO_REPL_HOST)
+/* Cells hand their live locals back to the runtime. A cell takes ownership of
+ * the old values, and its checkpoint owns the new values when it succeeds. */
+static uint64_t *repl_values;
+static int32_t repl_capacity, repl_resume;
+
+int32_t tomato_repl_resuming(void) { return repl_resume; }
+void tomato_repl_checkpoint(int32_t enabled) {
+    repl_resume = enabled;
+#ifdef TOMATO_WASM
+    /* The host supplies a new input buffer for each cell. Keep libc from
+     * holding unread answers when a redefinition stops using them. */
+    if (!enabled) setvbuf(stdin, NULL, _IONBF, 0);
+#endif
+    clearerr(stdin);
+}
+
+void tomato_repl_take(int32_t slot, void *dest, int32_t size) {
+    if (slot < repl_capacity) {
+        memcpy(dest, &repl_values[slot], size);
+        repl_values[slot] = 0;
+    }
+}
+
+void tomato_repl_save(int32_t slot, void *source, int32_t size) {
+    if (slot >= repl_capacity) {
+        int32_t cap = repl_capacity ? repl_capacity * 2 : 16;
+        uint64_t *values = realloc(repl_values, (size_t)cap * sizeof *values);
+        if (!values) out_of_memory();
+        memset(values + repl_capacity, 0, (size_t)(cap - repl_capacity) * sizeof *values);
+        repl_values = values;
+        repl_capacity = cap;
+    }
+    memcpy(&repl_values[slot], source, size);
+    memset(source, 0, size);
+}
+#endif
+
+#ifdef TOMATO_REPL_HOST
+/* The worker owns the heap and the modules it loaded. It forks a copy before
+ * executing a cell. The worker reaps that copy on success. On failure the
+ * copy takes over, with the values from before the cell. */
+#include <limits.h>
+
+static int repl_backup_fd = -1;
+static void *repl_module;
+static struct { void *old, *current; } repl_functions[64];
+
+/* A saved function keeps its captures, but uses the current cell's code. That
+ * code knows about any classes and methods defined since the function was saved. */
+void *tomato_repl_function(void *code) {
+    size_t slot = ((uintptr_t)code >> 4) % (sizeof repl_functions / sizeof repl_functions[0]);
+    if (repl_functions[slot].old == code) return repl_functions[slot].current;
+    Dl_info info;
+    const char *name = dladdr(code, &info) && info.dli_saddr == code ? info.dli_sname : NULL;
+#if defined(__APPLE__)
+    if (name && name[0] == '_') name++;
+#endif
+    void *fn = name ? dlsym(repl_module, name) : NULL;
+    if (!fn) {
+        fputs("error: the saved function could not be linked to this REPL cell\n", stderr);
+        exit(1);
+    }
+    repl_functions[slot].old = code;
+    repl_functions[slot].current = fn;
+    return fn;
+}
+
+static void repl_cell_exit(int status) {
+    fflush(stdout);
+    fflush(stderr);
+    if (repl_backup_fd >= 0) {
+        int failure = 1 + (status & 255);
+        ssize_t n;
+        do n = write(repl_backup_fd, &failure, sizeof failure); while (n < 0 && errno == EINTR);
+    }
+    _exit(status);
+}
+
+static void repl_status(const char *dir, const char *name, int value) {
+    char temp[PATH_MAX], path[PATH_MAX];
+    if (snprintf(temp, sizeof temp, "%s/.%s", dir, name) >= (int)sizeof temp ||
+        snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path)
+        _exit(1);
+    FILE *f = fopen(temp, "w");
+    if (!f) _exit(1);
+    fprintf(f, "%d\n", value);
+    if (fclose(f) || rename(temp, path)) _exit(1);
+}
+
+static void repl_worker(const char *dir) {
+    int fd = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
+    FILE *control = fd < 0 ? NULL : fdopen(fd, "r");
+    if (!control) _exit(1);
+    setvbuf(control, NULL, _IONBF, 0);
+    signal(SIGINT, SIG_IGN);
+    char command[32], libpath[PATH_MAX], answers[PATH_MAX], cancel[PATH_MAX];
+    if (snprintf(answers, sizeof answers, "%s/inputs.try", dir) >= (int)sizeof answers ||
+        snprintf(cancel, sizeof cancel, "%s/cancel", dir) >= (int)sizeof cancel)
+        _exit(1);
+    while (fgets(command, sizeof command, control)) {
+        /* An exited subprocess monitor has sent its result; its PID is no longer needed. */
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
+        char *end;
+        long seq = strtol(command, &end, 10);
+        if (seq < 1 || *end != '\n' ||
+            snprintf(libpath, sizeof libpath, "%s/cell-%ld", dir, seq) >= (int)sizeof libpath)
+            _exit(1);
+        repl_sql_cell = (uint64_t)seq;
+        repl_sql_serial = 0;
+        int handover[2];
+        if (run_pipe(handover)) _exit(1);
+        /* The backup keeps its libc buffers, but fork shares descriptor offsets.
+         * Record the kernel position so it still matches the copied buffers. */
+        for (File *file = repl_files; file; file = file->next)
+            file->repl_offset = lseek(fileno(file->f), 0, SEEK_CUR);
+        pid_t backup = fork();
+        if (backup < 0) _exit(1);
+        if (backup) {
+            close(handover[0]);
+            repl_backup_fd = handover[1];
+            signal(SIGINT, SIG_DFL);
+            repl_status(dir, "pid", getpid());
+            if (access(cancel, F_OK) == 0) exit(130);
+            if (!freopen(answers, "r", stdin)) exit(1);
+            input_len = 0;
+            input_eof = 0;
+            /* Saved literals can still point into these images, and saved
+             * closures use their original symbols to find the current code. */
+            void *module = dlopen(libpath, RTLD_NOW | RTLD_LOCAL);
+            int (*cell)(int, char **) = module ? dlsym(module, "main") : NULL;
+            if (!cell) {
+                fprintf(stderr, "error: cannot load REPL cell: %s\n", dlerror());
+                exit(1);
+            }
+            repl_module = module;
+            memset(repl_functions, 0, sizeof repl_functions);
+            char *args[] = { "tomato repl", NULL };
+            int status = cell(1, args);
+            if (status) exit(status);
+            fflush(NULL);
+            signal(SIGINT, SIG_IGN);
+            repl_resume = 1;
+            int committed = 0;
+            if (write(handover[1], &committed, sizeof committed) != sizeof committed) exit(1);
+            close(handover[1]);
+            repl_backup_fd = -1;
+            while (waitpid(backup, NULL, 0) < 0 && errno == EINTR) {}
+            repl_sql_finish(repl_sql_cell, 1);
+            repl_status(dir, "status", 0);
+        } else {
+            close(handover[1]);
+            int result;
+            ssize_t n;
+            do n = read(handover[0], &result, sizeof result); while (n < 0 && errno == EINTR);
+            close(handover[0]);
+            if (n == sizeof result && result == 0) _exit(0);
+            repl_sql_finish(repl_sql_cell, 0);
+#ifdef FD_KERNEL_SET
+            /* The failed cell could have changed the shared kernel wait set.
+             * Resume from the checkpoint's own descriptor wait list. */
+            fd_backend_fail();
+#endif
+            for (File *file = repl_files; file; file = file->next)
+                if (file->repl_offset >= 0) lseek(fileno(file->f), file->repl_offset, SEEK_SET);
+            repl_status(dir, "status", n == sizeof result ? result - 1 : 1);
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 1;
+    signal(SIGINT, SIG_IGN);
+#if defined(__linux__)
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0) return 1;
+#endif
+    int lifetime[2], sql[2];
+    if (run_pipe(lifetime)) return 1;
+    if (repl_sql_pair(SOCK_DGRAM, sql)) return 1;
+    pid_t worker = fork();
+    if (worker < 0) return 1;
+    if (!worker) {
+        close(lifetime[0]);
+        close(sql[0]);
+        repl_sql_socket = sql[1];
+        repl_worker(argv[1]);
+        _exit(0);
+    }
+    close(lifetime[1]);
+    close(sql[1]);
+    close(STDIN_FILENO);
+    for (;;) {
+        /* Reap failed workers, including ones adopted after an earlier failure. */
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
+        struct pollfd ready[] = {
+            {lifetime[0], POLLIN, 0}, {sql[0], POLLIN, 0}, {blocking_events[0], POLLIN, 0}
+        };
+        int n = poll(ready, 3, 100);
+        if (n < 0 && errno != EINTR) return 1;
+        if (n <= 0) continue;
+        if (ready[0].revents) break;
+        if (ready[2].revents) { blocking_step(); repl_sql_complete(); }
+        if (ready[1].revents && repl_sql_receive(sql[0])) return 1;
+    }
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+    return 0;
+}
+#endif

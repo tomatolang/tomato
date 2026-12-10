@@ -172,10 +172,11 @@ async def native_wasm_play_repl(r: Run, t: Test):
         t.text += "skip: node is not installed, so the website repl's session logic was not run\n"
         return
     got = await play_repl(r, t, '["def f() -> int:\\n    return 1\\n", "print(f())", "def f() -> int:\\n    return 2\\n", "print(f())", "f() + 1", "def g(x: int) -> int:\\n    return x\\n", "g(1)", "def g(s: str) -> str:\\n    return s\\n", "1 +"]', 1)
-    want = ['out:1', 'out:2', 'out:3', 'out:1']
+    note = 'status:Applying this replacement reruns earlier entries.'
+    want = ['out:1', note, 'out:2', 'out:3', 'out:1', note]
     want.append("e:error[E324]: argument 1 of 'g' (the parameter 's') has type int, but str is expected |  --> session:1:7 |   | | 1 | print(g(1)) |   |       ^ | hint: the earlier lines of the session run again with the new g, and one of them does not work with it; the earlier definition is kept")
     want.append('e:error[E335]: expected a value or expression, but found the end of the line |  --> repl:1:4 |   | | 1 | 1 + |   |    ^')
-    t.check('website repl: a function defined again replaces the old one, with no output of its own; an error is at the typed piece', '\n'.join(want), got)
+    t.check('website repl: a redefinition warns about replay and runs the replacement; an error is at the typed piece', '\n'.join(want), got)
     got = await play_repl(r, t, '["class A:\\n    v: int = \\"x\\"\\n", "v = 3", "A(v)", "class A:\\n    v: int = 1\\n", "A(2)"]', 2)
     want = ['e:error[E324]: the default of field v has type str, but int is expected |  --> repl:1:1 |   | | 1 | class A: |   | ^^^^^^^^']
     want.append("e:error[E340]: the function 'A' is not defined |  --> repl:1:1 |   | | 1 | A(v) |   | ^ | hint: the class 'A' was not defined: its definition was refused with error[E324]: the default of field v has type str, but int is expected")
@@ -189,6 +190,12 @@ async def native_wasm_play_repl(r: Run, t: Test):
     t.check('website repl: a definition shadows the default exit function', 'out:6\nout:7', got)
     got = await play_repl(r, t, '[":reset", "exit()"]', 6)
     t.check('website repl: colon input is a parser error and exit() defaults to zero', 'True True', f"{got.startswith('e:error[E')} {got.endswith('out:Session ended with status 0. Reload the page to start a new one.')}")
+    got = await play_repl(r, t, '["from time import monotonic_ns", "value = monotonic_ns()", "value", "xs = [1]", "alias = xs", "if True:\\n    xs.append(2)\\n    print(1 // int(\'0\'))", "value", "print(xs, alias)"]', 7)
+    rows = got.split('\n')
+    t.check('website repl: a completed cell keeps its value and a failed cell rolls back mutations',
+        'True', str(len(rows) == 4 and rows[0] == rows[2] and rows[1] == 'e:error[E01]: division by zero' and rows[3] == 'out:[1] [1]'))
+    got = await play_repl(r, t, '["async def f(x: int) -> int:\\n    return x + 1\\n", "t = start f(5)", "print(await t)"]', 8)
+    t.check('website repl: a later cell can await a saved task', 'out:6', got)
 
 # dev/wasm.tom sections: the wasm files are the same on every host (no debug sections, which name the SDK's build folder), and it names the
 # section that differs

@@ -8,8 +8,6 @@
 - Recheck sixth-audit bootstrap and install on macOS
   Build and install in a scratch HOME on arm64, including TOMATO_BIN="$TOMATO_HOME/native/bin". Check doctor with dyld libcurl and without Command Line Tools. Repeat the fifth-audit os.exchange case on throwaway APFS and FAT images and confirm both files survive the swap. See docs/sixth-audit.md.
 
-- Make the repl incremental, so a long earlier cell is not run again for every later cell
-  Keep the compiled session between cells (the website repl and `tomato repl` both re-run the whole session from the top for every piece, D163a; only the output of the earlier lines is hidden). A finished cell that takes ten minutes makes every later cell take ten minutes too.
 - A CI check that regenerates `service/test/vectors` with a compiling tomato and fails on a diff
   The vectors are made from `compiler/src/` by `service/tools/make-vectors.mjs` and committed; `npm test` only checks the TypeScript against them, so a compiler-side change to the name or version rules is not caught until someone regenerates. Run the script in CI (it needs a `tomato` built from `compiler/bootstrap/tomato.ll`, hence clang) and fail when `git diff service/test/vectors` is not empty.
 - Smoke-test the registry's git reader against real hosts and measure the verifier's CPU in a real Worker

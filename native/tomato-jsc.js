@@ -76,13 +76,45 @@ function emit(text, stream) {   // jsc's print adds a newline, so one trailing n
 // real jsc has no environment, so tests/run.sh passes the flag). Hosted CI runners are much slower than a Mac, hence the option.
 var limitMs = argLimitMs || (typeof process !== "undefined" && process.env && Number(process.env.TOMATO_WASM_TIMEOUT_MS)) || 5000;
 function finish(code) { printErr("~rc " + code); }
+var session = null;
+if (mode === "repl-step") {
+  var previous = args[6], saved = null;
+  if (previous) {
+    var arrays = [];
+    saved = JSON.parse(read(previous + ".json"), function (_, v) {
+      if (!v || typeof v !== "object") return v;
+      if (Array.isArray(v.bytes)) { var a = Uint8Array.from(v.bytes); arrays.push(a); return a; }
+      if (typeof v.ref === "number") return arrays[v.ref];
+      if (typeof v.big === "string") return BigInt(v.big);
+      return v;
+    });
+    saved.memory = bin(previous + ".wasm-memory").buffer;
+  }
+  session = new TomatoWasm.ReplSession(saved);
+  source = session.source(source, Number(args[8]));
+}
 (mode === "run-ir" ? Promise.resolve({ ok: true, ir: source }) : tw.compile(source, entryName, extra)).then(function (c) {
   if (mode === "compile") { emit(c.ok ? c.ir : c.error, c.ok ? "out" : "err"); finish(c.ok ? 0 : 1); return; }
-  if (!c.ok) { emit(c.error, "err"); finish(1); return; }
-  return tw.run(c.ir, { inputs: [], stdin: stdinFile ? new TextDecoder().decode(bin(stdinFile)) : "", ask: ask, timeoutMs: limitMs, repl: args[5] === "repl" }).then(function (r) {
+  if (!c.ok) { if (session) printErr("~compile"); emit(c.error, "err"); finish(1); return; }
+  var options = { inputs: [], stdin: stdinFile ? new TextDecoder().decode(bin(stdinFile)) : "", ask: ask, timeoutMs: limitMs, repl: args[5] === "repl", session: session };
+  return (session ? session.run(tw, c.ir, options) : tw.run(c.ir, options)).then(function (r) {
+    if (r.compileError) { printErr("~compile"); emit(r.compileError, "err"); finish(1); return; }
     emit(r.stdout, "out"); emit(r.stderr, "err");
     if (r.timedOut) printErr("error[E369]: the program ran longer than " + (limitMs >= 120000 ? limitMs / 60000 + " minutes" : limitMs / 1000 + " seconds") + " and was stopped");
     if (r.explicitExit) printErr("~repl-exit");
+    if (session && r.code === 0 && !r.explicitExit) {
+      var next = args[7], checkpoint = Object.assign({}, session.saved), arrays = new Map();
+      if (writeFile(next + ".wasm-memory", checkpoint.memory) !== checkpoint.memory.byteLength) throw new Error("could not save REPL memory");
+      delete checkpoint.memory;
+      var json = JSON.stringify(checkpoint, function (_, v) {
+        if (typeof v === "bigint") return { big: String(v) };
+        if (!(v instanceof Uint8Array)) return v;
+        if (arrays.has(v)) return { ref: arrays.get(v) };
+        arrays.set(v, arrays.size);
+        return { bytes: Array.from(v) };
+      });
+      if (writeFile(next + ".json", json) !== new TextEncoder().encode(json).length) throw new Error("could not save REPL state");
+    }
     finish(r.code);
   });
 }).catch(function (e) { printErr("error[E370]: " + (e && e.message || e)); finish(1); });

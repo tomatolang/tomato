@@ -18,6 +18,84 @@
   TomatoWasm.file = function (n) { return n === "errors" ? "errors.txt" : n + ".tom"; };
   var enc = function (s) { return new TextEncoder().encode(s); };
 
+  function ReplSession(saved) {
+    this.saved = saved || null;
+  }
+  TomatoWasm.ReplSession = ReplSession;
+  ReplSession.prototype.source = function (text, line) {
+    if (line) text += "\n# tomato-repl-step " + line + "\n";
+    if (this.saved) text += this.saved.codes.map(function (code) { return "# tomato-repl-type " + code + "\n"; }).join("");
+    return text + "\n# tomato-repl-session\n";
+  };
+  ReplSession.prototype.run = function (toolchain, ir, options) {
+    var session = this, inputs = [], outputs = [], codes = [];
+    ir.split("\n").forEach(function (line) {
+      if (line.startsWith(";~in ")) inputs.push(line.slice(5));
+      else if (line.startsWith(";~out ")) outputs.push(line.slice(6));
+      else if (line.startsWith(";~type ")) codes.push(line.slice(7));
+    });
+    if (this.saved && JSON.stringify(inputs) !== JSON.stringify(this.saved.slots)) {
+      return Promise.resolve({ compileError: "error: the new piece changes the type of a saved variable" });
+    }
+    return toolchain.run(ir, options).then(function (r) {
+      if (r.code === 0 && !r.explicitExit) {
+        session.saved.codes = codes;
+        session.saved.slots = outputs;
+      }
+      return r;
+    });
+  };
+
+  function copyFilesystem(fs) {
+    // File paths and open descriptors can refer to the same buffer. Copy it
+    // once so those references still agree after restoring the checkpoint.
+    var buffers = new Map();
+    function copyBytes(bytes) {
+      if (!buffers.has(bytes)) buffers.set(bytes, bytes.slice());
+      return buffers.get(bytes);
+    }
+    return {
+      files: Object.fromEntries(Object.entries(fs.files).map(function (entry) { return [entry[0], copyBytes(entry[1])]; })),
+      dirs: Object.assign({}, fs.dirs),
+      mtimes: Object.assign({}, fs.mtimes),
+      fds: Object.fromEntries(Object.entries(fs.fds).map(function (entry) {
+        var fd = Object.assign({}, entry[1]);
+        if (fd.data) fd.data = copyBytes(fd.data);
+        return [entry[0], fd];
+      })),
+      nextFd: fs.nextFd
+    };
+  }
+
+  function startRuntime(module, session, options) {
+    var saved = session && session.saved;
+    var host = new WasiHost({ args: ["program"], env: options.env, tty: !!options.tty });
+    return WebAssembly.instantiate(module, host.imports(module)).then(function (inst) {
+      host.memory = inst.exports.memory;
+      if (inst.exports._initialize) inst.exports._initialize();
+      if (saved) {
+        var more = (saved.memory.byteLength - host.memory.buffer.byteLength) / 65536;
+        if (more > 0) host.memory.grow(more);
+        host.bytes().set(new Uint8Array(saved.memory));
+        Object.assign(host, copyFilesystem(saved.fs));
+      }
+      // A saved checkpoint was taken after a successful return to the host.
+      if (session) inst.exports.tomato_repl_checkpoint(saved ? 1 : 0);
+      return { inst: inst, host: host };
+    });
+  }
+
+  function checkpoint(session, machine, host) {
+    session.saved = {
+      memory: host.memory.buffer.slice(0),
+      fs: copyFilesystem(host),
+      stackBase: machine.stackBase,
+      fnAddr: machine.fnAddr,
+      globals: machine.replGlobals
+    };
+    machine.ex.tomato_repl_checkpoint(1);
+  }
+
   // extra: optional { "/name.tom": Uint8Array } for the modules the program imports (the command-line repl supplies them;
   // the website has only the program and the standard library). (D77g's config argument, the text of a tomato.toml with [limits], is gone:
   // the limits on huge floats are fixed, D161a)
@@ -58,9 +136,13 @@
       var env = [];
       if (options.ask) env.push("TOMATO_INPUT_ASK=1");
       if (options.tty) env.push("TOMATO_PROGRESS_TTY=1");   // the progress bar draws on /dev/tty (std/itertools.tom)
-      // stdin: the answers given so far, one per line; ask: stop with exit code 75 when the program wants one more (see tomato_input)
-      var host = new WasiHost({ args: ["program"], files: {}, stdin: new TextEncoder().encode(options.stdin || ""), env: env, tty: !!options.tty,
-        onWrite: function (stream, bytes) {
+      var session = options.session;
+      var engine = session && session.engine ? Promise.resolve(session.engine) : startRuntime(self.runtime, session, { env: env, tty: options.tty });
+      return engine.then(function (engine) {
+        var inst = engine.inst, host = engine.host;
+        host.stdout = []; host.stderr = []; host.exitCode = null;
+        host.stdin = enc(options.stdin || ""); host.stdinPos = 0;
+        host.onWrite = function (stream, bytes) {
           if (stream !== "tty") written += bytes.length;
           if (options.onOutput) {
             if (stream !== "out" && flushStd) flushStd();
@@ -70,12 +152,16 @@
             flush(false);
           }
           if (options.outputLimit && written > options.outputLimit) throw { outputLimit: true };
-        } });
-      return WebAssembly.instantiate(self.runtime, host.imports(self.runtime)).then(function (inst) {
-        host.memory = inst.exports.memory;
-        if (inst.exports._initialize) inst.exports._initialize();
-        if (options.onOutput) flushStd = inst.exports.tomato_flush_std || null;
-        var machine = new LlvmMachine(inst, host, { deadline: Date.now() + (options.timeoutMs || 5000), onTick: options.onOutput ? tick : null });
+        };
+        if (options.onOutput) flushStd = inst.exports.tomato_flush_stdout || null;
+        var saved = session && session.saved;
+        var globals = saved && saved.globals;
+        // Keep the last checkpoint untouched while the candidate replaces its module.
+        var replGlobals = session && { literals: Object.assign(Object.create(null), globals && globals.literals),
+          module: globals ? globals.module : [] };
+        var machine = new LlvmMachine(inst, host, { deadline: Date.now() + (options.timeoutMs || 5000),
+          onTick: options.onOutput ? tick : null, fnAddr: saved && Object.assign({}, saved.fnAddr), replGlobals: replGlobals });
+        if (saved) machine.stackBase = saved.stackBase;
         var code = 0, timedOut = false, failure = "", stopped = "";
         try {
           machine.loadModule(ir);
@@ -92,6 +178,16 @@
         var stderr = host.text("err"), exitMark = "\0tomato-repl-exit\0";
         var explicitExit = !!options.repl && stderr.endsWith(exitMark);
         if (explicitExit) stderr = stderr.slice(0, -exitMark.length);
+        if (session) {
+          if (code === 0 && !explicitExit) {
+            checkpoint(session, machine, host);
+            session.engine = engine;
+          } else {
+            // An interrupted or failed candidate may have changed libc state or
+            // the heap. Recreate the reactor from its last committed checkpoint.
+            session.engine = null;
+          }
+        }
         return { stdout: host.text("out"), stderr: stderr + (failure ? failure + "\n" : ""), code: code, explicitExit: explicitExit, timedOut: timedOut, stopped: stopped };
       });
     });
@@ -101,7 +197,7 @@
   // moved into an @main function first.
   // Returns { text, map } where map[n] is the line of the user's source that line n of the generated program came from,
   // so errors are reported against what the user typed.
-  function wrapMain(src) {
+  function wrapMain(src, step) {
     var lines = src.split("\n"), identity = lines.map(function (_, i) { return i + 1; });
     if (/^@main\b/m.test(src)) return { text: src, map: [0].concat(identity) };
     var decl = [], body = [], cur = null;
@@ -124,8 +220,12 @@
     out.push("@main"); map.push(firstBody);
     // the session is async when a statement awaits, starts a task or loops over statuses
     out.push((body.some(function (b) { return /(^|[^\w])(await|async|start) /.test(b[0]); }) ? "async def" : "def") + " main():"); map.push(firstBody);
-    body.forEach(function (b) { out.push(b[0].trim() ? "    " + b[0] : b[0]); map.push(b[1]); });
-    return { text: out.join("\n") + "\n", map: map };
+    var cellLine = 0;
+    body.forEach(function (b) {
+      if (step && !cellLine && b[1] >= step) cellLine = out.length + 1;
+      out.push(b[0].trim() ? "    " + b[0] : b[0]); map.push(b[1]);
+    });
+    return { text: out.join("\n") + "\n", map: map, cellLine: cellLine || out.length + 1 };
   }
   function remap(text, map) {
     return text.replace(/\bline (\d+)/g, function (m, n) { return "line " + (map[+n] || n); });
@@ -155,11 +255,15 @@
 
   TomatoWasm.prototype.build = function (source, options) {   // options.extra: imported modules
     var self = this, t0 = Date.now();
-    var wrapped = (options && options.repl) ? wrapMain(source) : { text: source, map: [0].concat(source.split("\n").map(function (_, i) { return i + 1; })) };
-    var sourceText = options && options.repl ? wrapped.text + "\n# tomato-repl-session\n" : wrapped.text;
+    var session = options && options.session;
+    var wrapped = (options && options.repl) ? wrapMain(source, options.step) : { text: source, map: [0].concat(source.split("\n").map(function (_, i) { return i + 1; })) };
+    var sourceText = wrapped.text;
+    if (session) sourceText = session.source(sourceText, wrapped.cellLine || wrapped.map.length);
+    else if (options && options.repl) sourceText += "\n# tomato-repl-session\n";
     return this.compile(sourceText, "main", options && options.extra).then(function (c) {
       if (!c.ok) return { ok: false, stage: "compile", error: fixDiag(tidy(c.error), wrapped, source), ms: Date.now() - t0 };
-      return self.run(c.ir, options).then(function (r) {
+      return (session ? session.run(self, c.ir, options) : self.run(c.ir, options)).then(function (r) {
+        if (r.compileError) return { ok: false, stage: "compile", error: r.compileError, ms: Date.now() - t0 };
         return { ok: true, stage: "run", stdout: r.stdout, stderr: remap(r.stderr, wrapped.map), exit: r.code, explicitExit: r.explicitExit, timed_out: r.timedOut, stopped: r.stopped, ir: c.ir, warnings: (options && options.repl) ? "" : tidy(c.warnings), ms: Date.now() - t0 };
       });
     });
