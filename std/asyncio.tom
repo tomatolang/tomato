@@ -241,6 +241,13 @@ export class Lock:
         self.line.claims.remove(ticket)
         self.taken_at[0] = _site()
 
+    @open
+    async def private _with_open(self) -> Lock:
+        await self.acquire()
+        self.taken_at[0] = _site()
+        return self
+
+    @close
     def release(self):
         if not self.held:
             raise LockError('cannot release an unlocked lock', 'E479')

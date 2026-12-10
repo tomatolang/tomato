@@ -12,7 +12,7 @@ Scope: practical features and standard-library gaps. Compiler internals and lang
 
 Items that are decided but not part of 1.0, so the 1.x promise does not cover how they will be written (`docs/releasing.md`, Compatibility):
 
-- **A `with`-like statement (D159a, language design review 5.1).** A construct for resources, built on marker methods in the style of Python's context managers: a class marks a method `@open` (runs when the block is entered, and gives the value that `as` names) and a method `@close` (runs when the block ends, on every path), so that `with open(path) as f:` closes the file, and a lock or a user's own class works the same way. Not built in 1.0; the keyword's grammar, the marker names and their arguments (and what `@close` learns of an error) are open. **`with` is a reserved word from 1.0 (D164a)**, so a program cannot use it as a name and 1.1 breaks none; nothing else about the statement is frozen. Until then: `try`/`finally` around `f.close()`, or let the last reference go (D93a).
+- **Resource scopes (D159a).** Implemented for 1.1. See [the language specification](specification.md#consistency-and-completion) for `with`, `async with` and the resource markers.
 
 ---
 

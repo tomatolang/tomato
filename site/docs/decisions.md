@@ -3082,6 +3082,8 @@ D81a built `tomato test FILE...` as a runner of functions marked `@test` and the
 - Where: the 1.1 list is `docs/next-features.md` ("Planned for 1.1"); `docs/language-design-review.md` 5.1 is marked decided; the specification's note on files says it.
 - Supersedes / superseded by: confirms D93a; D80a's deferral of `with` becomes "planned for 1.1".
 
+**1.1 implementation.** `with expr [as name], ...:` acquires from left to right and releases each successfully opened resource in reverse order. An `@open` method takes only `self` and may raise. The optional alias is an ordinary local assignment from its return value. A synchronous `@close` takes only `self` and returns nothing. Cleanup follows the error rules of `finally`. `async with` awaits async acquisition hooks and accepts synchronous hooks in the same header. Inherited markers follow the original virtual methods, so ordinary overrides customize the hooks at every receiver type. The compiler provides the protocol for `File`. `asyncio.Lock` implements it with `acquire()` and `release()`. See [Resource scopes](specification.md#consistency-and-completion).
+
 ### D160a — The sleep clock: real time natively, the deterministic clock opt-in (decided by Davis, 2026-11-27, recorded 2026-11-29; built, see the status)
 
 - Evidence: `docs/language-design-review.md` 6.1 (Blocks 1.0: decide). D58c keeps a logical clock for `await sleep`, so `time.monotonic()` and the scheduler's clock disagree and a long computation does not move `asyncio.wait_for`. Davis answered the question on 2026-11-27 ("Real time natively; the deterministic clock is opt-in (on by default in `tomato test` and the browser)") and confirmed on 2026-11-29 that this stands as recorded.

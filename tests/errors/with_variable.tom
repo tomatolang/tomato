@@ -1,4 +1,4 @@
-# `with` is a keyword (reserved for a statement of a later release), so it cannot name a variable
+# `with` is a keyword, so it cannot name a variable
 @main
 def main():
     with = 1

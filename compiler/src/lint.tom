@@ -106,6 +106,8 @@ def has_break(body: list[Node]) -> bool:
     for s in body:
         if s.kind == 'Break':
             return True
+        if s.kind == 'Multi' and has_break(val_nodes(s.fields[0])):
+            return True
         if s.kind == 'If':
             for branch in s.fields[0].items:
                 if has_break(val_nodes(branch.items[1])):
@@ -129,6 +131,8 @@ def exits(s: Node, loose: bool) -> bool:
     k = s.kind
     if k == 'Return' or k == 'Raise' or k == 'Break' or k == 'Continue':
         return True
+    if k == 'Multi':
+        return block_exits(val_nodes(s.fields[0]), loose)
     if k == 'If':
         if s.fields[1].tag != 'l':
             return False
@@ -177,6 +181,8 @@ def blocks_of(s: Node) -> list[list[Node]]:
             out.append(val_nodes(s.fields[1]))
     elif k == 'While':
         out.append(val_nodes(s.fields[1]))
+    elif k == 'Multi':
+        out.append(val_nodes(s.fields[0]))
     elif k == 'For' or k == 'AsyncFor':
         out.append(val_nodes(s.fields[2]))
     elif k == 'Try':

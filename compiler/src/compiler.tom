@@ -5874,6 +5874,10 @@ class Gen:
         k = n.kind
         if k == 'Await':
             return self.await_expr(n)
+        if k == 'WithResource':
+            return self.with_resource(n)
+        if k == 'WithOpen':
+            return self.with_open(n)
         if k == 'Start':
             return self.start_expr(n)
         if k == 'IntLit':
@@ -9801,6 +9805,9 @@ class Gen:
         self.async_ok = False
         if not is_task(t.ty):
             raise CompileError(f'only a task can be awaited, but this is {shown(t.ty)}\nawait an async function call such as await work(), or a task made with start', n.line)
+        return self.await_value(t)
+
+    def await_value(self, t: Ex) -> Ex:
         fresh = self.fresh_frame and t.reg == self.fresh_reg
         hidden = self.fresh_frame and not fresh      # the new task came through something else: await [f()][0]
         self.fresh_frame = False
@@ -11303,6 +11310,8 @@ class Gen:
             self.br(self.unwind_target())
         elif k == 'Try':
             self.try_stmt(s)
+        elif k == 'WithClose':
+            self.with_close(s)
         elif k == 'If':
             self.if_stmt(s)
         elif k == 'While':
@@ -11491,6 +11500,78 @@ class Gen:
             self.emit(f'store ptr {back}, ptr @tomato_exc')
         self.br(self.unwind_target())
         self.place(end_l)
+
+    def with_resource(self, n: Node) -> Ex:
+        if n.fields[1].flag:
+            self.need_async('async with', n.line)
+        obj = self.unwrap(self.expr(val_node(n.fields[0])), n.line)
+        if obj.ty == 'File':
+            return obj
+        if is_class(obj.ty):
+            opener = self.mod.find_op(obj.ty[1:], 'open')
+            if opener is not None and self.mod.find_op(obj.ty[1:], 'close') is not None:
+                if opener.is_async and not n.fields[1].flag:
+                    raise CompileError(f"'{shown(obj.ty)}' has an async @open method\nwrite async with inside an async function", n.line)
+                return obj
+        raise CompileError(f"'with' needs a resource with @open and @close methods, but this is {shown(obj.ty)}", n.line)
+
+    def with_hook(self, obj: Ex, marker: str, line: int) -> FuncInfo:
+        cls = obj.ty[1:]
+        marked = self.mod.find_op(cls, marker)
+        # An override inherits the hook even when it does not repeat the marker.
+        return self.mod.find_method(cls, marked.name, line)
+
+    def with_open(self, n: Node) -> Ex:
+        held = val_node(n.fields[0])
+        name = held.fields[0].text
+        active = self.slot(name + '.active', 'bool', n.line)
+        obj = self.expr_b(held, [])
+        result = ex('', '')
+        if obj.ty == 'File':
+            self.file_open_check(obj)
+            if n.fields[1].flag:
+                result = self.expr(held)
+        else:
+            opener = self.with_hook(obj, 'open', n.line)
+            if n.fields[1].flag and (opener.ret == '' or opener.ret == 'None'):
+                raise CompileError(f"the @open method '{opener.name}' gives no value for 'as'\nomit 'as' or give the method a return type", n.line)
+            if opener.is_async:
+                self.check_unread()
+                self.async_ok = True
+                result = self.await_value(self.call_function(opener, self.method_symbol(obj, opener), obj, [], n.line))
+            else:
+                result = self.marker_call(obj, opener, [], n.line)
+        # The slot is set before assigning the result to an alias, which can itself raise.
+        self.emit(f'store i64 1, ptr {active}')
+        return result
+
+    def with_close(self, n: Node):
+        name = val_node(n.fields[0]).fields[0].text
+        slot = self.slots[name]
+        active = self.slots[name + '.active']
+        obj = self.tmp('resource')
+        opened = self.tmp('opened')
+        did_open = self.tmp('didopen')
+        close = self.label('withclose')
+        drop = self.label('withdrop')
+        done = self.label('withdone')
+        self.emit(f'{obj} = load ptr, ptr {slot}')
+        self.emit(f'store ptr null, ptr {slot}')
+        self.emit(f'{opened} = load i64, ptr {active}')
+        self.emit(f'store i64 0, ptr {active}')
+        self.emit(f'{did_open} = icmp ne i64 {opened}, 0')
+        self.cond_br(did_open, close, drop)
+        self.place(close)
+        value = ex(obj, self.types[name])
+        if value.ty == 'File':
+            self.file_method(value, 'close', [], n.line)
+        else:
+            self.marker_call(value, self.with_hook(value, 'close', n.line), [], n.line)
+        self.br(done)
+        self.place(drop)
+        self.release(value)
+        self.br(done)
+        self.place(done)
 
     def assign_item(self, s: Node, target: Node):
         self.check_const_root(target, 'an item cannot be assigned', s.line)
@@ -15014,9 +15095,9 @@ def function_info(item: Node, mod: Mod, owner: str) -> FuncInfo:
         info.is_init = item.fields[6].tag == 's' and item.fields[6].text == 'init'
         if info.is_async and info.is_init:
             raise CompileError("'@init' cannot be async\nmake the setup a separate async method and call it after the object is made", item.line)
-        if item.fields[6].tag == 's' and item.fields[6].text != 'init' and is_operator_marker(item.fields[6].text):
+        if item.fields[6].tag == 's' and (is_operator_marker(item.fields[6].text) or item.fields[6].text in ['open', 'close']):
             info.op = item.fields[6].text
-            if info.is_async and info.op != 'iter':
+            if info.is_async and info.op not in ['iter', 'open']:
                 raise CompileError(f'an operator or protocol method ({info.op}) cannot be async', item.line)
     if item.fields[2].tag != 'z':
         info.ret = mod.type_name(item.fields[2])
@@ -15096,6 +15177,11 @@ def check_classes(mod: Mod):
             inherited: FuncInfo | None = None
             if c.parent != '':
                 inherited = mod.lookup_method(c.parent, f.name)
+                if f.op == 'open' or f.op == 'close':
+                    # A with statement uses the method name and signature of the static type for virtual dispatch.
+                    hook = mod.find_op(c.parent, f.op)
+                    if hook is not None and hook.name != f.name:
+                        raise CompileError(f"the @{f.op} method '{f.name}' must override the inherited hook '{hook.name}'\noverride that method to change this resource hook", f.line)
             if inherited is not None and not f.is_override:
                 raise CompileError(f"'{f.owner}.{f.name}' replaces a method of the parent class\nwrite 'override def' to say so", c.line)
             if inherited is None and f.is_override:
@@ -15141,6 +15227,11 @@ def check_marker_shape(f: FuncInfo, c: ClassInfo):
     elif m == 'str':
         if len(f.ptypes) != 0 or f.ret != 'str':
             raise CompileError(f"the @str method '{f.name}' must take no argument besides self and return str\nwrite -> str after the parameters", f.line)
+    elif m == 'open' or m == 'close':
+        if len(f.ptypes) != 0 or f.is_gen or f.yields != '':
+            raise CompileError(f"the @{m} method '{f.name}' must take only self and cannot yield", f.line)
+        if m == 'close' and f.ret != '':
+            raise CompileError(f"the @close method '{f.name}' must return no value\nremove its return type", f.line)
 
 def check_class_shapes(mod: Mod):
     # one @init per class (D12aj); a class with no @init anywhere needs every field to have a value (D12af);

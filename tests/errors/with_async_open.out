@@ -1,0 +1,6 @@
+error[E704]: 'asyncio.Lock' has an async @open method
+ --> tests/errors/with_async_open.tom:5:10
+  |
+5 |     with Lock():
+  |          ^^^^^^
+  = help: write async with inside an async function

@@ -151,11 +151,9 @@ COMMIT
 select count(*) as n from users where age > ?   [40]
 ```
 
-The same transaction in 1.1, once the `with` statement exists (D159a: a class marks `@open` and `@close` methods; its grammar is
-not decided, so this is a sketch that no compiler can check yet):
+The same transaction with the 1.1 resource protocol (D159a):
 
 ```tomato
-# 1.1 sketch: not valid in 1.0
 with await db.begin() as tx:          # @close is Tx.close(): it rolls back unless commit() ran
     bob.id = await users.table.insert(tx, bob)
     await tx.commit()
@@ -1480,7 +1478,7 @@ and nothing that runs behind the program's back.
   from another OS thread. `requests` (libcurl) and `socket` (address lookup) need the same. Section 4.1's three rules keep the seed
   correct whichever reference-count scheme that design picks.
 - **`with` (D159a, 1.1).** The design needs only that `@close` can be a plain method, which `Tx.close()` and `Connection.close()`
-  are. Whether `with` takes an `await` expression (`with await db.begin() as tx`) is that design's question.
+  are. `with await db.begin() as tx` awaits the transaction before calling its synchronous `@open`.
 - **The HTTP server (next-features item 10).** It needs a way to give handlers shared objects (the `Database`, the `Schema`) without
   closures. A handler object with fields is enough.
 - **Generic methods (D60a, P91).** If they come, `Row.int`/`Row.opt_int` and their siblings can become `r.get[int]`, and a

@@ -1,0 +1,13 @@
+class Base:
+    @close
+    def leave(self):
+        pass
+
+class Child(Base):
+    @close
+    def shut(self):
+        pass
+
+@main
+def main():
+    pass

@@ -701,3 +701,9 @@ CompileError '{}' is not a constant, so the constant '{}' cannot use it
 CompileError the constant '{}' has the type {}, which a constant cannot have
 CompileError the constant '{}' is declared with a type the compiler does not know
 ConfigError {}: a [seed-store] limit in the user config must be greater than zero
+CompileError '{}' has an async @open method
+CompileError 'with' needs a resource with @open and @close methods, but this is {}
+CompileError the @open method '{}' gives no value for 'as'
+CompileError the @{} method '{}' must take only self and cannot yield
+CompileError the @close method '{}' must return no value
+CompileError the @{} method '{}' must override the inherited hook '{}'

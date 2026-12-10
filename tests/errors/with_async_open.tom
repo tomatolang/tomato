@@ -1,0 +1,6 @@
+from asyncio import Lock
+
+@main
+async def main():
+    with Lock():
+        pass

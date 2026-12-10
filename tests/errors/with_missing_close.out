@@ -1,0 +1,5 @@
+error[E705]: 'with' needs a resource with @open and @close methods, but this is Resource
+ --> tests/errors/with_missing_close.tom:8:10
+  |
+8 |     with Resource():
+  |          ^^^^^^^^^^

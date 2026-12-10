@@ -1,0 +1,8 @@
+class Resource:
+    @close
+    def leave(self) -> bool:
+        return True
+
+@main
+def main():
+    pass

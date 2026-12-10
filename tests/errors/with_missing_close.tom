@@ -1,0 +1,9 @@
+class Resource:
+    @open
+    def enter(self):
+        pass
+
+@main
+def main():
+    with Resource():
+        pass

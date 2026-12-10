@@ -1,0 +1,180 @@
+import asyncio
+import os
+
+class Resource:
+    events: list[str]
+    label: str
+
+    @init
+    def make(self, events: list[str], label: str):
+        self.events = events
+        self.label = label
+        events.append('make ' + label)
+
+    @open
+    def private enter(self) -> str:
+        self.events.append('open ' + self.label)
+        if self.label == 'bad open':
+            raise ValueError(self.label)
+        return self.label
+
+    @close
+    def private leave(self):
+        self.events.append('close ' + self.label)
+        if self.label == 'bad close':
+            raise ValueError(self.label)
+
+class Child(Resource):
+    override def private enter(self) -> str:
+        self.events.append('open child ' + self.label)
+        return 'child ' + self.label
+
+    @close
+    override def private leave(self):
+        self.events.append('close child ' + self.label)
+
+class Empty:
+    events: list[str]
+
+    @init
+    def make(self, events: list[str]):
+        self.events = events
+
+    @open
+    def maybe(self) -> str | None:
+        return None
+
+    @close
+    def leave(self):
+        self.events.append('close empty')
+
+def returning(resource: Resource) -> str:
+    with resource as name:
+        return name
+
+def files(dir: str):
+    path = dir + '/with_resources.txt'
+    with open(path, 'w') as writer:
+        writer.write('contents')
+    assert writer.closed()
+    copy = open(path)
+    try:
+        with copy as reader:
+            assert reader.read() == 'contents'
+            raise ValueError('body')
+    catch ValueError as err:
+        assert err.message == 'body'
+    assert copy.closed()
+    try:
+        with copy:
+            assert False
+    catch ValueError as err:
+        assert err.id == 'E547'
+    os.remove(path)
+
+def resources():
+    events: list[str] = []
+    with Resource(events, 'first') as label, Resource(events, label + ' second') as other:
+        events.append(other)
+        label = 'rebound'
+    assert label == 'rebound'
+    assert events == ['make first', 'open first', 'make first second', 'open first second', 'first second', 'close first second', 'close first']
+
+    events = []
+    try:
+        with Resource(events, 'outer'), Resource(events, 'bad open'), Resource(events, 'skipped'):
+            assert False
+    catch ValueError as err:
+        assert err.message == 'bad open'
+    assert events == ['make outer', 'open outer', 'make bad open', 'open bad open', 'close outer']
+
+    events = []
+    try:
+        with Empty(events) as label:
+            assert False
+    catch RuntimeError as err:
+        assert err.id == 'E10'
+    assert events == ['close empty']
+
+    events = []
+    try:
+        with Resource(events, 'outer'), Resource(events, 'bad close'):
+            raise ValueError('body')
+    catch ValueError as err:
+        assert err.message == 'bad close'
+    assert events == ['make outer', 'open outer', 'make bad close', 'open bad close', 'close bad close', 'close outer']
+
+    events = []
+    assert returning(Child(events, 'return')) == 'child return'
+    with Child(events, 'direct') as direct:
+        assert direct == 'child direct'
+    assert events == ['make return', 'open child return', 'close child return', 'make direct', 'open child direct', 'close child direct']
+    events = []
+    for n in range(3):
+        with Resource(events, str(n)):
+            if n == 0:
+                continue
+            break
+    assert events == ['make 0', 'open 0', 'close 0', 'make 1', 'open 1', 'close 1']
+
+async def hold(lock: asyncio.Lock, events: list[str]):
+    async with Resource(events, 'before lock'), lock as held:
+        assert held is lock
+        events.append('inside lock')
+        await sleep(100)
+
+async def take(lock: asyncio.Lock) -> bool:
+    async with lock:
+        return lock.locked()
+
+async def cancelled(t: task[None]):
+    t.cancel()
+    try:
+        await t
+        assert False
+    catch CancelledError:
+        pass
+
+async def make_resource(events: list[str]) -> Resource:
+    await sleep(0)
+    return Resource(events, 'awaited')
+
+async def locks():
+    lock = asyncio.Lock()
+    events: list[str] = []
+    assert lock.try_acquire()
+    waiter = start hold(lock, events)           # allow: unstable
+    await sleep(0)
+    assert lock.waiting() == 1
+    await cancelled(waiter)
+    assert lock.locked()
+    assert lock.waiting() == 0
+    assert events == ['make before lock', 'open before lock', 'close before lock']
+    lock.release()
+
+    events = []
+    holder = start hold(lock, events)            # allow: unstable
+    await sleep(0)
+    assert lock.locked()
+    await cancelled(holder)
+    assert not lock.locked()
+    assert events == ['make before lock', 'open before lock', 'inside lock', 'close before lock']
+
+    assert lock.try_acquire()
+    next_holder = start take(lock)             # allow: unstable
+    await sleep(0)
+    assert lock.waiting() == 1
+    lock.release()
+    assert await next_holder
+    assert not lock.locked()
+
+    with await make_resource(events) as label:
+        assert label == 'awaited'
+    assert events[-1] == 'close awaited'
+
+@main
+async def main(dir: str = '.'):
+    files(dir)
+    resources()
+    await locks()
+    print('with resources ok')

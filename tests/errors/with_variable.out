@@ -3,4 +3,4 @@ error[E335]: expected a value or expression, but found the word 'with'
   |
 4 |     with = 1
   |     ^^^^
-  = help: 'with' is a reserved word (a statement planned for a later release): choose another name
+  = help: 'with' is a reserved word: choose another name

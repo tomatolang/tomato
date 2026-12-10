@@ -1,0 +1,6 @@
+error[E708]: the @close method 'leave' must return no value
+ --> tests/errors/with_close_result.tom:3:9
+  |
+3 |     def leave(self) -> bool:
+  |         ^^^^^
+  = help: remove its return type

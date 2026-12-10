@@ -125,8 +125,8 @@ def found_text(t: Token) -> str:
         return f"the word '{t.text}'"
     return f"'{t.text}'"
 
-# `with` is a keyword (reserved in 1.0 for a statement planned for 1.1, D159a and D164a), so it cannot name anything
-const WITH_RESERVED = "'with' is a reserved word (a statement planned for a later release): choose another name"
+# `with` has been reserved since 1.0 (D164a).
+const WITH_RESERVED = "'with' is a reserved word: choose another name"
 
 def kind_text(kind: str) -> str:
     if kind == 'NAME':
@@ -349,6 +349,7 @@ export class Parser:
     toks: list[Token] = []
     p: int = 0
     unpacks: int = 0        # how many multiple assignments have been read (they name their hidden variables)
+    resources: int = 0     # each with item gets its own hidden local
     yields: int = 0         # how many yield statements have been read so far (a function with any is a generator)
     own: list[str] = []     # the names the module defines or imports at its top level (see top_level_names)
     local_own: list[str] = []   # the enumerate or zip the function being read has as a variable (see pair_locals)
@@ -849,8 +850,8 @@ export class Parser:
         if self.is_op('@'):
             self.adv()
             m = self.expect('NAME')
-            if m.text != 'init' and not is_operator_marker(m.text):
-                raise ParseError(f"'@{m.text}' is not a method marker\nthe markers are @init, @iter and the operator markers such as @add", m.line, m.col - 1)
+            if m.text not in ['init', 'open', 'close'] and not is_operator_marker(m.text):
+                raise ParseError(f"'@{m.text}' is not a method marker\nthe markers include @init, @iter, @open, @close and operator markers such as @add", m.line, m.col - 1)
             marker = m.text
             self.expect('NEWLINE')
         is_override = self.accept_kw('override')
@@ -1025,12 +1026,18 @@ export class Parser:
             return mk('Yield', t.line, [vn(yv)])
         if self.is_kw('try'):
             return self.trystmt()
+        if self.is_kw('with'):
+            if self.peek_is(1, 'OP', '='):
+                self.err('expected a value or expression')
+            return self.withstmt(t, False)
         if self.is_kw('if'):
             return self.ifstmt()
         if self.is_kw('async'):
             self.adv()
+            if self.is_kw('with'):
+                return self.withstmt(t, True)
             if not self.is_kw('for'):
-                self.err('expected def or for after async')
+                self.err('expected def, for or with after async')
             self.adv()
             an = self.expect('NAME').text
             self.expect_kw('in')
@@ -1077,6 +1084,41 @@ export class Parser:
             return mk('Assign', t.line, [vn(e), vn(mk('BinOp', t.line, [vs(op), vn(e), vn(v), vs('+=')]))])   # (the fourth field says it came from +=: a bytearray is extended in place)
         self.expect('NEWLINE')
         return mk('ExprStmt', t.line, [vn(e)])
+
+    def withstmt(self, start: Token, is_async: bool) -> Node:
+        self.expect_kw('with')
+        items: list[Node] = []
+        aliases: list[Val] = []
+        while True:
+            items.append(self.expr())
+            alias = vz()
+            if self.accept_kw('as'):
+                named = self.expect('NAME')
+                alias = vn(self.span(mk('Name', named.line, [vs(named.text)]), named))
+            aliases.append(alias)
+            if not self.accept_op(','):
+                break
+        self.expect_op(':')
+        body = self.block()
+        # Wrap each item around the rest. Its finally also drops the hidden reference if acquisition failed.
+        for i in range(len(items) - 1, -1, -1):
+            item = items[i]
+            self.resources += 1
+            held = mk('Name', item.line, [vs(f'.with{self.resources}')])
+            resource = mk('WithResource', item.line, [vn(item), vb(is_async)])
+            resource.col = item.col
+            resource.end = item.end
+            save = mk('Assign', item.line, [vn(held), vn(resource)])
+            op = mk('WithOpen', item.line, [vn(held), vb(aliases[i].tag == 'n')])
+            op.col = item.col
+            op.end = item.end
+            enter = mk('ExprStmt', item.line, [vn(op)])
+            if aliases[i].tag == 'n':
+                enter = mk('Assign', item.line, [aliases[i], vn(op)])
+            leave = mk('WithClose', item.line, [vn(held)])
+            guarded = mk('Try', item.line, [vnodes([enter] + body), vlist([]), vz(), vnodes([leave])])
+            body = [save, guarded]
+        return mk('Multi', start.line, [vnodes(body)])
 
     # a, b = b, a and a, b = pair: several targets on the left of =. The right side is evaluated first into hidden
     # variables, then each target is assigned from them. Written as a Multi node holding the ordinary statements.

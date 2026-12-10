@@ -1,0 +1,6 @@
+error[E709]: the @close method 'shut' must override the inherited hook 'leave'
+ --> tests/errors/with_renamed_hook.tom:8:9
+  |
+8 |     def shut(self):
+  |         ^^^^
+  = help: override that method to change this resource hook
