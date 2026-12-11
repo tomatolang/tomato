@@ -26,20 +26,21 @@ def main():
     c.run_check('config: --color=never is accepted', '0', '@config_defaults.txt', '', ['config', '--color=never'])
     c.run_check('config: two words are a usage error', '2', '', '@help.txt', ['config', 'a.tom', 'b.tom'])
 
+    # Use a fixed manifest minimum in the golden cases so their output survives a compiler version bump.
     # a project file: the nearest one upward, found from the folder of FILE or the current folder
-    c.write(p + '/tomato.toml', f'[project]\nname = "demo"\nversion = "0.3.0"\ntomato = "{c.minv}"\n')
+    c.write(p + '/tomato.toml', '[project]\nname = "demo"\nversion = "0.3.0"\ntomato = "0.51"\n')
     c.run_check('config: a project file: its settings, and name, version and the Tomato it needs', '0', '@config_project.txt', '', ['config'], cwd=p)
     c.run_check('config FILE: the nearest tomato.toml is found from a parent folder', '0', '@config_project.txt', '', ['config', 'sub/deep/x.tom'], cwd=p)
     c.run_check('config: found from a subfolder of the project', '0', '@config_project.txt', '', ['config'], cwd=p + '/sub/deep')
     c.run_check('config FILE given as a path from elsewhere', '0', '@config_project.txt', '', ['config', p + '/sub/deep/x.tom'])
-    c.write(p + '/tomato.toml', f'[project]\nname = "demo"\nversion = "0.3.0"\ntomato = "{c.minv}"\n\n[build]\nmode = "release"\noutput = "out/app"\n[build.crash]\nmode = "debug"\n')
+    c.write(p + '/tomato.toml', '[project]\nname = "demo"\nversion = "0.3.0"\ntomato = "0.51"\n\n[build]\nmode = "release"\noutput = "out/app"\n[build.crash]\nmode = "debug"\n')
     c.run_check('config shows the [build] table and the [build.ENTRY] tables', '0', '@config_build.txt', '', ['config'], cwd=p)
 
     # the user's file, and the project's file beside it
     c.write(c.home + '/config.toml', '[build]\nmode = "debug"\n')
     c.remove(p + '/tomato.toml')
     c.run_check("config: the user's file alone", '0', '@config_user.txt', '', ['config'], cwd=p)
-    c.write(p + '/sub/tomato.toml', f'# a seed manifest\n[seed]\nname = "a.example/x"\nversion = "1.0.0"\ntomato = "{c.minv}"\n\n[build]\nmode = "release"\n')
+    c.write(p + '/sub/tomato.toml', '# a seed manifest\n[seed]\nname = "a.example/x"\nversion = "1.0.0"\ntomato = "0.51"\n\n[build]\nmode = "release"\n')
     c.run_check("config: both files are named; a seed is named, its [build] is ignored", '0', '@config_seed.txt', '', ['config', 'sub/deep/x.tom'], cwd=p)
     c.remove(p + '/sub/tomato.toml')
     c.remove(c.home + '/config.toml')
