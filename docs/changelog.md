@@ -12,7 +12,7 @@ adds. A minor version's section lists each change that can break a program under
 none (`docs/releasing.md`, Compatibility). When the Unicode version behind the text functions changes, the changelog names it
 (it is not part of the promise). `tomato update` installs patch releases at once and a new minor version only with `tomato update --minor`.
 
-## 1.0.0 (2026-12-09)
+## 1.0.0 (2026-12-10)
 
 Everything since v0.51 (2026-11-23). From this release on, versions are MAJOR.MINOR.PATCH (the releases before were
 numbered 0.1 to 0.51), with pre-releases such as 1.1.0-rc.1 that only `tomato update --pre` installs; `tomato update`
