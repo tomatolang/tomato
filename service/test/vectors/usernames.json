@@ -757,6 +757,26 @@
   },
   {
    "handle_problem": "that name is reserved",
+   "name": "sqlite3",
+   "owner_problem": "that name is reserved"
+  },
+  {
+   "handle_problem": "",
+   "name": "sqlite3x",
+   "owner_problem": ""
+  },
+  {
+   "handle_problem": "",
+   "name": "sqlite3-1",
+   "owner_problem": ""
+  },
+  {
+   "handle_problem": "",
+   "name": "xsqlite3",
+   "owner_problem": ""
+  },
+  {
+   "handle_problem": "that name is reserved",
    "name": "statistics",
    "owner_problem": "that name is reserved"
   },
@@ -2256,7 +2276,7 @@
    "owner_problem": "a username is 2 to 32 characters"
   }
  ],
- "count": 451,
- "made_by": "handle_problem and owner_problem of compiler/src/manifest.tom and compiler/src/index.tom",
+ "count": 455,
+ "made_by": "tools/make_vectors.tom: handle_problem and owner_problem of compiler/src/manifest.tom and compiler/src/index.tom",
  "rule": "usernames"
 }

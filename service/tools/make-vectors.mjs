@@ -4,9 +4,10 @@
 // compiler/bootstrap/tomato.ll (docs: compiler/bootstrap/README.md, one clang command) or any release new enough to parse them.
 // The sources the script imports (compiler/src/*.tom) are COPIED next to a copy of the script in a temporary folder, because a Tomato
 // module is found next to the program; nothing in the repository is changed except test/vectors/.
+// --prune removes fixtures marked as outputs of make_vectors.tom that the current generator no longer emits.
 // Node only: no shell is started (the repository holds no shell file), `tomato` is run with an argument list.
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +28,13 @@ try {
   if (made.length === 0) throw new Error('make_vectors.tom wrote no .json file');
   const dest = path.join(here, '..', 'test', 'vectors');
   mkdirSync(dest, { recursive: true });
+  const stale = process.argv.includes('--prune') ? readdirSync(dest).filter((f) => {
+    if (!f.endsWith('.json') || made.includes(f)) return false;
+    const fixture = JSON.parse(readFileSync(path.join(dest, f), 'utf8'));
+    return typeof fixture?.made_by === 'string' && fixture.made_by.startsWith('tools/make_vectors.tom: ');
+  }) : [];
   for (const f of made) copyFileSync(path.join(work, 'out', f), path.join(dest, f));
+  for (const f of stale) rmSync(path.join(dest, f));
   process.stdout.write(`wrote ${made.length} files to ${path.relative(process.cwd(), dest) || '.'}\n`);
 } catch (e) {
   process.stderr.write(`make-vectors: ${e instanceof Error ? e.message : String(e)}\n`);

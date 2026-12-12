@@ -5402,6 +5402,6 @@
   }
  ],
  "count": 900,
- "made_by": "this script: the textbook edit-distance table; one_edit is distance == 1",
+ "made_by": "tools/make_vectors.tom: this script: the textbook edit-distance table; one_edit is distance == 1",
  "rule": "one edit"
 }

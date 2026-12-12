@@ -1,0 +1,27 @@
+name: Seeds registry vectors
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: registry-vectors-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build Tomato from the checked-in bootstrap
+        run: clang -O1 -Wno-override-module -o tomato compiler/bootstrap/tomato.ll runtime/tomato_rt.c -pthread -lm -ldl
+      - name: Regenerate vectors and check for drift
+        run: |
+          TOMATO="$PWD/tomato" node service/tools/make-vectors.mjs --prune
+          # Include new files in the diff and keep deletions unstaged.
+          git add --intent-to-add --ignore-removal -- service/test/vectors
+          git diff --exit-code -- service/test/vectors

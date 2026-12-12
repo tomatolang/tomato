@@ -27,7 +27,7 @@ def row(fields: dict[str, Value]) -> Value:
     return Dict(fields)
 
 def doc(rule: str, made_by: str, rows: list[Value]) -> Value:
-    return Dict({'rule': Str(rule), 'made_by': Str(made_by), 'count': Int(len(rows)), 'cases': List(rows)})
+    return Dict({'rule': Str(rule), 'made_by': Str('tools/make_vectors.tom: ' + made_by), 'count': Int(len(rows)), 'cases': List(rows)})
 
 def repeat(c: str, n: int) -> str:
     s = ''

@@ -1912,6 +1912,6 @@
   }
  ],
  "count": 382,
- "made_by": "version_problem of compiler/src/manifest.tom",
+ "made_by": "tools/make_vectors.tom: version_problem of compiler/src/manifest.tom",
  "rule": "versions"
 }

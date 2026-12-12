@@ -646,6 +646,6 @@
   }
  ],
  "count": 161,
- "made_by": "full_name_problem of compiler/src/index.tom",
+ "made_by": "tools/make_vectors.tom: full_name_problem of compiler/src/index.tom",
  "rule": "full names"
 }

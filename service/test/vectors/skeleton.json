@@ -761,6 +761,26 @@
    "skeleton": "socket"
   },
   {
+   "name": "sqlite3",
+   "skeleton": "sqlite3"
+  },
+  {
+   "name": "sqlite3",
+   "skeleton": "sqlite3"
+  },
+  {
+   "name": "sq1ite3",
+   "skeleton": "sqlite3"
+  },
+  {
+   "name": "sqlite3",
+   "skeleton": "sqlite3"
+  },
+  {
+   "name": "sqlite3",
+   "skeleton": "sqlite3"
+  },
+  {
    "name": "statistics",
    "skeleton": "statistics"
   },
@@ -2061,7 +2081,7 @@
    "skeleton": "smtplib"
   }
  ],
- "count": 515,
- "made_by": "this script: an independent implementation of design 1.2 (hyphens dropped first, one pass left to right)",
+ "count": 520,
+ "made_by": "tools/make_vectors.tom: this script: an independent implementation of design 1.2 (hyphens dropped first, one pass left to right)",
  "rule": "skeleton"
 }

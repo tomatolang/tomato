@@ -1070,6 +1070,36 @@
   },
   {
    "manifest_name_problem": "",
+   "name": "sqlite3",
+   "registry": "std",
+   "seed_name_problem": ""
+  },
+  {
+   "manifest_name_problem": "",
+   "name": "sqlite3",
+   "registry": "std",
+   "seed_name_problem": ""
+  },
+  {
+   "manifest_name_problem": "",
+   "name": "sqlite3-x",
+   "registry": "",
+   "seed_name_problem": ""
+  },
+  {
+   "manifest_name_problem": "",
+   "name": "sqlite3_x",
+   "registry": "",
+   "seed_name_problem": ""
+  },
+  {
+   "manifest_name_problem": "",
+   "name": "x-sqlite3",
+   "registry": "",
+   "seed_name_problem": ""
+  },
+  {
+   "manifest_name_problem": "",
    "name": "statistics",
    "registry": "std",
    "seed_name_problem": ""
@@ -3433,7 +3463,7 @@
    "seed_name_problem": "a seed name is 1 to 64 characters"
   }
  ],
- "count": 572,
- "made_by": "seed_name_problem (index.tom) and name_problem (manifest.tom); the `registry` field is this script's own rule (design 1.2: std names and std_ / builtin refused)",
+ "count": 577,
+ "made_by": "tools/make_vectors.tom: seed_name_problem (index.tom) and name_problem (manifest.tom); the `registry` field is this script's own rule (design 1.2: std names and std_ / builtin refused)",
  "rule": "seed names"
 }

@@ -1280,6 +1280,6 @@
   }
  ],
  "count": 213,
- "made_by": "this script (architecture 4.2) on top of version_problem of compiler/src/manifest.tom",
+ "made_by": "tools/make_vectors.tom: this script (architecture 4.2) on top of version_problem of compiler/src/manifest.tom",
  "rule": "tags"
 }

@@ -8216,6 +8216,6 @@
   }
  ],
  "count": 1369,
- "made_by": "compare_versions and same_line of compiler/src/manifest.tom",
+ "made_by": "tools/make_vectors.tom: compare_versions and same_line of compiler/src/manifest.tom",
  "rule": "version order"
 }
