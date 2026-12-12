@@ -369,6 +369,7 @@ def the_user_file_may_hold_a_default_build_mode():
 def entry_markers_are_read_from_source():
     got = entry_markers_of('@main\ndef main():\n    pass\n@test.a_b\n  @x\n@greet.loud(1)\n@bad.\n@\n')
     assert_equal(','.join(got), 'main,test.a_b,greet.loud')
+    assert_equal(','.join(entry_markers_of('@frozen\nclass Label:\n    pass\n@frozen_food\n@greet.loud\n')), 'frozen_food,greet.loud')
 
 @test.errors_name_the_line_of_the_key
 def errors_name_the_line_of_the_key():

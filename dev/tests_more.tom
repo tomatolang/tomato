@@ -324,7 +324,7 @@ async def cli_program(r: Run, t: Test):
             continue
         for m in ['debug', 'release']:
             old = w + '/old.ll'
-            _rc = await host.redirect([c1, 'examples/' + f, 'main', 'std/', m], w + '/old.raw', r.root, None, r.cpu_of(t))
+            _rc = await host.redirect([c1, 'examples/' + f, 'main', 'std/', m, '', '', 'native-workers'], w + '/old.raw', r.root, None, r.cpu_of(t))
             _x = await host.run_to(['grep', '-a', '-v', '-e', '^;! ', '-e', '^;% ', w + '/old.raw'], old)
             new = await tom(r, t, ['compile', 'examples/' + f, '--mode', m], None, '', '', False)
             if not host.same_file(old, new.out):

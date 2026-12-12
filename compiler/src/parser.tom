@@ -150,6 +150,7 @@ export class Node:
     line: int = 0
     mark: int = 0            # the compiler numbers the statements of a small-int loop here while it compiles that loop
     spot: int = 0            # the same for the statements of a loop nest (see Gen.nest_loop in compiler.tom)
+    frozen: bool = False        # @frozen on a class declaration
     exported: bool = False
     col: int = 0             # for an expression written on one line: the column it starts at and the column just after it (1-based); 0 when not known
     end: int = 0
@@ -562,11 +563,19 @@ export class Parser:
                     self.err(f"expected a name right after '@{marker}.' (a dotted marker is one word, with no spaces)")
                 last = self.expect('NAME')
                 marker = marker + '.' + last.text
+            if marker == 'frozen' and self.cur().kind == 'NEWLINE' and self.peek_is(1, 'KW', 'class'):
+                self.adv()
+                frozen_class = self.classdef()
+                frozen_class.frozen = True
+                return frozen_class
             root = marker.split('.')[0]
             if is_reserved_marker(root) and marker != 'main' and marker != 'test' and not (root == 'test' and '.' in marker):
-                rest = marker[len(root) + 1:].replace('.', '_')
-                better = f'{root}_{rest}' if rest != '' else f'run_{root}'
-                raise ParseError(f"'@{marker}' uses a name the language reserves for its own markers ('{root}')\nrename the entry, for example @{better}; the reserved names are listed in docs/specification.md", m.line, m.col - 1)
+                hint = 'write @frozen once on the line above a class declaration, or export @frozen for an exported class'
+                if marker != 'frozen':
+                    rest = marker[len(root) + 1:].replace('.', '_')
+                    better = f'{root}_{rest}' if rest != '' else f'run_{root}'
+                    hint = f'rename the entry, for example @{better}; the reserved names are listed in docs/specification.md'
+                raise ParseError(f"'@{marker}' uses a name the language reserves for its own markers ('{root}')\n{hint}", m.line, m.col - 1)
             self.expect('NEWLINE')
             if not self.is_def():
                 if self.is_kw('export'):

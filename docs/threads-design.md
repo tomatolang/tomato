@@ -133,6 +133,42 @@ Go gets away with data races because its memory is garbage collected: a race giv
 
 ### 3.2 What programs look like
 
+A frozen class uses the marker on the line above its declaration. A concrete generic class such as `Box[str]` checks the field types after substituting its type arguments. The check includes fields declared by ancestors. Frozen classes can refer to one another through fields.
+
+```tomato
+@frozen
+class Label:
+    const text: str
+
+    @init
+    def create(self, text: str):
+        self.text = text
+
+    async def read(self) -> str:
+        return self.text
+```
+
+The synchronous constructor seals the instance when initialization ends. A later attempt to write a field from an initializer raises a catchable `RuntimeError` naming the field, including a write through an alias typed as a parent. On the native opt-in branch, a direct `start label.read()` can run on a worker when the receiver type and method body qualify. A call that requires a virtual lookup stays on the starter’s island.
+
+A function argument can carry a placement proof through a local alias. Here both starts call the same async function.
+
+```tomato
+async def apply(f: fn(int) -> int) -> int:
+    return f(1)
+
+async def example():
+    delta = 4
+    add: fn(int) -> int = x -> x + delta
+    free = start apply(add)
+    items = [4]
+    local = start apply(x -> x + items[0])
+    print(await free, await local)
+```
+
+The first lambda captures the integer by value. The second retains the list. On the opt-in native scheduler the first start can use a worker and the second stays with its starter. The compiler also checks the selected function's lowered callees. An unknown callback, a reassigned function variable, or a callback whose code reads unqualified process state keeps the start on its original island.
+
+Workers can read a computed module constant whose value is deeply immutable. At startup the runtime publishes the heap constants reachable from eligible starts and keeps them alive until the workers join. A read directly from the stored list, set or dictionary of a module constant keeps that task on its starter.
+
 ```
 # a server whose handlers run on every core
 async def handle(conn: Socket, config: Config, pool: Pool):   # Config is @frozen, Pool and Socket are shared
@@ -197,7 +233,9 @@ The model parallelizes work that shares nothing mutable: request handlers, fan-o
 
 ### 4.2 The cycle collector
 
-The roots buffer and `gc_threshold` become per island. A collection runs on the thread running that island, at the same points as today (a release that leaves a purple object, buffer full), and visits only island objects: the visit functions treat an object with the `shared` bit as black and **do not decrement its count** (trial deletion decrements children's counts; doing that to an object other threads count would corrupt it). That is sound because a shared graph is immutable and cannot point back into an island, so no mutable cycle goes through it. A cycle made only of shared objects (two `@frozen` objects built to refer to each other through `@init`) is never freed; the debug leak report shows it. I consider that acceptable and rare [I]. An island that ends hands its leftover roots to the buffer of the island that receives its result, or collects them first. No stop-the-world pause is needed.
+The roots buffer and `gc_threshold` become per island. A collection runs on the thread running that island, at the same points as today (a release that leaves a purple object, buffer full), and visits only island objects: the visit functions treat an object with the `shared` bit as black and **do not decrement its count** (trial deletion decrements children's counts; doing that to an object other threads count would corrupt it). A cycle consisting entirely of frozen objects (two `@frozen` objects built to refer to each other through `@init`) can survive reference counting and appear in the debug leak report. I consider that acceptable and rare [I]. An island that ends hands its leftover roots to the buffer of the island that receives its result, or collects them first. No stop-the-world pause is needed.
+
+A shared Queue can hold a frozen object whose field points back to the Queue. A queued task handle can also retain its Queue through its source frame or result. The reactor tracks published reference-valued Queue buffers through weak references. Between worker turns it counts incoming edges in a separate table, including the references held by task exports and Event registrations. A reference from outside that graph keeps the reachable buffers and their contents alive. The reactor releases the contents of unreachable buffers, allowing normal reference counting and last-reader notifications to reclaim the cycle.
 
 ### 4.3 Allocator, error word, runtime globals
 

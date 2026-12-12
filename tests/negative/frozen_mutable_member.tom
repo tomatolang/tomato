@@ -1,0 +1,7 @@
+@frozen
+class Frozen:
+    const xs: tuple[list[int]] = ([2],)
+
+@main
+def main():
+    pass

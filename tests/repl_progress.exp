@@ -9,23 +9,29 @@ catch {unset env(TOMATO_PROGRESS_TTY)}
 spawn tomato repl
 proc fail {msg} { puts "FAIL: $msg"; exit 1 }
 proc want {re what} {
+  global expect_out
   expect {
     -re $re {}
     timeout { fail "timed out waiting for $what" }
     eof { fail "the session ended while waiting for $what" }
   }
+  return $expect_out(buffer)
 }
 want {>>> } "the first prompt"
 send "from itertools import progress_bar\r"
 want {>>> } "the import"
 send "for i in progress_bar(range(1, 5), 'p', 4):\r"
-send "    print(i * 10)\r\r"
-want {p: 100%\|####\| 4/4} "the finished bar on the terminal"
-want {40} "the last printed value"
-want {>>> } "the next prompt"
+send "    print('value', i * 10)\r\r"
+# The bar writes to the terminal directly. The REPL forwards stdout as it reads
+# the pipe, so the last value can arrive on either side of the final redraw.
+set cell [want {>>> } "the next prompt"]
+if {[string first "\rp: 100%|####| 4/4" $cell] < 0} { fail "missing the finished bar on the terminal" }
+if {[string first "value 40\r\n" $cell] < 0} { fail "missing the last printed value" }
+if {[string first "could not open" $cell] >= 0} { fail "the bar could not write" }
 send "exit()\r"
 expect {
   -re {could not open} { fail "the bar could not write" }
   eof {}
+  timeout { fail "the session did not end" }
 }
 puts ok

@@ -13,6 +13,7 @@ import sys
 from ospath import isfile, isdir, islink, basename, dirname, exists
 from diag import Diagnostic
 from driver import compile_ir, config_report
+from compiler import WORKER_ABI
 from manifest import entry_markers_of
 from cli_term import Settings, CliExit, check_color, die, die_usage, die_id, show_error
 from cli_help import help_text
@@ -42,11 +43,13 @@ export class Request:
     mode: str = ''
     mode_given: bool = False
     llvm: list[str] = []
+    explain_islands: bool = False
     test_seeds: bool = False
     entry_given: bool = False       # run: --entry was written
     file_given: bool = False        # run: a FILE was written (else it is the project's src/main.tom)
     inputs: list[str] = []          # run: the words after the FILE (and the options), given to the program as they are
     inputs_after_dashes: bool = False   # run: the inputs start after `--`, so none of them is read as the old entry word
+    runtime_flags: list[str] = []    # selected from the generated IR, including an input .ll file
     jobs: int = 1                   # build: the number of parts the IR is compiled in at the same time
 
 # the value of an option that needs one (words[i] is the option), or the usage error
@@ -94,6 +97,10 @@ def read_run_words(s: Settings, r: Request, words: list[str]):
                 r.llvm.append(value_of(s, words, i))
                 i += 2
                 continue
+            if w == '--explain-islands':
+                r.explain_islands = True
+                i += 1
+                continue
             if w == '--test-seeds':
                 r.test_seeds = True
                 i += 1
@@ -140,6 +147,10 @@ def read_build_words(s: Settings, r: Request, words: list[str]):
             if w == '--llvm':
                 r.llvm.append(value_of(s, words, i))
                 i += 2
+                continue
+            if w == '--explain-islands':
+                r.explain_islands = True
+                i += 1
                 continue
             if w == '--test-seeds':
                 r.test_seeds = True
@@ -261,11 +272,16 @@ export async def build_command(s: Settings, cmd: str, words: list[str], home: st
     if r.file.endswith('.ll'):
         if cmd == 'compile':
             die(s, f'{r.file} is LLVM IR already (tomato build and tomato run link it as it is)')
+        if r.explain_islands:
+            die(s, '--explain-islands needs Tomato source to determine placement')
         if r.entry != '' or r.test_seeds:
             die(s, f'{r.file} is LLVM IR: it is linked as it is, so --entry and --test-seeds do not apply to it')
     # what the compiler is asked for: the entry (run and compile: the one named, else main); a build with no --entry holds every entry and
     # takes [ENTRY [INPUTS...]] itself (D94b), a build with --entry holds that one and takes its inputs
-    flags = 'tests' if r.test_seeds else ''
+    # Compile eligible starts for native dispatch. The executable reads its worker count at launch.
+    flags = 'tests' if r.test_seeds else 'native-workers'
+    if r.explain_islands:
+        flags += ' explain-islands'
     if cmd == 'build' and r.entry == '':
         flags += ' entries'
     if r.entry == '':
@@ -380,6 +396,10 @@ async def compile_and_link(s: Settings, r: Request, flags: str, home: str, versi
     check_signals()                    # (a Ctrl-C during the compile, which cannot stop halfway, stops the command here)
     text = ir + '\n'
     lines = text.split('\n')
+    if r.explain_islands:
+        for line in lines:
+            if line.startswith(';% island '):
+                sys.write_stderr(line[10:] + '\n')
     if s.warnings:                     # warnings travel as comment lines at the end of the IR
         shown: list[str] = []
         for line in lines:
@@ -414,6 +434,8 @@ async def compile_and_link(s: Settings, r: Request, flags: str, home: str, versi
             die(s, f'the program would overwrite its own source {r.file}: name it with -o')
         made.exe = exe
         made.existed = exists(exe) or islink(exe)
+    if WORKER_ABI in lines:
+        r.runtime_flags = ['-DTOMATO_THREADED']
     if r.jobs < 2 or not await link_parts(s, r, mode, text, exe, home, tmp):
         link(s, r, mode, program, exe, home, tmp)
     if r.cmd == 'build':
@@ -444,6 +466,7 @@ def link(s: Settings, r: Request, mode: str, program: str, exe: str, home: str, 
     release = mode == 'release'
     opt = '-O2' if release else '-O1'
     flags = [opt, '-flto', '-DTOMATO_RELEASE', '-pthread'] if release else [opt, '-pthread', '-w']
+    flags += r.runtime_flags
     ext = 'bc' if release else 'o'
     rtobj = runtime_object(tmp, ext, sources[0], flags)
     # a cached runtime object that is damaged (a crash or a full disk while it was written, a bad copy) fails every link that uses it: when the
@@ -482,7 +505,7 @@ def link_with(s: Settings, r: Request, mode: str, program: str, exe: str, source
             merged = tmp + '/program.inl.ll'
             try:
                 os.write_text(merged, inline_merge(os.read_text(inline), os.read_text(program)))
-                got = clang(s, opt, [], merged, exe, r.llvm, rt, True, tmp)
+                got = clang(s, opt, r.runtime_flags, merged, exe, r.llvm, rt, True, tmp)
                 if got.status == 0:
                     return True
                 why = got.stderr
@@ -490,7 +513,7 @@ def link_with(s: Settings, r: Request, mode: str, program: str, exe: str, source
                 why = e.message + '\n'
         if retry and rtobj != '' and rtobj in why:
             return False
-        plain = clang(s, opt, [], program, exe, r.llvm, rt, True, tmp)
+        plain = clang(s, opt, r.runtime_flags, program, exe, r.llvm, rt, True, tmp)
         if plain.status != 0:
             if retry and rtobj != '' and rtobj in plain.stderr:
                 return False
@@ -500,7 +523,7 @@ def link_with(s: Settings, r: Request, mode: str, program: str, exe: str, source
         for line in first_lines(why, 5):
             sys.write_stderr('  ' + line + '\n')
         return True
-    first = clang(s, opt, lto, program, exe, r.llvm, rt, True, tmp)
+    first = clang(s, opt, lto + r.runtime_flags, program, exe, r.llvm, rt, True, tmp)
     if first.status == 0:
         return True
     said = first.stderr
@@ -515,7 +538,7 @@ def link_with(s: Settings, r: Request, mode: str, program: str, exe: str, source
         said += bitmerge.stderr
         if retry and rtobj in bitmerge.stderr:
             return False
-    last = clang(s, opt, nolto, program, exe, r.llvm, runtime, True, tmp)
+    last = clang(s, opt, nolto + r.runtime_flags, program, exe, r.llvm, runtime, True, tmp)
     if last.status != 0:
         sys.write_stderr(last.stderr)
         link_failed(s, last.stderr)
@@ -536,7 +559,7 @@ async def link_parts(s: Settings, r: Request, mode: str, text: str, exe: str, ho
     sources = runtime_sources(home, tmp)
     release = mode == 'release'
     opt = '-O2' if release else '-O1'
-    rtobj = runtime_object(tmp, 'o', sources[0], [opt] + (['-DTOMATO_RELEASE'] if release else []) + ['-pthread', '-w'])
+    rtobj = runtime_object(tmp, 'o', sources[0], [opt] + (['-DTOMATO_RELEASE'] if release else []) + ['-pthread', '-w'] + r.runtime_flags)
     inline = ''
     if isfile(sources[1]):
         inline = os.read_text(sources[1])
@@ -555,7 +578,7 @@ async def link_parts(s: Settings, r: Request, mode: str, text: str, exe: str, ho
                 sys.write_stderr('  ' + line + '\n')
             return False
     check_signals()
-    argv = ['clang', opt, '-Wno-override-module', '-o', exe] + objects + r.llvm + [rtobj if rtobj != '' else sources[0], '-pthread', '-lm'] + system_libs()
+    argv = ['clang', opt] + r.runtime_flags + (['-DTOMATO_RELEASE'] if release and rtobj == '' else []) + ['-Wno-override-module', '-o', exe] + objects + r.llvm + [rtobj if rtobj != '' else sources[0], '-pthread', '-lm'] + system_libs()
     linked = sys.RunResult(127, 0, '', '')
     try:
         linked = sys.run(argv, capture=False, env={'TMPDIR': tmp})
@@ -615,14 +638,19 @@ export def inline_merge(inline: str, program: str) -> str:
     if len(pre) > 0 and pre[-1] == '':
         pre.pop()
     real: dict[str, str] = {}
+    lines = program.split('\n')
+    threaded = WORKER_ABI in lines
     for line in pre:
         if line.startswith('define '):
             n = symbol_of(line)
+            # The plain inline retain reads the count directly. Shared objects
+            # require the threaded runtime's atomic path, in split builds too.
+            if threaded and n == '@tomato_inl_retain':
+                continue
             if n.startswith('@tomato_inl_'):
                 real['@tomato_' + n[12:]] = n
     seen: dict[str, bool] = {}
     out: list[str] = []
-    lines = program.split('\n')
     ends_nl = len(lines) > 0 and lines[-1] == ''
     if ends_nl:
         lines.pop()

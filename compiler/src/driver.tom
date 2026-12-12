@@ -168,7 +168,7 @@ export def compile_ir(path: str, entry: str, std: str, mode: str, project: str, 
     embedded: dict[str, str] = {}
     if std == 'embedded:':              # no std folder: the copy of std/ that this program holds (stage 3c of docs/shell-to-tomato-plan.md)
         embedded = embedded_std.files()
-    ir = compile_module(src, path[:len(path) - len(name)], std, entry, mode, path, seeds, src_dir, 'entries' in words, embedded)
+    ir = compile_module(src, path[:len(path) - len(name)], std, entry, mode, path, seeds, src_dir, 'entries' in words, embedded, auto_workers='native-workers' in words and platform() != 'wasi', explain_islands='explain-islands' in words)
     if len(notes) > 0:
         ir += '\n'.join(notes) + '\n'
     return ir

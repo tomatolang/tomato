@@ -37,6 +37,8 @@
 # destructors, so close() what you open (a socket nobody closes stays open until the program ends). The browser
 # playground has no sockets: there every call raises SocketError.
 
+import asyncio
+
 # the runtime's socket functions (runtime/tomato_rt.c); a socket is its descriptor number, and await _fd_wait(fd, mode)
 # waits until it can be read (1) or written (2)
 !tomato_sock_err_kind() -> int
@@ -110,12 +112,14 @@ const _turns = 16
 
 # A connection: what connect() and Server.accept() give.
 export class Socket:
+    private guard: uint[length=64] = 0  # owned by the native runtime during a synchronous method step
     fd: int = -1                 # the descriptor; -1 once closed
     const peer_host: str = ''          # the address of the other side, as text ('127.0.0.1', '::1')
     const peer_port: int = 0
     private buffer: bytes = b''         # bytes received but not yet given out (recv_line reads ahead)
     private busy: int = 0               # calls since this socket last let other tasks run (see _turns)
     private taken: int = 0              # how often bytes were taken out of it, by any task
+    private reading: asyncio.Event | None = None
 
     @init
     def make(self, fd: int):
@@ -166,18 +170,34 @@ export class Socket:
 
     # fill the buffer with what arrives next: False when the other side has closed
     async def _fill(self, n: int) -> bool:
+        looked = len(self.buffer)
+        taken = self.taken
         while True:
             if self.fd < 0:
                 raise SocketError('the socket is closed', 'E445')
-            came: list[bytes] = []
-            got = !tomato_sock_recv(self.fd, came, n)
-            if got > 0:
-                self.buffer = came[0] if len(self.buffer) == 0 else self.buffer + came[0]
-            if got >= 0:
-                return got > 0
-            if not _would_block():
-                _fail('')
-            await _fd_wait(self.fd, 1)
+            if looked != len(self.buffer) or taken != self.taken:
+                return True
+            reading = self.reading
+            if reading is not None:
+                await reading.wait()
+            else:
+                came: list[bytes] = []
+                got = !tomato_sock_recv(self.fd, came, n)
+                if got > 0:
+                    self.buffer = came[0] if len(self.buffer) == 0 else self.buffer + came[0]
+                if got >= 0:
+                    return got > 0
+                if not _would_block():
+                    _fail('')
+                # Other readers recheck the shared buffer when this wait ends,
+                # even if the socket no longer has bytes in the kernel.
+                signal = asyncio.Event()
+                self.reading = signal
+                try:
+                    await _fd_wait(self.fd, 1)
+                finally:
+                    self.reading = None
+                    signal.set()
 
     # up to n bytes, as soon as there are any; b'' once the other side has closed the connection
     async def recv(self, n: int = 4096) -> bytes:
@@ -236,6 +256,7 @@ export class Socket:
 
 # A listening socket: what listen() gives.
 export class Server:
+    private guard: uint[length=64] = 0  # owned by the native runtime during a synchronous method step
     fd: int = -1
     const host: str = ''
     private busy: int = 0
@@ -305,6 +326,7 @@ export async def getaddrinfo(host: str, port: int) -> list[Address]:
         !tomato_sock_resolve_free(r)
 
 export class DatagramSocket:
+    private guard: uint[length=64] = 0  # owned by the native runtime during a synchronous method step
     fd: int = -1
     const host: str = ''
     const port: int = 0

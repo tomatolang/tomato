@@ -1,0 +1,10 @@
+@frozen
+class Base:
+    pass
+
+class Child(Base):
+    pass
+
+@main
+def main():
+    pass

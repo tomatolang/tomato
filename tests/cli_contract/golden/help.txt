@@ -28,8 +28,9 @@ The `tomato` command, built on the Tomato compiler written in Tomato (tomatoc). 
                                                                     with --minor; pre-releases (1.1.0-rc.1) only with --pre or when one is installed;
                                                                     --rollback goes back to the install the last update replaced
   tomato version                                                    print the version (also --version)
-Options of run, build and compile (tomato.toml: docs/manifest.md): --test-seeds also uses the seeds of [test-seeds] (tomato test does); [build] mode and output
-(and [build.ENTRY]) are the defaults of --mode and -o; the flags win. In `run`, the first word after the FILE that is no option starts the inputs (read raw: none of them is an option).
+Options of run, build and compile (tomato.toml: docs/manifest.md): --test-seeds includes [test-seeds] and compiles for one worker, as tomato test does.
+[build] and [build.ENTRY] set defaults for --mode and -o. The flags win. In `run`, the first word after the FILE that is no option starts the inputs (read raw: none of them is an option).
+--explain-islands shows where a started task can run and why, on standard error.
 A FILE that ends in .ll is LLVM IR (what `tomato compile` prints): run and build link it as it is. --jobs N compiles the program in N parts at once
 (for a large program, such as tomato itself; in release mode it then links without link-time optimization).
 Options for every command: --color=auto|always|never (red errors on a terminal; also TOMATO_COLOR, and NO_COLOR turns it off),

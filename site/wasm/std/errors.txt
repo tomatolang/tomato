@@ -713,3 +713,13 @@ ConstraintError a SQLite constraint failed: {}
 SqlError the SQLite statement or its bindings are invalid: {}
 ClosedError the SQLite connection or pool is closed
 ValueError invalid SQLite connection option, path or parameter: {}
+RuntimeError cross-island error snapshot omits field
+RuntimeError cannot change field
+CompileError class '{}' inherits from a frozen class and must be marked @frozen
+CompileError field '{}' of frozen class '{}' must be const and have a sendable type
+RuntimeError frozen instance field
+CompileError an internal Event operation takes one Event
+CompileError an internal lock wait takes a signal, holder cell and call site
+CompileError wrong argument count for an internal queue operation
+CompileError wrong argument count for an internal synchronization operation
+RuntimeError TOMATO_THREADS must be a positive worker count

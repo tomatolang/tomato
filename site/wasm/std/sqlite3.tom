@@ -177,7 +177,8 @@ class _Borrow:
         self.ticket = ticket
 
 class _LeaseLine:
-    idle: list[int] = []
+    private guard: uint[length=64] = 0
+    private idle: list[int] = []
     private waiting: list[_Borrow] = []
     private next_ticket: int = 0
     private sealed: bool = False
@@ -196,6 +197,14 @@ class _LeaseLine:
             self.idle.append(handle)
             self.returned.set()
 
+    def idle_count(self) -> int:
+        return len(self.idle)
+
+    def drain(self) -> list[int]:
+        handles = self.idle
+        self.idle = []
+        return handles
+
     def seal(self):
         self.sealed = True
         for waiter in self.waiting:
@@ -211,7 +220,8 @@ class _LeaseLine:
             raise BusyError('no SQLite connection was available', 5, '', 'E711')
         waiter = _Borrow(self.next_ticket)
         self.next_ticket += 1
-        self.waiting.append(waiter)
+        # Replacing the field publishes the new waiter to an already shared line.
+        self.waiting = self.waiting + [waiter]
         wait = start waiter.ready.wait()  # allow: unstable
         try:
             await asyncio.wait_for(wait, timeout)
@@ -232,7 +242,8 @@ class _LeaseLine:
                 self.give(waiter.handle)
 
 class _Lease:
-    handle: int
+    private guard: uint[length=64] = 0
+    private handle: int
     const line: _LeaseLine | None
 
     @init
@@ -240,27 +251,55 @@ class _Lease:
         self.handle = handle
         self.line = line
 
+    def checked(self) -> int:
+        if self.handle == 0:
+            raise ClosedError('the SQLite connection is closed', 21, '', 'E714')
+        return self.handle
+
+    def submit(self, kind: int, sql: str, bindings: bytes) -> tuple[int, int]:
+        job = !tomato_sql_statement(self.checked(), kind, sql, bindings)
+        return (job, !tomato_sql_submit(job))
+
+    def in_transaction(self) -> bool:
+        return !tomato_sql_transaction(self.checked()) != 0
+
+    def close(self):
+        handle = self.handle
+        if handle == 0:
+            return
+        self.handle = 0
+        line = self.line
+        if line is None:
+            !tomato_sql_cleanup(handle, 1, 0)
+        else:
+            # Enqueue rollback before publishing the handle to the next borrower.
+            !tomato_sql_cleanup(handle, 0, 0)
+            line.give(handle)
+
 export class Connection:
+    private guard: uint[length=64] = 0
     private lease: _Lease | None
 
     @init
     def make(self, lease: _Lease | None = None):
         self.lease = lease
 
-    def private handle(self) -> int:
+    def private active(self) -> _Lease:
         lease = self.lease
-        if lease is None or lease.handle == 0:
+        if lease is None:
             raise ClosedError('the SQLite connection is closed', 21, '', 'E714')
-        return lease.handle
+        lease.checked()
+        return lease
 
     async def private run(self, kind: int, sql: str, rows: list[list[Value]]) -> bytes:
-        handle = self.handle()
+        lease = self.active()
         if chr(0) in sql:
             raise SqlError('the statement contains a zero character', 1, sql, 'E713')
-        job = !tomato_sql_statement(handle, kind, sql, _pack(rows))
+        job, token = lease.submit(kind, sql, _pack(rows))
         received = 0
         try:
-            await _wait(job)
+            if token != 0:
+                await _fd_wait(token, 3)
             received = 1
             _check(job, sql)
             return !tomato_sql_result(job)
@@ -288,21 +327,12 @@ export class Connection:
         await self.execute('ROLLBACK')
 
     def in_transaction(self) -> bool:
-        return !tomato_sql_transaction(self.handle()) != 0
+        return self.active().in_transaction()
 
     def close(self):
         lease = self.lease
-        if lease is None or lease.handle == 0:
-            return
-        handle = lease.handle
-        lease.handle = 0
-        line = lease.line
-        if line is None:
-            !tomato_sql_cleanup(handle, 1, 0)
-        else:
-            # A new lease can queue work immediately. The connection runs rollback before that work.
-            !tomato_sql_cleanup(handle, 0, 0)
-            line.give(handle)
+        if lease is not None:
+            lease.close()
 
 class _PoolState:
     const writer: _LeaseLine
@@ -327,15 +357,19 @@ class _PoolState:
                 self.reader.give(handle)
 
 async def _close_pool(state: _PoolState):
-    # The idle lists include a shared writer/reader line for memory databases and pools with no readers.
-    while len(state.writer.idle) + (len(state.reader.idle) if state.size > 1 else 0) < state.size:
+    # Once sealed, each line only receives returned handles. Clearing first lets
+    # a return on another island wake us between the count and the wait.
+    while True:
         state.returned.clear()
+        idle = state.writer.idle_count()
+        if state.size > 1:
+            idle += state.reader.idle_count()
+        if idle == state.size:
+            break
         await state.returned.wait()
-    handles = state.writer.idle[:]
+    handles = state.writer.drain()
     if state.size > 1:
-        handles.extend(state.reader.idle)
-    state.writer.idle = []
-    state.reader.idle = []
+        handles.extend(state.reader.drain())
     for handle in handles:
         job = !tomato_sql_cleanup(handle, 1, 1)
         try:
@@ -344,6 +378,7 @@ async def _close_pool(state: _PoolState):
             !tomato_sql_release(job, 1)
 
 export class Pool:
+    private guard: uint[length=64] = 0
     private state: _PoolState | None
     private closing: list[task[None]] = []
 
@@ -372,7 +407,7 @@ export class Pool:
         if len(self.closing) == 0:
             state.writer.seal()
             state.reader.seal()
-            self.closing.append(start _close_pool(state))  # allow: unstable
+            self.closing = [start _close_pool(state)]  # allow: unstable
         # Cancelling a waiter leaves the closing task in charge of all the handles.
         await self.closing[0]
 

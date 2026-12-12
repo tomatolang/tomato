@@ -633,7 +633,8 @@ export def entry_markers_of(src: str) -> list[str]:
         while j < len(line) and (ident_char(line[j], False) or line[j] == '.'):
             j += 1
         name = line[1:j]
-        if name != '' and not name.endswith('.'):
+        # @frozen marks a class. Entries such as @frozen_food still count.
+        if name != '' and name != 'frozen' and not name.endswith('.'):
             out.append(name)
     return out
 

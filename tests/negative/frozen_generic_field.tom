@@ -1,0 +1,7 @@
+@frozen
+class Cell[T]:
+    const value: T | None = None
+
+@main
+def main():
+    Cell[list[int]]()

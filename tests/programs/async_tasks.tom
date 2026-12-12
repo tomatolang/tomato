@@ -13,12 +13,24 @@ async def boom(x: int) -> int:
 async def double(x: int) -> int:
     return x * 2
 
+async def byte_result(x: uint[length=8]) -> uint[length=8]:
+    return x
+
+async def wide_result(x: uint[length=64]) -> uint[length=64]:
+    return x
+
 async def show(t: task[int, str]):
     async for s in t:
         print(s)
 
 @main
 async def main():
+    byte = start byte_result(uint[length=8](231))
+    value = uint[length=64](18446744073709551615)
+    wide = start wide_result(value)
+    assert await byte == 231
+    assert await wide == value
+    assert await wide == value
     a = start worker('a', 3)
     b = start worker('b', 3)
     sa = start show(a)

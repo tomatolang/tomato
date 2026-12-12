@@ -1,4 +1,4 @@
-from sqlite3 import connect, Connection  # allow: unstable
+from sqlite3 import connect, connect_pool, Connection, ClosedError  # allow: unstable
 from value import Str
 
 !sqlite_gate_arm()
@@ -8,8 +8,47 @@ from value import Str
 async def cancelled_query(conn: Connection):
     await conn.query('SELECT count(*) FROM t')
 
+async def count_rows(conn: Connection) -> int:
+    return (await conn.query('SELECT count(*) FROM t')).rows[0][0].as_int()
+
+async def close_during_query():
+    pool = await connect_pool(':memory:')  # allow: unstable
+    conn = await pool.writer()
+    try:
+        await conn.execute('CREATE TABLE t (v)')
+        await conn.begin()
+        await conn.execute('INSERT INTO t VALUES (1)')
+        !sqlite_gate_arm()
+        first = start count_rows(conn)  # allow: unstable
+        try:
+            for i in range(400):
+                if !sqlite_gate_waiting() == 1:
+                    break
+                await sleep(0.005)
+            assert !sqlite_gate_waiting() == 1
+            conn.close()
+            try:
+                await count_rows(conn)
+                assert False
+            catch ClosedError:
+                pass
+            next_conn = await pool.writer()
+            try:
+                second = start count_rows(next_conn)  # allow: unstable
+                assert !sqlite_gate_waiting() == 1
+                !sqlite_gate_release()
+                assert await first == 1 and await second == 0
+            finally:
+                next_conn.close()
+        finally:
+            !sqlite_gate_release()
+    finally:
+        conn.close()
+        await pool.close()
+
 @main
 async def main():
+    await close_during_query()
     conn = await connect(':memory:')  # allow: unstable
     try:
         await conn.execute('CREATE TABLE t (v)')

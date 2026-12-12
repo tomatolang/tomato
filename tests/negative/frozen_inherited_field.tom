@@ -1,0 +1,10 @@
+class Base:
+    count: int = 0
+
+@frozen
+class Frozen(Base):
+    pass
+
+@main
+def main():
+    pass

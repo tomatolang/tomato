@@ -50,7 +50,7 @@ export async def run(r: Run, t: Test, rt_o: str) -> bool:
     elif t.func == 't_todo_shell_pty':
         await pty_expect(r, t, 'tests/todo_shell_pty.exp', 'todo_shell pty test', 'todo_shell example: completion, history and paste on a pty')
     elif t.func == 't_repl_progress':
-        await pty_expect(r, t, 'tests/repl_progress.exp', 'repl progress test', 'repl: a progress bar draws on the terminal and the loop output follows')
+        await pty_expect(r, t, 'tests/repl_progress.exp', 'repl progress test', 'repl: a progress bar draws on the terminal and the loop output appears before the next prompt')
     elif t.func == 't_repl_stream':
         await pty_expect(r, t, 'tests/repl_stream.exp', 'repl stream test', 'repl: what a piece prints comes up while it runs, a long piece is not stopped, and earlier pieces do not draw their bars or write their standard error again')
     elif t.func == 't_repl_echo':

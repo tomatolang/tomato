@@ -172,7 +172,7 @@ def is_union(t: str) -> bool:
     return t.startswith('U:')
 
 def union_members(t: str) -> list[str]:
-    return t[2:].split(';')
+    return split_types(t[2:], ';')
 
 def union_type(members: list[str]) -> str:
     return 'U:' + ';'.join(sorted(members))
@@ -197,8 +197,8 @@ def fn_arrow(t: str) -> int:
 def fn_result(t: str) -> str:
     return t[fn_arrow(t) + 1:-1]
 
-# the types in a comma-separated list of types, splitting only at the commas outside brackets ('' gives none)
-def split_types(inner: str) -> list[str]:
+# the types in a list, splitting only at separators outside brackets ('' gives none)
+def split_types(inner: str, separator: str = ',') -> list[str]:
     parts: list[str] = []
     if inner == '':
         return parts
@@ -209,7 +209,7 @@ def split_types(inner: str) -> list[str]:
             depth += 1
         elif ch == ']':
             depth -= 1
-        elif ch == ',' and depth == 0:
+        elif ch == separator and depth == 0:
             parts.append(inner[start:k])
             start = k + 1
     parts.append(inner[start:])
@@ -401,27 +401,26 @@ def signed_cc(op: str) -> str:
         return 'sge'
     return 'eq'
 
-# An async function runs as a frame: a heap object holding its variables and where it stopped. These fields come first, then the variables.
-# 0 resume function, 1 where it stopped, 2 status (0 running, 1 done, 2 failed), 3 the tasks waiting for it, 4 its error, 5 and 6 the error line and kind,
-# 7 text handed in by input, 8 the result, 9 the statuses it yielded, 10 how many of them were read
-const FRAME_FIXED = 13
+# Retained by split_ir so every native link selects the same runtime and inline paths.
+export const WORKER_ABI = '; tomato native worker ABI'
 
 def is_task(t: str) -> bool:
     return t.startswith('task[')
 
+# Keep task arguments comma-separated like other bracketed types. A union
+# result contains its own semicolons, and a nested task may have two arguments.
 def task_result(t: str) -> str:
-    # task[T] and task[T, S] hold T, with 'None' for a function that returns nothing
     inner = elem_of(t)
-    cut = inner.find(';')
-    if cut >= 0:
-        return inner[:cut]
-    return inner
+    if ',' not in inner:
+        return inner
+    return split_types(inner)[0]
 
 def task_status(t: str) -> str:
     inner = elem_of(t)
-    cut = inner.find(';')
-    if cut >= 0:
-        return inner[cut + 1:]
+    if ',' in inner:
+        parts = split_types(inner)
+        if len(parts) == 2:
+            return parts[1]
     return ''
 
 def contains_await(n: Node) -> bool:
@@ -446,7 +445,7 @@ def task_type_of(info: FuncInfo) -> str:
     if res == '':
         res = 'None'
     if info.yields != '':
-        return f'task[{res};{info.yields}]'
+        return f'task[{res},{info.yields}]'
     return f'task[{res}]'
 
 def is_optional(t: str) -> bool:
@@ -578,7 +577,24 @@ def alias_of_type(name: str, line: int, col: int) -> CompileError:
 def not_found(what: str, name: str, line: int) -> CompileError:
     return CompileError(f"the {what} '{name}' does not exist\ncheck its spelling, or import it with 'from module import {name}'", line)
 
+# Evidence for one function value. Captures are fixed when a lambda is made.
+# An alias also depends on its local slot having one definition on every path.
+class ClosureSource:
+    target: str = ''
+    captures: list[ClosureSource] = []
+    visited: bool = False
+    parameter_of: str = ''
+    known: bool = True
+
+class WorkerStart:
+    location: str = ''
+    reason: str = ''
+    target: str = ''
+    arguments: list[ClosureSource] = []
+    eligible: bool = False
+
 class Ex:
+    closure: ClosureSource | None = None
     # a compiled expression: the register or constant that holds it, and its Tomato type
     reg: str = ''
     ty: str = ''
@@ -1401,6 +1417,7 @@ class ClassInfo:
     parent: str = ''              # the parent class, or ''
     ifaces: list[str] = []        # the interfaces the class declares it implements
     done: bool = False            # fields and defaults are complete (inherited ones come first)
+    frozen: bool = False
     is_frame: bool = False        # the frame of an async function, made by the compiler: no constructor or methods
     line: int = 0
     targs: dict[str, str] = {}    # the type arguments of a copy of a generic class (D60a)
@@ -1411,6 +1428,9 @@ class ClassInfo:
 class Body:
     # a compiled function whose text is not final yet (see finish_bodies)
     symbol: str = ''
+    callbacks: dict[str, ClosureSource] = {}
+    virtual_methods: dict[str, tuple[str, str]] = {}
+    foreign_call: bool = False
     head: str = ''
     lines: list[str] = []
     raises: bool = False          # it can leave an error pending when it returns
@@ -1566,6 +1586,7 @@ class Binding:
 class Mod:
     # what every function of the program shares
     mode: int = 1                 # error output: 1 debug (full text), 2 release (short codes) (D34b)
+    threaded: bool = False        # generated native worker ABI; single-thread targets use ordinary globals
     errors: list[str] = []        # the messages of std/errors.txt: the code of a message is its line number (release mode)
     embedded: dict[str, str] = {}   # the files of std/ held in the program that compiles (the `tomato` program): when not empty, std is read from it
     strings: list[str] = []       # the text constants, in the order they are numbered
@@ -1594,7 +1615,7 @@ class Mod:
     cur: str = 'main'             # the module whose names are being resolved
     loading: str = ''             # the module being parsed, for a syntax error
     scope: list[Binding] = []     # the names each module can see, in the order they were declared
-    unstable_warned: list[str] = []  # the unstable features (U3, U4 ... of compiler/src/unstable.tom) already warned about (once for each in a build)
+    implicit_starts: list[UnstableUse] = []  # source locations where async for launches an iterator task
     deprecated_warned: list[str] = []  # the deprecated std names (compiler/src/deprecated.tom) already warned about (once for each in a build)
     shadow_warned: list[str] = []  # the std modules a project file has shadowed, already warned about (once for each in a build)
     renamed: dict[str, str] = {}   # `importer TAB name`: the name that `import name as alias` or `from m import name as alias` gave it there, for the help when the program writes the old name
@@ -1648,6 +1669,163 @@ class Mod:
     str_vary_cache: dict[str, bool] = {}   # str_varies answers, by class
     iface_tests: list[str] = []            # the interfaces that `x is Interface` tests an object for at run time (D109a), by key: iface_tests() writes one function each
 
+    worker_resumes: dict[str, Body] = {}
+    worker_candidates: dict[str, int] = {}   # direct async constructor symbol -> concrete frame type code
+    worker_results: dict[str, str] = {}
+    worker_pinned: dict[str, str] = {}
+    explain_islands: bool = False
+    has_frozen: bool = False
+    worker_starts: list[WorkerStart] = []
+    worker_constants: dict[str, bool] = {}   # immutable globals read by a proven free task
+    started_functions: list[str] = []   # distinct proven constructors, in emission order
+    callback_frames: list[str] = []     # require a proof of the actual arguments at each start
+    capture_sources: dict[str, ClosureSource] = {}
+    check_workers: bool = False
+
+    # Immutable values whose entire reachable graph can be published by the owning island.
+    # A function type alone does not establish anything about the closure's captures.
+    def sendable_value(self, t: str) -> bool:
+        if is_optional(t):
+            return self.sendable_value(strip_optional(t))
+        if is_task(t):
+            status = task_status(t)
+            return self.sendable_value(task_result(t)) and (status == '' or self.sendable_value(status))
+        if is_union(t) or is_mtuple(t):
+            parts = union_members(t) if is_union(t) else mtuple_items(t)
+            for part in parts:
+                if not self.sendable_value(part):
+                    return False
+            return True
+        if t.startswith('tuple['):
+            return self.sendable_value(elem_of(t))
+        if is_class(t):
+            queue = t.startswith('@asyncio.Queue[') and self.native_queue_layout(t[1:])
+            sync = (queue or t in ['@asyncio.Event', '@asyncio.Semaphore', '@asyncio.Lock']) and 'asyncio' in self.std_used
+            database = t in ['@sqlite3.Pool', '@sqlite3.Connection'] and self.native_database_layout(t[1:])
+            if sync or database or self.native_socket_layout(t[1:]):
+                if sync and (not self.native_event_layout() or (t in ['@asyncio.Lock', '@asyncio.Semaphore'] and not self.native_sem_layout())):
+                    return False
+                if t == '@asyncio.Lock' and not self.native_lock_layout():
+                    return False
+                if queue and not self.sendable_value(self.class_args(self.find_class(t[1:], 0))[0]):
+                    return False
+                # A value typed as a shared std class can be a subclass with mutable
+                # fields. Generic subclasses can be instantiated later in this build.
+                for cls in self.classes:
+                    if cls.parent == t[1:]:
+                        return False
+                for key, node in self.generics.items():
+                    if node.kind == 'ClassDef' and node.fields[1].tag == 's':
+                        saved = self.cur
+                        self.cur = self.generic_mods[key]
+                        parent = self.class_key(node.fields[1].text, node.line)
+                        self.cur = saved
+                        if parent == t[1:]:
+                            return False
+                return True
+            # Every concrete declaration is checked after layout resolution. Trusting the
+            # marker here also allows mutually recursive frozen field types.
+            return self.find_class(t[1:], 0).frozen
+        return t in ['None', 'bool', 'int', 'float', 'str', 'bytes'] or is_fixed(t)
+
+    def native_socket_layout(self, key: str) -> bool:
+        if key not in ['socket.Socket', 'socket.Server', 'socket.DatagramSocket'] or 'socket' not in self.std_used:
+            return False
+        names = ['guard', 'fd', 'peer_host', 'peer_port', 'buffer', 'busy', 'taken', 'reading']
+        types = ['u64', 'int', 'str', 'int', 'bytes', 'int', 'int', '@asyncio.Event?']
+        if key == 'socket.Socket' and ('asyncio' not in self.std_used or not self.native_event_layout()):
+            return False
+        if key != 'socket.Socket':
+            names = ['guard', 'fd', 'host', 'busy', 'port'] if key == 'socket.Server' else ['guard', 'fd', 'host', 'port', 'busy']
+            types = ['u64', 'int', 'str', 'int', 'int']
+        fields = self.find_class(key, 0).fields
+        if len(fields) != len(names):
+            return False
+        for i, f in enumerate(fields):
+            if f.name != names[i] or f.ty != types[i] or f.is_private != (f.name in ['guard', 'buffer', 'busy', 'taken', 'reading']) or f.is_const != (f.name in ['host', 'port', 'peer_host', 'peer_port']):
+                return False
+        return True
+
+    def native_database_layout(self, key: str) -> bool:
+        if key not in ['sqlite3.Connection', 'sqlite3.Pool', 'sqlite3._Lease', 'sqlite3._LeaseLine'] or 'sqlite3' not in self.std_used or 'asyncio' not in self.std_used:
+            return False
+        if not self.native_event_layout():
+            return False
+        # All four receivers use the same native guard prefix. An older pool or
+        # lease line cannot safely publish its ordinary mutable waiter lists.
+        names = ['guard', 'lease']
+        types = ['u64', '@sqlite3._Lease?']
+        if key == 'sqlite3.Pool':
+            names = ['guard', 'state', 'closing']
+            types = ['u64', '@sqlite3._PoolState?', 'list[task[None]]']
+        elif key == 'sqlite3._Lease':
+            names = ['guard', 'handle', 'line']
+            types = ['u64', 'int', '@sqlite3._LeaseLine?']
+        elif key == 'sqlite3._LeaseLine':
+            names = ['guard', 'idle', 'waiting', 'next_ticket', 'sealed', 'returned']
+            types = ['u64', 'list[int]', 'list[@sqlite3._Borrow]', 'int', 'bool', '@asyncio.Event']
+        fields = self.find_class(key, 0).fields
+        if len(fields) != len(names):
+            return False
+        for i, f in enumerate(fields):
+            fixed = f.name in ['returned', 'line']
+            if f.name != names[i] or f.ty != types[i] or f.is_private == fixed or f.is_const != fixed:
+                return False
+        return True
+
+    def guarded_receiver(self, key: str) -> bool:
+        return self.native_socket_layout(key) or self.native_database_layout(key)
+
+    def native_queue_layout(self, key: str) -> bool:
+        if not key.startswith('asyncio.Queue[') or 'asyncio' not in self.std_used:
+            return False
+        c = self.find_class(key, 0)
+        if c.generic != 'asyncio.Queue' or len(c.fields) != 7:
+            return False
+        items = 'list[' + self.class_args(c)[0] + ']'
+        names = ['front', 'back', 'maxsize', 'getters', 'putters', 'get_claims', 'put_claims']
+        for i, f in enumerate(c.fields):
+            want = items if i < 2 else ('int' if i == 2 else 'list[@asyncio.Event]')
+            if f.name != names[i] or f.ty != want or f.is_private != (i != 2) or f.is_const != (i == 2):
+                return False
+        return True
+
+    def native_event_layout(self) -> bool:
+        # Older std copies used a mutable _Line and a boolean. Keep their
+        # methods local even when compiled with the new frontend.
+        c = self.find_class('asyncio.Event', 0)
+        return (len(c.fields) == 2 and c.fields[0].is_private and c.fields[0].name == 'generation' and c.fields[0].ty == 'u64'
+                and c.fields[1].is_private and c.fields[1].name == 'waiters' and c.fields[1].ty == 'list[task[None]]')
+
+    def native_sem_layout(self) -> bool:
+        c = self.find_class('asyncio.Semaphore', 0)
+        if len(c.fields) != 4:
+            return False
+        names = ['limit', 'held', 'reserved', 'pending']
+        for i in range(4):
+            f = c.fields[i]
+            if not f.is_private or f.name != names[i] or f.ty != ('list[@asyncio.Event]' if i == 3 else 'int'):
+                return False
+        return True
+
+    def native_lock_layout(self) -> bool:
+        c = self.find_class('asyncio.Lock', 0)
+        return (len(c.fields) == 2 and c.fields[0].is_private and c.fields[0].name == 'permits' and c.fields[0].ty == '@asyncio.Semaphore'
+                and c.fields[1].is_private and c.fields[1].name == 'taken_at' and c.fields[1].ty == 'list[int]')
+
+    # Frame payload fields 0..8 hold the resume function, state, completion, waiters,
+    # error line, error kind/task number, status cursor, starter and awaited task.
+    # Input text, error and yielded-status queue follow. The worker ABI then inserts
+    # a task-flags word before the result so its offset is independent of result type.
+    def frame_result_index(self) -> int:
+        return 17 if self.threaded else 14
+
+    def mark_error_seen(self) -> str:
+        # Leak reporting covers the whole process, including errors handled on workers.
+        if self.threaded:
+            return 'store atomic i32 1, ptr @tomato_exc_seen monotonic, align 4'
+        return 'store i32 1, ptr @tomato_exc_seen'
+
     # A function value is a pointer to an object: the header, the address of its code at byte 16, then what a lambda captured (D180a).
     # The code takes that object first, then the arguments. A lambda that captures something gets a class of its own, whose fields are
     # what it captured; every other function value is a static object of the class def.fn, which is never counted or freed.
@@ -1664,6 +1842,7 @@ class Mod:
         code = FieldInfo()
         code.name = '__code'
         code.ty = 'u64'
+        code.is_const = True
         code.owner = name
         c.fields = [code] + fields
         self.classes.append(c)
@@ -2474,6 +2653,7 @@ class Mod:
         c.display = shown('@' + key)
         c.module = self.generic_mods[gkey]
         c.node = node
+        c.frozen = node.frozen
         c.line = node.line
         c.generic = gkey
         c.populated = False
@@ -2696,7 +2876,7 @@ class Mod:
                 st = self.type_name(t.fields[3])
                 if st == '' or is_fixed(st):
                     return ''
-                return f'task[{res};{st}]'
+                return f'task[{res},{st}]'
             return f'task[{res}]'
         if name == 'intersection':
             return self.dyn_intersection(val_nodes(t.fields[2]))
@@ -2735,7 +2915,7 @@ class Mod:
             return mtuple_type(item_types)
         if (name == 'list' or name == 'tuple') and t.fields[2].tag == 'n' and t.fields[1].tag == 'z':
             inner = self.type_name(t.fields[2])
-            if inner == '' or is_fixed(inner):
+            if inner == '' or (name == 'tuple' and is_fixed(inner)):
                 return ''
             return f'{name}[{inner}]'
         gkey = self.resolve(name)
@@ -2873,6 +3053,7 @@ class CompCtx:
     ty: str = ''
 
 class Gen:
+    foreign_call: bool = False
     # one function being compiled
     comps: list[CompCtx] = []     # the list comprehensions being compiled, innermost last
     retired_catch: list[str] = []       # the names of `catch ... as e` whose block has been compiled: a new value of another type makes `e` a new variable
@@ -2930,6 +3111,7 @@ class Gen:
     hidden: list[str] = []        # the names the function binds anywhere in it, parameters and variables, found before it is compiled: a call of one of them is never a call of the built-in, wherever it is in the function (D125a), so the shortcuts that look ahead leave it alone
     n: int = 0
     terminated: bool = False
+    loop_exits: dict[str, bool] = {}  # loop ends reached by an emitted break
     breaks: list[str] = []
     conts: list[str] = []
     loop_depth: int = 0
@@ -2955,6 +3137,13 @@ class Gen:
     value_free: bool = False   # the next expression may give no value (see Gen.expr)
     async_ok: bool = False     # the call being compiled is directly under await or start, so it may be an async call
     fresh_frame: bool = False  # the last call made a new task frame
+    fresh_target: str = ''      # statically selected constructor for this frame
+    fresh_callbacks: list[ClosureSource] = []
+    fresh_reason: str = ''
+    closure_slots: dict[str, ClosureSource] = {}
+    closure_writes: dict[str, str] = {}
+    callbacks: dict[str, ClosureSource] = {}
+    virtual_methods: dict[str, tuple[str, str]] = {}
     fresh_reg: str = ''        # the register that frame is in
     lifted: int = 0            # how many awaits were moved into statements of their own
     facts: Facts = facts_new()      # the integer ranges known at the point being compiled (see range_of)
@@ -3105,7 +3294,7 @@ class Gen:
         # a place for a value: a stack slot, or a field of the frame in an async function. A value that needs releasing starts out null.
         if self.is_async:
             self.frame_types.append(ty)
-            self.allocas.append(f'  {reg} = getelementptr %class.{self.frame_code}, ptr %frame, i32 0, i32 {str(len(self.frame_types) - 1 + FRAME_FIXED + 2)}')
+            self.allocas.append(f'  {reg} = getelementptr %class.{self.frame_code}, ptr %frame, i32 0, i32 {str(self.mod.frame_result_index() + len(self.frame_types))}')
             if is_rc(ty):
                 self.rc_slots.append(reg)
                 if self.mod.flat_type(ty):
@@ -3277,6 +3466,8 @@ class Gen:
             if n.unset and is_rc(self.types[name]) and not is_optional(self.types[name]):
                 self.check_set(r, name)
             lent = ex(r, self.types[name])
+            if self.slots[name] in self.closure_slots:
+                lent.closure = self.closure_slots[self.slots[name]]
             if name in self.list_lens:
                 lent.list_name = name
             return lent
@@ -3732,8 +3923,38 @@ class Gen:
         self.emit(f'{ln} = load i64, ptr {lenp}')
         return ln
 
+    def closure_slot(self, slot: str, source: ClosureSource, write: str):
+        # Keep the same evidence object in every reader. A later write (even
+        # after the start in source order, on a loop backedge) invalidates it.
+        if slot in self.closure_slots:
+            self.closure_slots[slot].known = False
+        else:
+            self.closure_slots[slot] = source
+            self.closure_writes[slot] = write
+
+    def check_closure_slots(self):
+        # Count actual writes, including loop targets and compiler-generated
+        # stores. Any other use of the address could give it another writer.
+        for slot in self.closure_slots:
+            source = self.closure_slots[slot]
+            writes = 0
+            expected = self.closure_writes[slot]
+            for line in self.lines:
+                if slot not in line:
+                    continue
+                if line.strip() == expected:
+                    writes += 1
+                elif not line.endswith(' = load ptr, ptr ' + slot):
+                    source.known = False
+            if writes != (0 if expected == '' else 1):
+                source.known = False
+
     def store_owned(self, slot: str, e: Ex, old_small: bool = False):
         # the slot takes over the reference and releases what it held (an int slot known to hold a small number frees nothing)
+        if self.mod.check_workers and is_fn(e.ty) and e.closure is not None:
+            alias = ClosureSource()
+            alias.captures.append(e.closure)
+            self.closure_slot(slot, alias, f'store ptr {e.reg}, ptr {slot}')
         if is_rc(e.ty):
             old = self.tmp('old')
             self.emit(f'{old} = load ptr, ptr {slot}')
@@ -5709,7 +5930,7 @@ class Gen:
         self.emit(f'store i32 {where}, ptr @tomato_exc_line')
         self.emit('store i32 1, ptr @tomato_exc_rt')
         self.trace(True)
-        self.emit('store i32 1, ptr @tomato_exc_seen')
+        self.emit(self.mod.mark_error_seen())
         self.br(self.unwind_target())
 
     def outline_raise(self, s: Node) -> bool:
@@ -5754,7 +5975,7 @@ class Gen:
         self.emit('store ptr ' + v.reg + ', ptr @tomato_exc')            # the pending error owns the reference
         self.emit(f'store i32 {self.line_word(line)}, ptr @tomato_exc_line')
         self.emit('store i32 0, ptr @tomato_exc_rt')
-        self.emit('store i32 1, ptr @tomato_exc_seen')
+        self.emit(self.mod.mark_error_seen())
         self.br('epilogue')
         body = self.lines
         h = Gen()
@@ -5822,6 +6043,11 @@ class Gen:
             args.append(f'{kinds[r]} {c}')
         h.allocas = starts + h.allocas
         h.lines = body
+        # The virtual lookup and indirect call both moved into this helper.
+        # Keep the receiver and method so placement can check every override.
+        for r in defined:
+            if r in self.virtual_methods:
+                h.virtual_methods[r] = self.virtual_methods[r]
         h.attrs = 'cold noinline'
         finish_function(h, symbol, sig, '')
         if h.n > self.n:        # (the capture loads above took numbers from self.n too: never go back below them)
@@ -5931,6 +6157,8 @@ class Gen:
             if n.unset and is_rc(ty) and not is_optional(ty):
                 self.check_set(r, name)
             e = ex(r, ty)
+            if self.slots[name] in self.closure_slots:
+                e.closure = self.closure_slots[self.slots[name]]
             if ty == 'int' and self.bail != '':
                 if not self.fact_small(name):
                     return self.need_small(e)
@@ -6503,11 +6731,33 @@ class Gen:
         self.emit(f'{slot} = call ptr @tomato_list_push(ptr {lst}, i64 {item_width(lt)})')
         self.store_item(lt, v, slot)
 
-    def field_addr(self, obj: Ex, name: str, line: int) -> str:
+    def field_addr(self, obj: Ex, name: str, line: int, assigned: Ex | None = None) -> str:
         if not is_class(obj.ty):
             raise CompileError(f'a value of type {shown(obj.ty)} has no fields', line)
         c = self.mod.find_class(obj.ty[1:], line)
         idx = self.mod.field_index(c, name, line)
+        if self.mod.threaded and self.mod.subclass(obj.ty, '@Error') and (assigned is not None or not self.mod.sendable_value(c.fields[idx].ty)):
+            frozen = self.tmp('snapshot')
+            self.mod.declare('declare i32 @tomato_error_is_snapshot(ptr)')
+            self.emit(f'{frozen} = call i32 @tomato_error_is_snapshot(ptr {obj.reg})')
+            bad = self.tmp('bad')
+            self.emit(f'{bad} = icmp ne i32 {frozen}, 0')
+            if assigned is None:
+                self.fail_if(bad, f"cross-island error snapshot omits field '{name}'", [obj])
+            else:
+                self.fail_if(bad, f"cannot change field '{name}' of a frozen error snapshot", [obj, assigned])
+        if assigned is not None and c.fields[idx].is_const and self.mod.has_frozen:
+            # A parent's @init can also be invoked on an already constructed
+            # frozen subclass, or assign through an alias typed as the parent.
+            header = self.tmp('header')
+            flags = self.tmp('flags')
+            sealed = self.tmp('sealed')
+            bad = self.tmp('bad')
+            self.emit(f'{header} = getelementptr i64, ptr {obj.reg}, i32 1')
+            self.emit(f'{flags} = load i64, ptr {header}')
+            self.emit(f'{sealed} = and i64 {flags}, {FROZEN_INSTANCE}')
+            self.emit(f'{bad} = icmp ne i64 {sealed}, 0')
+            self.fail_if(bad, f"frozen instance field '{name}' cannot be changed", [obj, assigned])
         addr = self.tmp('fld')
         self.emit(f'{addr} = getelementptr %class.{self.mod.code_of(obj.ty)}, ptr {obj.reg}, i32 0, i32 {str(idx + 2)}')
         return addr
@@ -6549,8 +6799,25 @@ class Gen:
             raise CompileError(f"a file has no field '{name}'\nthe methods it has are: " + ', '.join(file_methods()), n.line)
         if is_class(obj.ty):
             self.check_field_access(obj, name, False, n.line)
+        if name == 'maxsize' and self.mod.native_queue_layout(obj.ty[1:]):
+            self.mod.declare('declare i64 @tomato_queue_limit(ptr)')
+            limit = self.tmp('limit')
+            self.emit(f'{limit} = call i64 @tomato_queue_limit(ptr {obj.reg})')
+            self.release(obj)
+            return self.need_small(exf(limit, 'int'))
         addr = self.field_addr(obj, name, n.line)
         ft = self.field_type(obj, name, n.line)
+        if self.mod.threaded and self.mod.guarded_receiver(obj.ty[1:]):
+            # Even a borrowed expression must own the result after unlock:
+            # reinitialization can replace endpoint text, and fd can be boxed.
+            guard = self.socket_enter(obj.reg)
+            field = self.tmp('socketfield')
+            self.emit(f'{field} = load {llvm_type(ft)}, ptr {addr}')
+            result = ex(field, ft)
+            self.retain(result)
+            self.emit(f'call void @tomato_socket_leave(ptr {guard})')
+            self.release(obj)
+            return self.need_small(result)
         lent =obj.reg.startswith('%bl.') and ((lend and owns_num(ft)) or (as_base and is_rc(ft)))
         v = self.tmp('bl' if lent else 'f')
         if self.bail != '' and ft == 'float' and raw:
@@ -6559,6 +6826,8 @@ class Gen:
             return e
         self.emit(f'{v} = load {llvm_type(ft)}, ptr {addr}')
         e = ex(v, ft)
+        if is_fn(ft) and obj.ty + '.' + name in self.mod.capture_sources:
+            e.closure = self.mod.capture_sources[obj.ty + '.' + name]
         if self.bail != '' and ft == 'int':
             e = self.need_small(e, [obj])
             self.release(obj)
@@ -6585,7 +6854,22 @@ class Gen:
         v = self.expr(val_node(s.fields[1]), ft)
         v = self.want(v, ft, s.line, 'the assigned value')
         self.drop_held(held_before)
-        addr = self.field_addr(obj, name, s.line)
+        if name == 'maxsize' and self.mod.native_queue_layout(obj.ty[1:]):
+            self.mod.declare('declare void @tomato_queue_set_limit(ptr, i64)')
+            self.emit(f'call void @tomato_queue_set_limit(ptr {obj.reg}, i64 {v.reg})')
+            self.release(v)
+            self.release(obj)
+            return
+        addr = self.field_addr(obj, name, s.line, v)
+        if self.mod.threaded and self.mod.guarded_receiver(obj.ty[1:]):
+            guard = self.socket_enter(obj.reg)
+            if is_rc(ft):
+                self.mod.declare('declare void @tomato_socket_publish(ptr, ptr)')
+                self.emit(f'call void @tomato_socket_publish(ptr {obj.reg}, ptr {v.reg})')
+            self.store_owned(addr, v)
+            self.emit(f'call void @tomato_socket_leave(ptr {guard})')
+            self.release(obj)
+            return
         base = val_node(target.fields[0])
         if self.bail != '' and v.ty == 'float' and v.fin and base.kind == 'Name' and base.fields[0].text + '.' + name in self.chain_raw:
             # b.x = b.x + ... in the fast copy of a loop nest: the chain read the old value as one of its leaves, and its result
@@ -7982,6 +8266,14 @@ class Gen:
             raise CompileError(f"{name}() is async, so it must be awaited\nwrite: await {name}(...)  inside an async def", n.line)
         if name == '_unpark' and res == '':
             return self.unpark_call(args, n.line)
+        if name in ['_queue_size', '_queue_full', '_queue_join', '_queue_cancel', '_queue_put', '_queue_get'] and self.std_queue_body():
+            return self.queue_call(name, args, n.line)
+        if name in ['_event_is_set', '_event_set', '_event_clear'] and self.std_event_body():
+            return self.event_call(name, args, n.line)
+        if name in ['_sem_limit', '_sem_locked', '_sem_try', '_sem_join', '_sem_claim', '_sem_cancel', '_sem_release'] and self.std_sem_body():
+            return self.sync_call(name, args, n.line)
+        if name in ['_lock_exact', '_lock_try', '_lock_site', '_lock_join', '_lock_claim', '_lock_release', '_lock_waiting', '_sem_cancel'] and self.std_lock_body():
+            return self.sync_call(name, args, n.line)
         if name == '_site' and res == '':
             # the line where the async function running now was called (std/asyncio's Lock records where it was taken)
             if len(args) != 0 or not self.is_async:
@@ -8129,14 +8421,14 @@ class Gen:
                     parts = [self.type_node_of(item) for item in val_nodes(arg.fields[0])]
                     if base.fields[0].text == 'tuple':
                         return mk('TypeRef', n.line, [vs('tuple'), vz(), vnodes(parts), vz()])
-                    if base.fields[0].text == 'dict' and len(parts) == 2:
-                        return mk('TypeRef', n.line, [vs('dict'), vz(), vn(parts[0]), vn(parts[1])])
+                    if base.fields[0].text in ['dict', 'task'] and len(parts) == 2:
+                        return mk('TypeRef', n.line, [vs(base.fields[0].text), vz(), vn(parts[0]), vn(parts[1])])
                     if self.mod.resolve(base.fields[0].text) in self.mod.generics:
                         # a generic class with several type arguments, such as the Cache[int, int, float] in Box[Cache[int, int, float]](...)
                         if len(parts) == 2:
                             return mk('TypeRef', n.line, [vs(base.fields[0].text), vz(), vn(parts[0]), vn(parts[1])])
                         return mk('TypeRef', n.line, [vs(base.fields[0].text), vz(), vnodes(parts), vz()])
-                    raise CompileError(f"'{base.fields[0].text}' does not take several types here\nonly tuple[A, B] and dict[K, V] are written with more than one type", n.line)
+                    raise CompileError(f"'{base.fields[0].text}' does not take several types here\nuse tuple[A, B], dict[K, V], task[Result, Status] or a generic class that takes several types", n.line)
                 return mk('TypeRef', n.line, [vs(base.fields[0].text), vz(), vn(self.type_node_of(arg)), vz()])
         if n.kind == 'BinOp' and n.fields[0].text == '|':
             raise CompileError('a union cannot be a type argument written in a call\na union can only come from a value: leave the brackets out and pass a variable of the union type, as in Box(x) with x: str | None, or wrap the union in a class', n.line)
@@ -8480,6 +8772,17 @@ class Gen:
 
     def llvm_call(self, n: Node, name: str) -> Ex:
         # a call to a declared LLVM function (D27b): the declaration gives the types, the linker the body
+        # Only the shipped modules can declare these symbols. Their individual
+        # operations must also pass the runtime allowlist in worker_dependencies.
+        module = self.mod.cur
+        trusted = module == 'builtin' and name.startswith('tomato_bytes_')
+        if module != 'builtin' and module in self.mod.std_used:
+            trusted = ((module == 'socket' and name.startswith('tomato_sock_')) or
+                       (module == 'sqlite3' and name.startswith('tomato_sql_')) or
+                       (module == 'utf8' and name in ['tomato_str_byte', 'tomato_str_nbytes']) or
+                       (module == 'math' and name == 'tomato_bf_math1'))
+        if not trusted:
+            self.foreign_call = True
         check_reserved_llvm(self.mod, self.mod.cur, name, n.line)
         found: list[FuncInfo] = [d for d in self.mod.llvm_decls if d.name == name]
         if len(found) == 0:
@@ -8555,7 +8858,13 @@ class Gen:
         res = info.ret
         if res == '':
             res = 'None'
-        return ex(self.mod.fn_static(function_symbol(self.mod, info), key), 'fn[' + ','.join(info.ptypes) + '>' + res + ']')
+        target = function_symbol(self.mod, info)
+        value = ex(self.mod.fn_static(target, key), 'fn[' + ','.join(info.ptypes) + '>' + res + ']')
+        if self.mod.check_workers:
+            source = ClosureSource()
+            source.target = target
+            value.closure = source
+        return value
 
     # a lambda (x -> expression): it becomes a function of its own, whose first parameter is the function value's object. A variable of
     # the function around it that the body reads is captured: its value when the lambda is evaluated is kept in the object, and the body
@@ -8622,6 +8931,7 @@ class Gen:
             fld = FieldInfo()
             fld.name = u
             fld.ty = cv.ty
+            fld.is_const = True
             fld.owner = cname
             fields.append(fld)
         self.drop_held(held_before)
@@ -8650,8 +8960,21 @@ class Gen:
         self.mod.func_nodes.append(item)
         self.mod.extra_funcs.append(item)
         fty = 'fn[' + ','.join(ptypes) + '>' + res + ']'
+        target = function_symbol(self.mod, info)
+        value = ex('', fty)
+        if self.mod.check_workers:
+            source = ClosureSource()
+            source.target = target
+            for k, capture in enumerate(values):
+                if is_fn(capture.ty) and capture.closure is not None:
+                    source.captures.append(capture.closure)
+                    self.mod.capture_sources[env_ty + '.' + caps[k]] = capture.closure
+                elif not self.mod.sendable_value(capture.ty):
+                    source.known = False
+            value.closure = source
         if len(caps) == 0:
-            return ex(self.mod.fn_static(function_symbol(self.mod, info), ''), fty)
+            value.reg = self.mod.fn_static(target, '')
+            return value
         code = self.mod.code_of(env_ty)
         size = self.tmp('size')
         self.emit(f'{size} = ptrtoint ptr getelementptr (%class.{code}, ptr null, i32 1) to i64')
@@ -8660,7 +8983,8 @@ class Gen:
         self.emit(f'store ptr {function_symbol(self.mod, info)}, ptr {self.field_addr(ex(obj, env_ty), "__code", n.line)}')
         for k, cv in enumerate(values):
             self.emit(f'store {llvm_type(cv.ty)} {cv.reg}, ptr {self.field_addr(ex(obj, env_ty), caps[k], n.line)}')
-        return ex(obj, fty)
+        value.reg = obj
+        return value
 
     # ---- constants computed from expressions (D181a)
 
@@ -8766,6 +9090,8 @@ class Gen:
             actual = self.tmp('currentcode')
             self.emit(f'{actual} = call ptr @tomato_repl_function(ptr {callee})')
             callee = actual
+        if fv.closure is not None:
+            self.callbacks[callee] = fv.closure
         result = ex('', '')
         if res == 'None':
             self.emit('call void ' + callee + '(' + ', '.join(parts) + ')')
@@ -8898,6 +9224,21 @@ class Gen:
             self.emit(f'store i64 {line}, ptr {self.frame_field(fr, 4, "u64")}')
             self.fresh_frame = True
             self.fresh_reg = fr
+            self.fresh_target = ''
+            self.fresh_callbacks = []
+            if self.mod.explain_islands:
+                self.fresh_reason = 'the call target is selected at runtime'
+                if symbol.startswith('@') and receiver.ty != '' and not self.mod.sendable_value(receiver.ty):
+                    self.fresh_reason = f'the receiver has island-local type {shown(receiver.ty)}'
+            if self.mod.check_workers and symbol.startswith('@') and (receiver.ty == '' or self.mod.sendable_value(receiver.ty)):
+                self.fresh_target = symbol
+                for argument in values:
+                    if is_fn(argument.ty):
+                        if argument.closure is None:
+                            self.fresh_target = ''
+                            self.fresh_reason = 'the callback target or its captures are unknown'
+                            break
+                        self.fresh_callbacks.append(argument.closure)
             return ex(fr, task_type_of(info))
         if info.ret == '':
             self.emit(text)
@@ -9030,6 +9371,8 @@ class Gen:
         self.emit(f'{fp} = getelementptr ptr, ptr {vt}, i64 {self.mod.slot_of(name)}')
         f = self.tmp('f')
         self.emit(f'{f} = load ptr, ptr {fp}')
+        if self.mod.check_workers and is_class(obj.ty) and name != '@str':
+            self.virtual_methods[f] = (obj.ty, name)
         return f
 
     def qualified_call(self, n: Node, f: Node, cls: str) -> Ex:
@@ -9117,7 +9460,10 @@ class Gen:
             self.emit(f'{fv} = load ptr, ptr {self.field_addr(obj, name, n.line)}')
             self.retain(ex(fv, fvt))          # the object may go now; the call keeps the function value (and what it captured) alive
             self.release(obj)
-            return self.call_value(ex(fv, fvt), args, n.line, "the function value '" + name + "'")
+            callback = ex(fv, fvt)
+            if obj.ty + '.' + name in self.mod.capture_sources:
+                callback.closure = self.mod.capture_sources[obj.ty + '.' + name]
+            return self.call_value(callback, args, n.line, "the function value '" + name + "'")
         if is_class(obj.ty):
             info = self.mod.find_method(obj.ty[1:], name, n.line)
             if info.is_private and self.owner != info.owner:
@@ -9247,8 +9593,7 @@ class Gen:
             self.release(t)
             return ex('', '')
         if name == 'done':
-            st = self.tmp('status')
-            self.emit(st + ' = load i64, ptr ' + self.frame_field(t.reg, 2, 'u64'))
+            st = self.read_task_status(t.reg)
             fin = self.tmp('finished')
             self.emit(f'{fin} = icmp ne i64 {st}, 0')
             w = self.tmp('flag')
@@ -9697,14 +10042,23 @@ class Gen:
     def input_call(self, args: list[Node], line: int) -> Ex:
         raise CompileError("input() is async, so it must be awaited\nwrite: await input(prompt)  inside an async def", line)
 
-    # ---- async: an async function runs as a frame (see FRAME_FIXED); await and yield are the places it can stop and go on later
+    # ---- async: an async function runs as a frame (see compile_async_function); await and yield are the places it can stop and go on later
     def frame_field(self, h: str, k: int, ty: str) -> str:
-        # the address of fixed field k of the frame h. Every frame starts with the same fields, so this names them with a type of their own:
-        # the object header, seven whole numbers, three pointers, then the result (the sizes of pointers differ between native and browser code).
+        # Logical payload field 12 is the result in both ABIs.
+        index = self.mod.frame_result_index() if k == 12 else k + 2
         res = llvm_type(ty) if k == 12 and ty != '' else 'i64'
+        flags = 'i64, ptr, i64, ' if self.mod.threaded else ''
         p = self.tmp('ff')
-        self.emit(f'{p} = getelementptr {{ i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, ptr, ptr, ptr, {res} }}, ptr {h}, i32 0, i32 {str(k + 2)}')
+        self.emit(f'{p} = getelementptr {{ i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, ptr, ptr, ptr, {flags}{res} }}, ptr {h}, i32 0, i32 {index}')
         return p
+
+    def read_task_status(self, handle: str) -> str:
+        status = self.tmp('status')
+        if self.mod.threaded:
+            self.emit(f'{status} = call i64 @tomato_task_status(ptr {handle})')
+        else:
+            self.emit(status + ' = load i64, ptr ' + self.frame_field(handle, 2, 'u64'))
+        return status
 
     def suspend_here(self, cancellable: bool = True):
         # stop this function; it goes on from the next line when something runs the frame again
@@ -9739,7 +10093,7 @@ class Gen:
         self.cond_br(has, bad, ok)
         self.place(bad)
         self.emit(f'store ptr {e}, ptr @tomato_exc')
-        self.emit('store i32 1, ptr @tomato_exc_seen')
+        self.emit(self.mod.mark_error_seen())
         self.br(self.unwind_target())
         self.place(ok)
 
@@ -9747,9 +10101,21 @@ class Gen:
         # a task that waits for itself, or for a task that is waiting for it, would never wake: it raises instead of waiting
         cyc = self.tmp('cycle')
         self.emit(f'{cyc} = call i32 @tomato_task_cycle(ptr {h}, ptr %frame)')
+        self.fail_task_cycle(cyc)
+
+    def fail_task_cycle(self, cyc: str):
         bad = self.tmp('iscycle')
         self.emit(f'{bad} = icmp ne i32 {cyc}, 0')
         self.fail_with(bad, 'RuntimeError', 'a task cannot wait for itself, so this wait would never end')
+
+    def suspend_task_wait(self, cancellable: bool = True):
+        self.suspend_here(cancellable)
+        if self.mod.threaded:
+            # A reactor rejection belongs to this suspension. Consume it before
+            # checking the handle again or transferring control to another await.
+            rejected = self.tmp('rejected')
+            self.emit(f'{rejected} = call i32 @tomato_task_wait_rejected(ptr %frame)')
+            self.fail_task_cycle(rejected)
 
     def await_handle(self, holder: str, result: str, inline: bool) -> Ex:
         # the task in the slot `holder` (owned): wait until it is done, then take its result, or raise its error. When only this
@@ -9766,8 +10132,11 @@ class Gen:
             self.check_unread()
         h = self.tmp('task')
         self.emit(f'{h} = load ptr, ptr {holder}')
-        st = self.tmp('status')
-        self.emit(st + ' = load i64, ptr ' + self.frame_field(h, 2, 'u64'))
+        held = h
+        if self.mod.threaded:
+            h = self.tmp('local.task')
+            self.emit(f'{h} = call ptr @tomato_task_local(ptr {held})')
+        st = self.read_task_status(h)
         done = self.tmp('isdone')
         self.emit(f'{done} = icmp ne i64 {st}, 0')
         self.cond_br(done, take, wait)
@@ -9775,7 +10144,7 @@ class Gen:
         if not inline:
             self.cycle_check(h)
         self.emit(f'call void @tomato_task_wait(ptr {h}, ptr %frame)')
-        self.suspend_here(not inline)
+        self.suspend_task_wait(not inline)
         self.br(chk)
         self.place(take)
         failed = self.tmp('failed')
@@ -9784,7 +10153,7 @@ class Gen:
         self.place(bad)
         self.emit(f'call void @tomato.task.raise(ptr {h})')
         self.emit(f'store ptr null, ptr {holder}')       # first: the release can start a collection, which follows the slot
-        self.emit(f'call void @tomato_release(ptr {h})')
+        self.emit(f'call void @tomato_release(ptr {held})')
         self.br(self.unwind_target())
         self.place(good)
         out = ex('', '')
@@ -9797,7 +10166,7 @@ class Gen:
             out = ex(r, result)
             self.retain(out)
         self.emit(f'store ptr null, ptr {holder}')       # first: the release can start a collection, which follows the slot
-        self.emit(f'call void @tomato_release(ptr {h})')
+        self.emit(f'call void @tomato_release(ptr {held})')
         return out
 
     def await_expr(self, n: Node) -> Ex:
@@ -9817,6 +10186,10 @@ class Gen:
                 return self.await_fd(val_nodes(inner.fields[1]), n.line)
             if name == '_park' and name not in self.slots and self.mod.resolve(name) == '':
                 return self.await_park(val_nodes(inner.fields[1]), n.line)
+            if name == '_permit_wait' and (self.std_sem_body() or self.std_lock_body() or self.std_queue_body()):
+                return self.await_event(val_nodes(inner.fields[1]), n.line, True)
+            if name == '_event_wait' and self.std_event_body():
+                return self.await_event(val_nodes(inner.fields[1]), n.line)
         # an error waiting for this task (D58a) is raised before the call is made: raised later it would throw away what the call
         # did, or leave it running with nobody to wait for it
         self.check_unread()
@@ -9905,15 +10278,14 @@ class Gen:
         self.check_unread()
         h = self.tmp('task')
         self.emit(f'{h} = load ptr, ptr {holder}')
-        st = self.tmp('status')
-        self.emit(st + ' = load i64, ptr ' + self.frame_field(h, 2, 'u64'))
+        st = self.read_task_status(h)
         done = self.tmp('isdone')
         self.emit(f'{done} = icmp ne i64 {st}, 0')
         self.cond_br(done, end, wait)
         self.place(wait)
         self.cycle_check(h)
         self.emit(f'call void @tomato_task_wait(ptr {h}, ptr %frame)')
-        self.suspend_here()
+        self.suspend_task_wait()
         self.br(chk)
         self.place(end)
         self.emit(f'store ptr null, ptr {holder}')       # first: the release can start a collection, which follows the slot
@@ -9954,6 +10326,184 @@ class Gen:
         self.emit(f'{w} = zext i32 {r} to i64')
         self.release(t)
         return ex(w, 'bool')
+
+    def std_event_body(self) -> bool:
+        return self.owner == 'asyncio.Event' and self.mod.cur == 'asyncio' and 'asyncio' in self.mod.std_used and self.mod.native_event_layout()
+
+    def std_queue_body(self) -> bool:
+        return self.mod.cur == 'asyncio' and self.mod.native_queue_layout(self.owner) and self.mod.native_event_layout()
+
+    def std_sem_body(self) -> bool:
+        return self.owner == 'asyncio.Semaphore' and self.mod.cur == 'asyncio' and 'asyncio' in self.mod.std_used and self.mod.native_sem_layout() and self.mod.native_event_layout()
+
+    def std_lock_body(self) -> bool:
+        return self.owner == 'asyncio.Lock' and self.mod.cur == 'asyncio' and 'asyncio' in self.mod.std_used and self.mod.native_lock_layout() and self.mod.native_sem_layout() and self.mod.native_event_layout()
+
+    def socket_enter(self, receiver: str) -> str:
+        self.mod.declare('declare ptr @tomato_socket_enter(ptr)')
+        self.mod.declare('declare void @tomato_socket_leave(ptr)')
+        guard = self.tmp('socketguard')
+        self.emit(f'{guard} = call ptr @tomato_socket_enter(ptr {receiver})')
+        return guard
+
+    def queue_call(self, name: str, args: list[Node], line: int) -> Ex:
+        item = self.mod.class_args(self.mod.find_class(self.owner, line))[0]
+        types = ['@' + self.owner]
+        if name not in ['_queue_size', '_queue_full']:
+            types.append('@asyncio.Event')
+        if name in ['_queue_join', '_queue_cancel']:
+            types.append('bool')
+        if name == '_queue_put':
+            types.append(item)
+        if len(types) != len(args):
+            raise CompileError('wrong argument count for an internal queue operation', line)
+        sig: list[str] = []
+        operands: list[str] = []
+        values: list[Ex] = []
+        transfer = name in ['_queue_get', '_queue_put']
+        storage = ''
+        lt = f'list[{item}]'
+        if transfer:
+            storage = self.tmp('queueitem')
+            self.allocas.append(f'  {storage} = alloca i64')
+        for i in range(len(args)):
+            value = self.want(self.expr(args[i]), types[i], line, 'the queue argument')
+            if name == '_queue_put' and i == 2:
+                self.emit(f'store i64 0, ptr {storage}')
+                self.store_item(lt, self.owned(value), storage)
+            else:
+                values.append(value)
+                sig.append(llvm_type(types[i]))
+                operands.append(llvm_type(types[i]) + ' ' + value.reg)
+        if transfer:
+            sig.extend(['ptr', 'i64'])
+            operands.extend(['ptr ' + storage, f'i64 {item_width(lt)}'])
+            if name == '_queue_put':
+                sig.append('i32')
+                operands.append('i32 1' if is_rc(item) else 'i32 0')
+        ret = 'i64' if name == '_queue_size' else ('i32' if name in ['_queue_join', '_queue_full'] else 'void')
+        symbol = '@tomato' + name
+        self.mod.declare(f'declare {ret} {symbol}({", ".join(sig)})')
+        call = f'call {ret} {symbol}({", ".join(operands)})'
+        result = self.tmp('queueop')
+        self.emit(call if ret == 'void' else result + ' = ' + call)
+        for value in values:
+            self.release(value)
+        if name == '_queue_get':
+            return ret_ex(self.load_item(lt, storage, 'item'), item)
+        if ret == 'i64':
+            return exf(result, 'int')
+        if ret == 'i32':
+            bit = self.tmp('ready')
+            self.emit(f'{bit} = zext i32 {result} to i64')
+            return ex(bit, 'bool')
+        return ex('', '')
+
+    def sync_call(self, name: str, args: list[Node], line: int) -> Ex:
+        types = ['@asyncio.Lock' if name.startswith('_lock_') else '@asyncio.Semaphore']
+        if name in ['_sem_join', '_sem_cancel', '_lock_join']:
+            types.append('@asyncio.Event')
+        if name in ['_sem_limit', '_lock_try', '_lock_site', '_lock_join', '_lock_claim']:
+            types.append('int')
+        if len(args) != len(types):
+            raise CompileError('wrong argument count for an internal synchronization operation', line)
+        sig: list[str] = []
+        operands: list[str] = []
+        values: list[Ex] = []
+        for i in range(len(args)):
+            value = self.want(self.expr(args[i]), types[i], line, 'the synchronization argument')
+            values.append(value)
+            sig.append(llvm_type(types[i]))
+            operands.append(llvm_type(types[i]) + ' ' + value.reg)
+        if name == '_lock_exact':
+            sig.append('i64')
+            operands.append(f'i64 {self.mod.code_of("@asyncio.Lock")}')
+        ret = 'void'
+        if name in ['_sem_locked', '_sem_try', '_sem_join', '_sem_release', '_lock_exact', '_lock_try', '_lock_join']:
+            ret = 'i32'
+        elif name in ['_lock_waiting', '_lock_release']:
+            ret = 'i64'
+        symbol = '@tomato' + name
+        self.mod.declare(f'declare {ret} {symbol}({", ".join(sig)})')
+        call = f'call {ret} {symbol}({", ".join(operands)})'
+        result = self.tmp('permit')
+        self.emit(call if ret == 'void' else result + ' = ' + call)
+        for value in values:
+            self.release(value)
+        if ret == 'void':
+            return ex('', '')
+        if ret == 'i64':
+            return exf(result, 'int')
+        bit = self.tmp('flag')
+        self.emit(f'{bit} = zext i32 {result} to i64')
+        return ex(bit, 'bool')
+
+    def event_arg(self, args: list[Node], line: int) -> Ex:
+        if len(args) != 1:
+            raise CompileError('an internal Event operation takes one Event', line)
+        return self.want(self.expr(args[0]), '@asyncio.Event', line, 'the event')
+
+    def event_call(self, name: str, args: list[Node], line: int) -> Ex:
+        event = self.event_arg(args, line)
+        if name == '_event_is_set':
+            self.mod.declare('declare i32 @tomato_event_is_set(ptr)')
+            bit = self.tmp('eventbit')
+            value = self.tmp('eventflag')
+            self.emit(f'{bit} = call i32 @tomato_event_is_set(ptr {event.reg})')
+            self.emit(f'{value} = zext i32 {bit} to i64')
+            self.release(event)
+            return ex(value, 'bool')
+        self.mod.declare('declare void @tomato_event_update(ptr, i32)')
+        flag = '1' if name == '_event_set' else '0'
+        self.emit(f'call void @tomato_event_update(ptr {event.reg}, i32 {flag})')
+        self.release(event)
+        return ex('', '')
+
+    def await_event(self, args: list[Node], line: int, permit: bool = False) -> Ex:
+        # Keep the receiver live across suspension. A cancelled single-worker
+        # waiter removes itself from the event before the cancellation is raised.
+        self.check_unread()
+        lock_wait = permit and self.std_lock_body()
+        if lock_wait and len(args) != 3:
+            raise CompileError('an internal lock wait takes a signal, holder cell and call site', line)
+        event = self.event_arg(args[:1] if lock_wait else args, line)
+        holder = self.hidden_rc_slot('event.wait')
+        self.store_owned(holder, event)
+        wait_op = '@tomato_permit_wait' if permit else '@tomato_event_wait'
+        extra = ''
+        sig = 'ptr, ptr'
+        lock_args: list[Ex] = []
+        if lock_wait:
+            cell = self.want(self.expr(args[1]), 'list[int]', line, 'the holder cell')
+            site = self.want(self.expr(args[2]), 'int', line, 'the acquire site')
+            lock_args = [cell, site]
+            wait_op = '@tomato_lock_signal_wait'
+            extra = f', ptr {cell.reg}, i64 {site.reg}'
+            sig += ', ptr, i64'
+        self.mod.declare(f'declare i32 {wait_op}({sig})')
+        self.mod.declare('declare void @tomato_event_leave(ptr, ptr)')
+        registered = self.tmp('registered')
+        pending = self.tmp('pending')
+        wait = self.label('eventwait')
+        end = self.label('eventdone')
+        self.emit(f'{registered} = call i32 {wait_op}(ptr %frame, ptr {event.reg}{extra})')
+        for value in lock_args:
+            self.release(value)
+        self.emit(f'{pending} = icmp ne i32 {registered}, 0')
+        self.cond_br(pending, wait, end)
+        self.place(wait)
+        self.suspend_here(False)
+        again = self.tmp('event')
+        self.emit(f'{again} = load ptr, ptr {holder}')
+        self.emit(f'call void @tomato_event_leave(ptr %frame, ptr {again})')
+        self.check_cancel()
+        self.br(end)
+        self.place(end)
+        done = self.tmp('event')
+        self.emit(f'{done} = load ptr, ptr {holder}')
+        self.emit(f'store ptr null, ptr {holder}')
+        self.emit(f'call void @tomato_release(ptr {done})')
+        return ex('', '')
 
     def await_fd(self, args: list[Node], line: int) -> Ex:
         # await _fd_wait(fd, mode): std/socket waits until a descriptor can be read (mode 1) or written (mode 2)
@@ -10002,10 +10552,24 @@ class Gen:
         if not is_task(t.ty) or not self.fresh_frame or t.reg != self.fresh_reg:
             raise CompileError("'start' needs a call of an async function, such as start work()", n.line)
         self.fresh_frame = False
-        self.launch(t)
+        self.launch(t, n.line)
         return t
 
-    def launch(self, t: Ex):
+    def launch(self, t: Ex, line: int):
+        # An indirect start can construct the same frame as a direct one. Keep
+        # that call site's placement decision on this particular handle.
+        if (self.mod.check_workers and self.fresh_target != '') or self.mod.explain_islands:
+            site = WorkerStart()
+            if self.mod.explain_islands:
+                site.location = f'{source_path(self.mod, self.mod.cur)}:{line}'
+                site.reason = self.fresh_reason
+            site.target = self.fresh_target
+            site.arguments = self.fresh_callbacks
+            index = len(self.mod.worker_starts)
+            self.mod.worker_starts.append(site)
+            if self.mod.threaded:
+                self.mod.declare('declare void @tomato_task_direct_start(ptr)')
+                self.emit(f'; worker start {index} {t.reg}')
         # the task t starts running when this one next waits
         self.emit('call void @tomato_retain(ptr %frame)')          # the starter gets the error if the task fails unread
         who = self.tmp('starter')
@@ -10021,12 +10585,14 @@ class Gen:
         if is_class(t.ty):
             it = self.mod.find_op(t.ty[1:], 'iter')
             if it is not None and it.is_async:        # an object whose @iter is async: its task is made and started here
+                if is_user_module(self.mod, self.mod.cur):
+                    self.mod.implicit_starts.append(unstable_use(self.mod.cur, s.line, 'async for', 'start'))
                 self.async_ok = True
                 self.fresh_frame = False
                 t = self.call_function(it, self.method_symbol(t, it), t, [], s.line)
                 self.async_ok = False
                 self.fresh_frame = False
-                self.launch(t)
+                self.launch(t, s.line)
         if not is_task(t.ty) or task_status(t.ty) == '':
             raise CompileError(f'async for needs a task that yields statuses, but this is {shown(t.ty)}\nthe async function must say what it yields: async def work() -> int yields str:', s.line)
         elem = task_status(t.ty)
@@ -10043,42 +10609,57 @@ class Gen:
         self.check_unread()
         h = self.tmp('task')
         self.emit(f'{h} = load ptr, ptr {holder}')
-        q = self.tmp('queue')
-        self.emit(q + ' = load ptr, ptr ' + self.frame_field(h, 11, 'str'))
-        curp = self.frame_field(h, 6, 'u64')
-        cur = self.tmp('read')
-        self.emit(f'{cur} = load i64, ptr {curp}')
-        lenp = self.tmp('lenp')
-        self.emit(f'{lenp} = getelementptr {{ i64, i64, i64, i64, ptr }}, ptr {q}, i32 0, i32 2')
-        ln = self.tmp('len')
-        self.emit(f'{ln} = load i64, ptr {lenp}')
-        more = self.tmp('more')
-        self.emit(f'{more} = icmp slt i64 {cur}, {ln}')
-        self.cond_br(more, have, nomore)
-        self.place(have)
-        addr = self.list_slot(ex(q, 'list[' + elem + ']'), ex(cur, 'int'))
-        item = self.load_item('list[' + elem + ']', addr, 'status')
-        e = ex(item, elem)
-        self.retain(e)
-        self.store_owned(var, e)
-        nxt = self.tmp('next')
-        self.emit(f'{nxt} = add i64 {cur}, 1')
-        self.emit(f'store i64 {nxt}, ptr {curp}')
+        available = ''
+        if self.mod.threaded:
+            slot = self.tmp('status.slot')
+            self.allocas.append(f'  {slot} = alloca i64')
+            available = self.tmp('available')
+            self.emit(f'{available} = call i32 @tomato_task_next_status(ptr {h}, ptr {slot})')
+            more = self.tmp('more')
+            self.emit(f'{more} = icmp sgt i32 {available}, 0')
+            self.cond_br(more, have, nomore)
+            self.place(have)
+            self.store_owned(var, exf(self.load_item('list[' + elem + ']', slot, 'status'), elem))
+        else:
+            q = self.tmp('queue')
+            self.emit(q + ' = load ptr, ptr ' + self.frame_field(h, 11, 'str'))
+            curp = self.frame_field(h, 6, 'u64')
+            cur = self.tmp('read')
+            self.emit(f'{cur} = load i64, ptr {curp}')
+            lenp = self.tmp('lenp')
+            self.emit(f'{lenp} = getelementptr {{ i64, i64, i64, i64, ptr }}, ptr {q}, i32 0, i32 2')
+            ln = self.tmp('len')
+            self.emit(f'{ln} = load i64, ptr {lenp}')
+            more = self.tmp('more')
+            self.emit(f'{more} = icmp slt i64 {cur}, {ln}')
+            self.cond_br(more, have, nomore)
+            self.place(have)
+            addr = self.list_slot(ex(q, 'list[' + elem + ']'), ex(cur, 'int'))
+            item = self.load_item('list[' + elem + ']', addr, 'status')
+            e = ex(item, elem)
+            self.retain(e)
+            self.store_owned(var, e)
+            nxt = self.tmp('next')
+            self.emit(f'{nxt} = add i64 {cur}, 1')
+            self.emit(f'store i64 {nxt}, ptr {curp}')
         self.push_loop(end, head)
         self.block(val_nodes(s.fields[2]))
         self.loop_depth -= 1
         if not self.terminated:
             self.br(head)
         self.place(nomore)
-        st = self.tmp('status')
-        self.emit(st + ' = load i64, ptr ' + self.frame_field(h, 2, 'u64'))
         fin = self.tmp('isdone')
-        self.emit(f'{fin} = icmp ne i64 {st}, 0')
+        if self.mod.threaded:
+            self.emit(f'{fin} = icmp slt i32 {available}, 0')
+        else:
+            st = self.read_task_status(h)
+            self.emit(f'{fin} = icmp ne i64 {st}, 0')
         self.cond_br(fin, end, wait)
         self.place(wait)
         self.cycle_check(h)
-        self.emit(f'call void @tomato_task_wait(ptr {h}, ptr %frame)')
-        self.suspend_here()
+        waiter = 'tomato_task_wait_status' if self.mod.threaded else 'tomato_task_wait'
+        self.emit(f'call void @{waiter}(ptr {h}, ptr %frame)')
+        self.suspend_task_wait()
         self.br(head)
         self.place(end)
         o = self.tmp('drop')
@@ -10097,8 +10678,11 @@ class Gen:
         q = self.tmp('queue')
         self.emit(q + ' = load ptr, ptr ' + self.frame_field('%frame', 11, 'str'))
         self.push_item(q, 'list[' + v.ty + ']', v)
-        self.emit('call void @tomato_wake_waiters(ptr %frame)')
-        self.emit('call void @tomato_q_push(ptr %frame)')
+        if self.mod.threaded:
+            self.emit(f'call void @tomato_task_yield(ptr %frame, i64 {item_width("list[" + v.ty + "]")})')
+        else:
+            self.emit('call void @tomato_wake_waiters(ptr %frame)')
+            self.emit('call void @tomato_q_push(ptr %frame)')
         self.suspend_here()
 
     # An await can stop the function, and everything it was in the middle of computing would be lost, so every await is
@@ -11380,7 +11964,7 @@ class Gen:
             self.emit(f'store i32 {self.line_word(s.line)}, ptr @tomato_exc_line')
             self.trace(True)
             self.emit('store i32 0, ptr @tomato_exc_rt')
-            self.emit('store i32 1, ptr @tomato_exc_seen')
+            self.emit(self.mod.mark_error_seen())
             self.br(self.unwind_target())
         elif k == 'Try':
             self.try_stmt(s)
@@ -11396,6 +11980,7 @@ class Gen:
             if self.loop_depth == 0:
                 raise CompileError("'break' can only be used inside a loop", s.line)
             self.run_finallies(self.tries_in_loop())
+            self.loop_exits[self.breaks[self.loop_depth - 1]] = True
             self.br(self.breaks[self.loop_depth - 1])
         elif k == 'Continue':
             if self.loop_depth == 0:
@@ -11439,7 +12024,7 @@ class Gen:
         st = self.tmp('againstate')
         self.emit(f'{st} = load ptr, ptr {kept[1]}')
         self.emit(f'call void @tomato_catch_restore(ptr {st}, ptr @tomato_exc_line, ptr @tomato_exc_rt)')
-        self.emit('store i32 1, ptr @tomato_exc_seen')
+        self.emit(self.mod.mark_error_seen())
         self.br(self.unwind_target())
 
     def tries_in_loop(self) -> int:
@@ -11499,7 +12084,9 @@ class Gen:
         end_l = self.label('tryend')
         self.push_try(info)
         self.block(val_nodes(s.fields[0]))
-        if not self.terminated:
+        body_continues = not self.terminated
+        handler_continues = False
+        if body_continues:
             self.br(else_l)
         # an error raised in the body arrives here with the pending error set
         self.place(info.catch_l)
@@ -11544,12 +12131,14 @@ class Gen:
             if h.items[1].tag == 's' and h.items[1].text not in self.retired_catch:
                 self.retired_catch.append(h.items[1].text)
             if not self.terminated:
+                handler_continues = True
                 self.br(handled_l)
             self.place(nxt)
         self.br(info.prop_l)                                          # no clause matched: keep propagating
         self.place(else_l)
         if s.fields[2].tag == 'l':
             self.block(val_nodes(s.fields[2]))
+        normal_exit = handler_continues or (body_continues and not self.terminated)
         if not self.terminated:
             self.br(handled_l)
         # every normal way out of the statement runs the finally block once
@@ -11557,6 +12146,7 @@ class Gen:
         self.try_depth -= 1
         if info.has_final:
             self.block(info.final)
+        normal_exit = normal_exit and not self.terminated
         if not self.terminated:
             self.br(end_l)
         # an error is leaving the statement: park it while the finally block runs, then keep propagating
@@ -11574,6 +12164,11 @@ class Gen:
             self.emit(f'store ptr {back}, ptr @tomato_exc')
         self.br(self.unwind_target())
         self.place(end_l)
+        # A syntactic join still exists when every arm returns or propagates.
+        # Keep that block terminated so end_body cannot emit a spurious trap.
+        if not normal_exit:
+            self.emit('unreachable')
+            self.terminated = True
 
     def with_resource(self, n: Node) -> Ex:
         if n.fields[1].flag:
@@ -12984,8 +13579,12 @@ class Gen:
         self.nest_head(s)
         if track:
             self.facts = self.small_facts(self.live_facts(lf.head))
-        cond = self.truth(self.expr(val_node(s.fields[0])), s.line)
-        self.cond_br(cond, body, end)
+        condition = val_node(s.fields[0])
+        unconditional = condition.kind == 'BoolLit' and condition.fields[0].flag
+        if unconditional:
+            self.br(body)
+        else:
+            self.cond_br(self.truth(self.expr(condition), s.line), body, end)
         self.place(body)
         if track:
             self.facts = self.live_facts(self.refine(lf.head, val_node(s.fields[0]), True))
@@ -13001,6 +13600,9 @@ class Gen:
             self.br(head)
         self.place(end)
         self.drop_lists(kept)
+        if unconditional and end not in self.loop_exits:
+            self.emit('unreachable')
+            self.terminated = True
         if track:
             self.facts = self.live_facts(lf.post)
 
@@ -13879,6 +14481,10 @@ def finish_function(g: Gen, symbol: str, sig: list[str], ret: str):
     # the epilogue releases every slot that owns a heap value, then returns the stored result
     b = Body()
     b.symbol = symbol
+    g.check_closure_slots()
+    b.callbacks = g.callbacks
+    b.virtual_methods = g.virtual_methods
+    b.foreign_call = g.foreign_call
     b.epilogue = len(g.lines)
     g.place('epilogue')
     if g.mod.repl_line > 0 and symbol == '@tomato.' + g.mod.repl_entry:
@@ -13908,6 +14514,13 @@ def finish_function(g: Gen, symbol: str, sig: list[str], ret: str):
         text += f'  %retval = alloca {llvm_ret}\n  store {llvm_ret} {zero_of(ret)}, ptr %retval\n'
     if len(g.allocas) > 0:
         text += '\n'.join(g.allocas) + '\n'
+    if g.mod.threaded and symbol.startswith('@tomato.m.') and g.mod.guarded_receiver(g.owner):
+        g.mod.declare('declare ptr @tomato_socket_enter(ptr)')
+        g.mod.declare('declare void @tomato_socket_leave(ptr)')
+        text += '  %socket.turn = call ptr @tomato_socket_enter(ptr %arg.self)\n'
+        for i, inst in enumerate(g.lines):
+            if inst.startswith('  ret '):
+                g.lines[i] = '  call void @tomato_socket_leave(ptr %socket.turn)\n' + inst
     b.head = text
     b.lines = g.lines
     for k, line in enumerate(g.lines):
@@ -14264,6 +14877,164 @@ def end_body(g: Gen, f: Node, info: FuncInfo):
     g.emit('unreachable')
     g.terminated = True
 
+# A capture graph can contain many aliases of the same closure. Visit each
+# source once, including its concrete code target. Only the root of this start
+# can assume its callback parameters have been checked.
+def closure_dependencies(source: ClosureSource, root: str, todo: list[str]) -> bool:
+    work = [source]
+    seen: list[ClosureSource] = []
+    ok = True
+    while len(work) > 0:
+        current = work.pop()
+        if current.visited:
+            continue
+        if not current.known or (current.parameter_of != '' and current.parameter_of != root):
+            ok = False
+            break
+        current.visited = True
+        seen.append(current)
+        if current.target != '':
+            todo.append(current.target)
+        work.extend(current.captures)
+    for item in seen:
+        item.visited = False
+    return ok
+
+# Placement follows lowered calls, including implicit constructors, operator
+# calls and specializations. Only a proven function value admits an indirect
+# call. Foreign calls and unknown process state pin the start.
+def worker_dependencies(mod: Mod, b: Body, root: str, bodies: dict[str, Body], allowed: dict[str, bool], todo: list[str], constants: list[str]) -> str:
+    if b.foreign_call:
+        return 'the function calls foreign code'
+    for raw in b.lines:
+        if '@' not in raw and 'call ' not in raw:
+            continue
+        for line in raw.split('\n'):
+            comment = line.find(';')
+            if comment >= 0:
+                line = line[:comment]
+            call = line.find('call ')
+            if call >= 0:
+                paren = line.find('(', call)
+                at = line.find('@', call)
+                if at < 0 or paren < at or ' ' in line[at:paren]:
+                    callee = line[call:paren].split(' ')[-1]
+                    if callee in b.virtual_methods:
+                        receiver, method = b.virtual_methods[callee]
+                        # Resolve against the final class set, including late generic
+                        # specializations. The direct start itself still needs a known constructor.
+                        found = False
+                        for c in mod.classes:
+                            if mod.subclass('@' + c.name, receiver):
+                                target = mod.lookup_method(c.name, method)
+                                if target is None or target.is_async or target.is_gen:
+                                    return 'the virtual method has no synchronous placement proof'
+                                symbol = function_symbol(mod, target)
+                                if symbol not in todo:
+                                    todo.append(symbol)
+                                found = True
+                        if not found:
+                            return 'the virtual method target is unknown'
+                    elif callee not in b.callbacks or not closure_dependencies(b.callbacks[callee], root, todo):
+                        return 'the call target or its captures are unknown'
+            at = line.find('@')
+            while at >= 0:
+                end = at + 1
+                while end < len(line) and (line[end].isalnum() or line[end] in '._$-'):
+                    end += 1
+                name = line[at:end]
+                if name.startswith('@llvm.') and '.with.overflow.i' in name:
+                    width = name.rfind('.i')
+                    if name[width + 2:].isdigit():
+                        name = name[:width]
+                if name in bodies:
+                    todo.append(name)
+                elif name in allowed:
+                    if not allowed[name]:
+                        # Constant storage is written by entry setup and owned
+                        # until all workers join. Workers may only load it.
+                        if ' = load ' not in line or not line.endswith(', ptr ' + name):
+                            return 'the function accesses global storage beyond an immutable read'
+                        if name not in constants:
+                            constants.append(name)
+                elif not name.startswith('@.str.') and not name.startswith('@.bytes.'):
+                    return f'the operation {name[1:]} has no independent placement proof'
+                at = line.find('@', end)
+    return ''
+
+def qualify_worker_starts(mod: Mod):
+    if not mod.check_workers or len(mod.worker_starts) == 0:
+        return
+    bodies: dict[str, Body] = {}
+    for b in mod.bodies:
+        bodies[b.symbol] = b
+    # A known async constructor stores its own resume address. Following that
+    # body proves the inline step as well as the caller that invoked it.
+    for key in mod.worker_resumes:
+        resume = mod.worker_resumes[key]
+        # Inline calls do not pass a start-site proof for their callbacks.
+        if key not in mod.callback_frames:
+            bodies[key] = resume
+    # Runtime operations below act on owned operands, immutable data, worker
+    # diagnostics or the allocator. FFI declarations always remain a boundary.
+    runtime = 'alloc retain release release_flat is_subclass error_is_snapshot task_cancelled trace trace_clear catch_save catch_restore index_message limit_message'
+    runtime += ' list_new list_push list_concat list_repeat str_index str_slice str_cmp str_concat str_cat str_len str_char_eq'
+    runtime += ' int_parse int_dup int_free int_raw int_raw_c int_low64 int_in_range int_from_i64 int_from_u64 int_sign int_cmp int_cmp_c int_bitop int_not'
+    runtime += ' int_floordivp2_c int_modp2_c bf_dup bf_free bf_literal bf_fits_f64 bf_is_boxed bf_from_f64 bf_from_int bf_to_f64 bf_cmp bf_cmp_int bf_add bf_sub bf_mul bf_div bf_mod bf_floordiv bf_nonfinite'
+    # A private island runs local starts through its own ready queue.
+    runtime += ' sleep_wait fd_wait pending_pop task_inline task_wait task_status task_cycle task_wait_rejected task_cancel task_wait_status task_next_status task_yield wake_waiters q_push task_number task_local'
+    runtime += ' event_is_set event_update event_wait event_leave permit_wait sem_limit sem_locked sem_try sem_join sem_cancel sem_claim sem_release'
+    runtime += ' queue_limit queue_set_limit queue_size queue_full queue_join queue_cancel queue_put queue_get'
+    runtime += ' lock_exact lock_try lock_site lock_join lock_claim lock_release lock_waiting lock_signal_wait'
+    runtime += ' socket_enter socket_leave socket_publish sock_lookup_start sock_lookup_fd sock_lookup_result sock_lookup_free sock_resolve_free sock_addr_count'
+    runtime += ' sock_err_kind sock_err_text sock_open sock_connected sock_bind sock_udp_bind sock_accept sock_peer_host sock_peer_port sock_port'
+    runtime += ' sock_send sock_text_size sock_send_text sock_recv sock_close sock_udp_send sock_udp_recv sock_udp_host sock_udp_port'
+    runtime += ' sql_statement sql_submit sql_release sql_code sql_preparing sql_error sql_result sql_cleanup sql_transaction'
+    runtime += ' bytes_search bytes_decode_problem bytes_decode bytes_slice3 str_lower str_replace'
+    runtime += ' box_str list_remove_at list_extend list_reverse bytes_into_list bytes_list_problem bytes_of_list range_cut range_late int_pow'
+    runtime += ' bf_math1 bf_neg bf_str bf_text bf_to_int str_byte str_chr str_contains str_nbytes str_startswith'
+    allowed: dict[str, bool] = {'@tomato.sched.step': True, '@tomato.task.raise': True, '@tomato_vtables': True}
+    for fn in runtime.split(' '):
+        allowed['@tomato_' + fn] = True
+    for op in ['add', 'sub', 'mul', 'floordiv', 'mod', 'shl', 'shr']:
+        for suffix in ['', '_c', '_slow']:
+            allowed['@tomato_int_' + op + suffix] = True
+    for name in ['@llvm.assume', '@tomato_exc', '@tomato_exc_line', '@tomato_exc_rt', '@tomato_exc_seen']:
+        allowed[name] = True
+    for op in ['sadd', 'ssub', 'smul', 'uadd', 'usub', 'umul']:
+        allowed[f'@llvm.{op}.with.overflow'] = True
+    for entry in mod.fn_statics:
+        allowed[entry.split(' ')[0]] = True
+    for key in mod.cstored:
+        if const_immutable(mod.ctypes[key]):
+            allowed[const_global(key)] = False    # only an exact load of this global
+    for site in mod.worker_starts:
+        key = site.target
+        if key not in mod.worker_candidates:
+            if key in mod.worker_pinned:
+                site.reason = mod.worker_pinned[key]
+            continue
+        root = mod.worker_resumes[key]
+        todo: list[str] = []
+        constants: list[str] = []
+        reason = worker_dependencies(mod, root, key, bodies, allowed, todo, constants)
+        for argument in site.arguments:
+            if not closure_dependencies(argument, '', todo):
+                reason = 'the callback target or a captured value cannot cross islands'
+        seen: dict[str, bool] = {}
+        while len(todo) > 0 and reason == '':
+            name = todo.pop()
+            if name not in seen:
+                seen[name] = True
+                reason = worker_dependencies(mod, bodies[name], '', bodies, allowed, todo, constants) if name in bodies else 'the callback implementation is unknown'
+        site.reason = reason
+        site.eligible = reason == ''
+        if site.eligible:
+            if key not in mod.started_functions:
+                mod.started_functions.append(key)
+            for global_name in constants:
+                mod.worker_constants[global_name] = True
+
 def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     # an async function becomes a frame (its variables on the heap), a constructor that makes the frame from the arguments,
     # and a resume function that runs the body from where it last stopped
@@ -14291,7 +15062,11 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     types = param_types(f, info)
     sig: list[str] = []
     for k, name in enumerate(names):
-        g.slot(name, types[k], f.line)
+        parameter_slot = g.slot(name, types[k], f.line)
+        if mod.check_workers and is_fn(types[k]):
+            source = ClosureSource()
+            source.parameter_of = async_symbol(mod, info)
+            g.closure_slot(parameter_slot, source, '')
         sig.append(f'{llvm_type(types[k])} %arg.{name}')
     g.line = f.line
     g.check_cancel()                  # cancelled before it ever ran
@@ -14300,6 +15075,7 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     else:
         g.block(val_nodes(f.fields[3]))
     end_body(g, f, info)
+    g.check_closure_slots()
     # the frame's type: the fixed fields, then one per variable
     result_ty = info.ret if info.ret != '' else 'u64'
     queue_ty = f'list[{info.yields}]' if info.yields != '' else 'File'
@@ -14309,7 +15085,40 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     fr.module = info.module
     fr.is_frame = True
     fr.done = True
-    frame_types = ['u64'] * 9 + ['str', '@Error', queue_ty, result_ty] + g.frame_types
+    if mod.check_workers:
+        transferable = (info.yields == '' or mod.sendable_value(info.yields)) and (info.ret == '' or mod.sendable_value(info.ret))
+        # The start site checks the receiver at its static type. An inherited
+        # method can also run on a frozen subclass of its declaring class.
+        constructor = async_symbol(mod, info)
+        if mod.explain_islands and not transferable:
+            if info.ret != '' and not mod.sendable_value(info.ret):
+                mod.worker_pinned[constructor] = f'the result has island-local type {shown(info.ret)}'
+            else:
+                mod.worker_pinned[constructor] = f'the yielded status has island-local type {shown(info.yields)}'
+        for k, ty in enumerate(info.ptypes):
+            if is_fn(ty) and not is_optional(ty):
+                if constructor not in mod.callback_frames:
+                    mod.callback_frames.append(constructor)
+            elif not mod.sendable_value(ty):
+                if mod.explain_islands and transferable:
+                    mod.worker_pinned[constructor] = f"argument '{info.pnames[k]}' has island-local type {shown(ty)}"
+                transferable = False
+        # The enclosing island may start a local child with mutable arguments.
+        # Follow that child's effects even when its frame cannot cross.
+        resume = Body()
+        resume.symbol = constructor + '.resume'
+        resume.lines = g.lines
+        resume.foreign_call = g.foreign_call
+        resume.callbacks = g.callbacks
+        resume.virtual_methods = g.virtual_methods
+        mod.worker_resumes[constructor] = resume
+        if transferable:
+            mod.worker_candidates[constructor] = code
+            mod.worker_results[constructor] = result_ty
+    frame_types = ['u64'] * 9 + ['str', '@Error', queue_ty]
+    if mod.threaded:
+        frame_types += ['u64', 'str', 'u64']      # task flags, retained failure trace, owner-only export link
+    frame_types += [result_ty] + g.frame_types
     for ft in frame_types:
         slot = FieldInfo()
         slot.name = 'f'
@@ -14328,8 +15137,19 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     text = f'define void {sym}.resume(ptr %frame) {{\nentry:\n'
     if info.ret != '':
         # in the frame, not on the stack: a finally that runs after the return can wait, and the value must still be there
-        text += f'  %retval = getelementptr {cls}, ptr %frame, i32 0, i32 14\n'
+        text += f'  %retval = getelementptr {cls}, ptr %frame, i32 0, i32 {mod.frame_result_index()}\n'
     text += '\n'.join(g.allocas) + '\n'
+    unlock = ''
+    # Connection query/execute decode and bind caller-owned rows. Only the
+    # lease's synchronous submit and close methods arbitrate the native handle.
+    if mod.threaded and info.owner != 'sqlite3.Connection' and mod.guarded_receiver(info.owner):
+        # Hold the receiver only for this resume, including an immediate inline
+        # call on self. Every suspension returns through the common exit below.
+        mod.declare('declare ptr @tomato_socket_enter(ptr)')
+        mod.declare('declare void @tomato_socket_leave(ptr)')
+        text += f'  %receiver.addr = getelementptr {cls}, ptr %frame, i32 0, i32 {mod.frame_result_index() + 1}\n'
+        text += '  %receiver = load ptr, ptr %receiver.addr\n  %socket.turn = call ptr @tomato_socket_enter(ptr %receiver)\n'
+        unlock = '  call void @tomato_socket_leave(ptr %socket.turn)\n'
     text += '  %st.v = load i64, ptr %state.p\n  switch i64 %st.v, label %start ['
     for i in range(g.awaits):
         text += f' i64 {str(i + 1)}, label %rs.{str(i + 1)}'
@@ -14352,14 +15172,14 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     text += 'succeeded:\n'
     text += '  call void @tomato_task_drop_starter(ptr %frame)\n'
     text += f'  %s1.p = getelementptr {cls}, ptr %frame, i32 0, i32 4\n  store i64 1, ptr %s1.p\n  br label %wake\n'
-    text += 'wake:\n  call void @tomato_wake_waiters(ptr %frame)\n  ret void\nsuspend:\n  ret void\n}\n'
+    text += 'wake:\n  call void @tomato_wake_waiters(ptr %frame)\n' + unlock + '  ret void\nsuspend:\n' + unlock + '  ret void\n}\n'
     # the constructor
     text += 'define ptr ' + sym + '(' + ', '.join(sig) + ') {\nentry:\n'
     text += f'  %size = ptrtoint ptr getelementptr ({cls}, ptr null, i32 1) to i64\n'
     text += f'  %f = call ptr @tomato_alloc(i64 %size, i64 {code})\n'
     text += f'  %rf = getelementptr {cls}, ptr %f, i32 0, i32 2\n  store ptr {sym}.resume, ptr %rf\n'
     for k, name in enumerate(names):
-        text += f'  %pf{k} = getelementptr {cls}, ptr %f, i32 0, i32 {str(FRAME_FIXED + k + 2)}\n'
+        text += f'  %pf{k} = getelementptr {cls}, ptr %f, i32 0, i32 {str(mod.frame_result_index() + 1 + k)}\n'
         if owns_num(types[k]):
             text += f'  %arg.{name}.own = call i64 @{dup_fn(types[k])}(i64 %arg.{name})\n  store i64 %arg.{name}.own, ptr %pf{k}\n'
         else:
@@ -14372,22 +15192,54 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     text += '  ret ptr %f\n}\n'
     return text
 
+# A start's arguments can name functions compiled later. Resolve the marker
+# after checking their bodies, while the individual start sites are distinct.
+def finish_worker_starts(mod: Mod, body: str) -> str:
+    if '  ; worker start ' not in body:
+        return body
+    lines = body.split('\n')
+    for i, line in enumerate(lines):
+        if line.startswith('  ; worker start '):
+            parts = line.split(' ')
+            if mod.worker_starts[int(parts[-2])].eligible:
+                lines[i] = f'  call void @tomato_task_direct_start(ptr {parts[-1]})'
+            else:
+                lines[i] = '  ; start stays on this island'
+    return '\n'.join(lines)
+
 def scheduler_ir(mod: Mod) -> str:
     # the code that runs tasks: step runs one frame until it stops, run keeps stepping whatever is ready until nothing is left
     t = 'define void @tomato.sched.step(ptr %f) {\n  %p = getelementptr i8, ptr %f, i64 16\n  %fn = load ptr, ptr %p\n  call void %fn(ptr %f)\n  ret void\n}\n'
+    if mod.threaded:
+        t += 'define i1 @tomato.sched.dispatch(ptr %f) {\nentry:\n  %hp = getelementptr i64, ptr %f, i64 1\n  %tag = load i64, ptr %hp\n  %code = trunc i64 %tag to i32\n  switch i32 %code, label %local ['
+        cases = ''
+        for key in mod.started_functions:
+            if key in mod.worker_candidates:
+                code = mod.worker_candidates[key]
+                t += f' i32 {code}, label %frame.{code}'
+                result_type = llvm_type(mod.worker_results[key])
+                cases += f'frame.{code}:\n  %ok.{code} = call i32 @tomato_worker_try(ptr %f, i64 ptrtoint (ptr getelementptr (%class.{code}, ptr null, i32 1) to i64), i64 ptrtoint (ptr getelementptr ({result_type}, ptr null, i32 1) to i64))\n  %sent.{code} = icmp ne i32 %ok.{code}, 0\n  ret i1 %sent.{code}\n'
+        t += ' ]\n' + cases + 'local:\n  ret i1 false\n}\n'
     hdr = '{ i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, ptr, ptr, ptr, i64 }'
-    t += f'define void @tomato.task.raise(ptr %h) {{\n  call void @tomato_task_retrieved(ptr %h)\n  %ep = getelementptr {hdr}, ptr %h, i32 0, i32 12\n  %e = load ptr, ptr %ep\n  call void @tomato_retain(ptr %e)\n  store ptr %e, ptr @tomato_exc\n'
+    restore = '  call void @tomato_worker_trace(ptr %h)\n' if mod.threaded else ''
+    t += f'define void @tomato.task.raise(ptr %h) {{\n{restore}  call void @tomato_task_retrieved(ptr %h)\n  %ep = getelementptr {hdr}, ptr %h, i32 0, i32 12\n  %e = load ptr, ptr %ep\n  call void @tomato_retain(ptr %e)\n  store ptr %e, ptr @tomato_exc\n'
     t += f'  %lp = getelementptr {hdr}, ptr %h, i32 0, i32 6\n  %l = load i64, ptr %lp\n  %l32 = trunc i64 %l to i32\n  store i32 %l32, ptr @tomato_exc_line\n'
-    t += f'  %rp = getelementptr {hdr}, ptr %h, i32 0, i32 7\n  %r = load i64, ptr %rp\n  %r32 = trunc i64 %r to i32\n  store i32 %r32, ptr @tomato_exc_rt\n  store i32 1, ptr @tomato_exc_seen\n  ret void\n}}\n'
+    t += f'  %rp = getelementptr {hdr}, ptr %h, i32 0, i32 7\n  %r = load i64, ptr %rp\n  %r32 = trunc i64 %r to i32\n  store i32 %r32, ptr @tomato_exc_rt\n  {mod.mark_error_seen()}\n  ret void\n}}\n'
     t += f'define void @tomato.sched.run(ptr %main) {{\nentry:\n  call void @tomato_set_mode(i32 {mod.mode})\n  call void @tomato_task_number(ptr %main)\n  call void @tomato_q_push(ptr %main)\n  br label %loop\n'
     t += 'loop:\n  %f = call ptr @tomato_q_pop()\n  %none = icmp eq ptr %f, null\n  br i1 %none, label %idle, label %go\n'
-    t += 'go:\n  call void @tomato.sched.step(ptr %f)\n  call void @tomato_release(ptr %f)\n  br label %loop\n'
+    t += 'go:\n'
+    if mod.threaded:
+        t += '  %sent = call i1 @tomato.sched.dispatch(ptr %f)\n  br i1 %sent, label %loop, label %local\nlocal:\n'
+    t += '  call void @tomato.sched.step(ptr %f)\n  call void @tomato_release(ptr %f)\n  br label %loop\n'
     t += 'idle:\n  %did = call i32 @tomato_sched_idle()\n  %more = icmp ne i32 %did, 0\n  br i1 %more, label %loop, label %done\n'
     t += 'done:\n  call void @tomato_pending_flush()\n  %sp = getelementptr i8, ptr %main, i64 32\n  %st = load i64, ptr %sp\n  %fin = icmp ne i64 %st, 0\n  br i1 %fin, label %finished, label %stuck\n'
     t += 'stuck:\n  call void @tomato_lock_wait_diagnostic()\n  call void @tomato_fail_id(i32 355, ptr ' + mod.intern('every task is waiting for something that can no longer happen') + '.c)\n  unreachable\n'
     t += 'finished:\n  %bad = icmp eq i64 %st, 2\n  br i1 %bad, label %raise, label %out\n'
     t += 'raise:\n  call void @tomato.task.raise(ptr %main)\n  br label %out\nout:\n  call void @tomato_release(ptr %main)\n  ret void\n}\n'
     return t
+
+# Header bit for a frozen object whose synchronous constructor has returned.
+const FROZEN_INSTANCE = 17592186044416   # bit 44
 
 def compile_constructor(c: ClassInfo, mod: Mod):
     # allocate, store the declared field defaults, then run @init
@@ -14409,18 +15261,37 @@ def compile_constructor(c: ClassInfo, mod: Mod):
     g.emit(f'{obj} = call ptr @tomato_alloc(i64 {size}, i64 {code})')
     for k, fld in enumerate(c.fields):
         if fld.default is not None:
+            # Inherited defaults use the names and type arguments at their
+            # declaration (e.g. the private permit storage in asyncio.Lock).
+            if fld.owner != '' and fld.owner != c.name:
+                declaring = mod.find_class(fld.owner, c.line)
+                mod.cur = declaring.module
+                mod.tvars = declaring.targs
             v = g.expr(fld.default, fld.ty)
             v = g.want(v, fld.ty, c.line, 'the default of field ' + fld.name)
             v = g.owned(v)
+            mod.cur = c.module
+            mod.tvars = c.targs
             addr = g.tmp('fld')
             g.emit(f'{addr} = getelementptr %class.{code}, ptr {obj}, i32 0, i32 {str(k + 2)}')
             g.emit(f'store {llvm_type(v.ty)} {v.reg}, ptr {addr}')
+    init = ''
     if init_info is not None:
         parts: list[str] = ['ptr ' + obj]
         for k, t in enumerate(ptypes):
             parts.append(f'{llvm_type(t)} %arg.{k}')
         init = '@tomato.m.' + str(mod.code_of('@' + init_info.owner)) + '.' + init_info.name
         g.emit(f'call void {init}(' + ', '.join(parts) + ')')
+    if c.frozen:
+        # Seal even on the exceptional return path: @init may have kept an alias.
+        header = g.tmp('header')
+        flags = g.tmp('flags')
+        sealed = g.tmp('sealed')
+        g.emit(f'{header} = getelementptr i64, ptr {obj}, i32 1')
+        g.emit(f'{flags} = load i64, ptr {header}')
+        g.emit(f'{sealed} = or i64 {flags}, {FROZEN_INSTANCE}')
+        g.emit(f'store i64 {sealed}, ptr {header}')
+    if init != '':
         pending = g.tmp('ex')
         g.emit(f'{pending} = load ptr, ptr @tomato_exc')
         has = g.tmp('has')
@@ -14579,6 +15450,8 @@ def runtime_tables(mod: Mod) -> str:
     zeros = ['i64 0'] * n
     kinds = ['i32 0'] * n
     offsets = ['ptr null'] * n
+    snapshots = ['ptr null'] * n if mod.threaded else []
+    frames = ['[4 x i32] zeroinitializer'] * n if mod.threaded else []
     extra = ''
     k = 0
     for code in mod.codes:
@@ -14608,6 +15481,13 @@ def runtime_tables(mod: Mod) -> str:
             kinds[slot] = 'i32 1'
             if c.is_frame:
                 kinds[slot] = 'i32 1025'          # bit 10: a task frame, whose dropping may report an unread error
+                if mod.threaded:
+                    result = c.fields[mod.frame_result_index() - 2].ty
+                    size = f'i32 ptrtoint (ptr getelementptr (%class.{slot}, ptr null, i32 1) to i32)'
+                    width = f'i32 ptrtoint (ptr getelementptr ({llvm_type(result)}, ptr null, i32 1) to i32)'
+                    ownership = 1 if is_rc(result) else (2 if result == 'int' else (3 if result == 'float' else 0))
+                    status_width = item_width(c.fields[11].ty) if is_list(c.fields[11].ty) else 0
+                    frames[slot] = f'[4 x i32] [{size}, {width}, i32 {ownership}, i32 {status_width}]'
             if c.parent != '':
                 zeros[slot] = 'i64 ' + str(mod.code_of('@' + c.parent))
             offs: list[str] = []
@@ -14629,6 +15509,16 @@ def runtime_tables(mod: Mod) -> str:
                 kinds[slot] = 'i32 ' + str(int(kinds[slot][4:]) + 8192)
             extra += '@tomato.offs.' + str(slot) + ' = constant [' + str(len(offs)) + ' x i32] [' + ', '.join(offs) + ']\n'
             offsets[slot] = f'ptr @tomato.offs.{slot}'
+            if mod.threaded and mod.subclass(code, '@Error'):
+                # The runtime duplicates owned fields with the usual type tables. Clear
+                # omitted references before retaining or walking any of the copied edges.
+                layout = [f'i32 trunc (i64 ptrtoint (ptr getelementptr (%class.{slot}, ptr null, i32 1) to i64) to i32)']
+                for j, fld in enumerate(c.fields):
+                    if not mod.sendable_value(fld.ty):
+                        layout.append(f'i32 trunc (i64 ptrtoint (ptr getelementptr (%class.{slot}, ptr null, i32 0, i32 {j + 2}) to i64) to i32)')
+                layout.append('i32 -1')
+                extra += f'@tomato.snapshot.{slot} = constant [{len(layout)} x i32] [' + ', '.join(layout) + ']\n'
+                snapshots[slot] = f'ptr @tomato.snapshot.{slot}'
             if mod.mode == 1 or 'testing' in mod.sources or mod.subclass(code, '@Error'):      # (release mode names the error classes, which an uncaught error prints, and every class for testing.assert_raises)
                 extra += f'@tomato.name.{slot} = private constant [{str(len(c.display) + 1)} x i8] c"{c.display}\\00"\n'
                 names[slot] = f'ptr @tomato.name.{slot}'
@@ -14669,15 +15559,20 @@ def runtime_tables(mod: Mod) -> str:
             kinds[slot] = 'i32 2'
         k += 1
     count = str(n)
-    t = '@tomato_exc = global ptr null\n'
-    t += '@tomato_exc_line = global i32 0\n'
-    t += '@tomato_exc_rt = global i32 0\n'
+    storage = 'thread_local global' if mod.threaded else 'global'
+    t = f'@tomato_exc = {storage} ptr null\n'
+    t += f'@tomato_exc_line = {storage} i32 0\n'
+    t += f'@tomato_exc_rt = {storage} i32 0\n'
     t += '@tomato_exc_seen = global i32 0\n'
     if mod.repl_line > 0:
         t = '@tomato_exc = external global ptr\n'
         t += '@tomato_exc_line = external global i32\n'
         t += '@tomato_exc_rt = external global i32\n'
         t += '@tomato_exc_seen = external global i32\n'
+    if mod.threaded:
+        t += WORKER_ABI + '\n'
+        t += f'@tomato_frame_layouts = constant [{count} x [4 x i32]] [' + ', '.join(frames) + ']\n'
+        t += f'@tomato_error_layouts = constant [{count} x ptr] [' + ', '.join(snapshots) + ']\n'
     t += extra
     t += '@tomato_class_names = constant [' + count + ' x ptr] [' + ', '.join(names) + ']\n'
     t += '@tomato_parents = global [' + count + ' x i64] [' + ', '.join(zeros) + ']\n'
@@ -14820,6 +15715,9 @@ def declarations(mod: Mod) -> str:
     d += 'declare ptr @tomato_str_chr(i64)\n'
     d += 'declare i64 @tomato_str_ord(ptr)\n'
     d += 'declare ptr @tomato_dict_values(ptr, i64, i64, i32)\n'
+    if mod.threaded:
+        d += 'declare void @tomato_task_yield(ptr, i64)\n'
+        d += 'declare i32 @tomato_worker_try(ptr, i64, i64)\ndeclare void @tomato_workers_begin()\ndeclare void @tomato_workers_end()\ndeclare void @tomato_worker_trace(ptr)\n'
     d += 'declare i32 @tomato_str_startswith(ptr, ptr)\n'
     d += 'declare i32 @tomato_str_endswith(ptr, ptr)\n'
     d += 'declare i32 @tomato_str_contains(ptr, ptr)\n'
@@ -14862,6 +15760,11 @@ def declarations(mod: Mod) -> str:
     d += 'declare ptr @tomato_q_pop()\n'
     d += 'declare void @tomato_input_wait(ptr, ptr)\n'
     d += 'declare i32 @tomato_sched_idle()\n'
+    if mod.threaded:
+        d += 'declare i64 @tomato_task_status(ptr)\ndeclare ptr @tomato_task_local(ptr)\n'
+        d += 'declare i32 @tomato_task_next_status(ptr, ptr)\n'
+        d += 'declare void @tomato_task_wait_status(ptr, ptr)\n'
+        d += 'declare i32 @tomato_task_wait_rejected(ptr)\n'
     d += 'declare void @tomato_task_wait(ptr, ptr)\n'
     d += 'declare i32 @tomato_task_cycle(ptr, ptr)\n'
     d += 'declare void @tomato_task_retrieved(ptr)\n'
@@ -15105,7 +16008,19 @@ def entry_wrapper(info: FuncInfo, mod: Mod, symbol: str = '') -> str:
         out += 'cfail:\n  %celine = load i32, ptr @tomato_exc_line\n  %cert = load i32, ptr @tomato_exc_rt\n'
         out += f'  call void @tomato_report_uncaught(ptr %cex, i32 %celine, i32 %cert, i32 {mod.mode})\n  unreachable\ncrun:\n'
     if info.is_async:
+        workers = mod.threaded and not mod.repl_session and not mod.test_driver
+        if workers:
+            out += '  call void @tomato_workers_begin()\n'
+            # Big numbers already copy on read. Publish only heap constants
+            # reachable from free starts, before any frame reaches the queue.
+            for index, key in enumerate(mod.cstored):
+                global_name = const_global(key)
+                if global_name in mod.worker_constants and is_rc(mod.ctypes[key]):
+                    mod.declare('declare void @tomato_worker_constant(ptr)')
+                    out += f'  %constant.{index} = load ptr, ptr {global_name}\n  call void @tomato_worker_constant(ptr %constant.{index})\n'
         out += '  %fr = call ptr @tomato.async.' + info.key + '(' + ', '.join(args) + ')\n  call void @tomato.sched.run(ptr %fr)\n'
+        if workers:
+            out += '  call void @tomato_workers_end()\n'
     else:
         out += '  call void @tomato.' + info.key + '(' + ', '.join(args) + ')\n'
     out += '  %ex = load ptr, ptr @tomato_exc\n  %has = icmp ne ptr %ex, null\n  br i1 %has, label %uncaught, label %fine\n'
@@ -15732,6 +16647,8 @@ def resolve_class(mod: Mod, c: ClassInfo):
         p = mod.find_class(c.parent, node.line)
         resolve_class(mod, p)
         mod.cur = c.module
+        if p.frozen and not c.frozen:
+            raise CompileError(f"class '{c.display}' inherits from a frozen class and must be marked @frozen", node.line)
         c.fields += p.fields
     for fd in val_nodes(node.fields[3]):
         ft = mod.type_name(fd.fields[1])
@@ -15756,6 +16673,18 @@ def resolve_class(mod: Mod, c: ClassInfo):
             fld.default = val_node(fd.fields[4])
         c.fields.append(fld)
     mod.tvars = saved_vars
+
+# A field can instantiate a shared generic whose layout is still pending, as
+# in a frozen Link holding Queue[Link]. Check after resolving the whole group.
+def check_frozen_fields(mod: Mod):
+    saved = mod.cur
+    for c in mod.classes:
+        if c.frozen:
+            mod.cur = c.module
+            for field in c.fields:
+                if not field.is_const or not mod.sendable_value(field.ty):
+                    raise CompileError(f"field '{field.name}' of frozen class '{c.display}' must be const and have a sendable type", c.line)
+    mod.cur = saved
 
 # The built-ins are the files of std/builtin/ named here, read in this order as the one module `builtin`, whose
 # names every file can use without importing them.
@@ -15942,20 +16871,25 @@ def reportable_uses(mod: Mod, items: list[TopItem], uses: list[UnstableUse], kin
             out.append(u)
     return out
 
-# A warning, once for each unstable feature in a build, at its first use, when a program uses one (D121a); --no-warnings hides them all.
-def warn_unstable(mod: Mod, items: list[TopItem], imports: list[ImportInfo]):
-    rows = unstable_rows()
+def named_unstable_uses(mod: Mod, items: list[TopItem], imports: list[ImportInfo], rows: list[str]) -> list[UnstableUse]:
     keys: list[str] = []
     for row in rows:
         fields = row.split('|')
         if fields[2] != '':
             keys += fields[2].split(',')
-    for u in reportable_uses(mod, items, unstable_uses(mod, items, imports, keys), 'unstable'):
+    return unstable_uses(mod, items, imports, keys)
+
+# A warning, once for each unstable feature in a build, at its first use, when a program uses one (D121a); --no-warnings hides them all.
+def unstable_warnings(mod: Mod, items: list[TopItem], uses: list[UnstableUse], rows: list[str]) -> list[str]:
+    warned: list[str] = []
+    warnings: list[str] = []
+    for u in reportable_uses(mod, items, uses + mod.implicit_starts, 'unstable'):
         for row in rows:
             fields = row.split('|')
-            if u.key in fields[2].split(',') and fields[0] not in mod.unstable_warned:
-                mod.unstable_warned.append(fields[0])
-                mod.warnings.append(format_error(f"'{u.written}' is an unstable feature ({fields[0]}, {fields[1]})\nit may change in any release, a patch release included: {fields[3]}\nsee docs/provisional.md; to use it anyway and hide this, write '# allow: unstable' on this line", u.line, 0, mod.sources[u.module], source_path(mod, u.module), 'warning'))
+            if u.key in fields[2].split(',') and fields[0] not in warned:
+                warned.append(fields[0])
+                warnings.append(format_error(f"'{u.written}' is an unstable feature ({fields[0]}, {fields[1]})\nit may change in any release, a patch release included: {fields[3]}\nsee docs/provisional.md; to use it anyway and hide this, write '# allow: unstable' on this line", u.line, 0, mod.sources[u.module], source_path(mod, u.module), 'warning'))
+    return warnings
 
 # A warning, once for each deprecated std name in a build, at its first use, when a program uses one (D129a): `from module import name`, a dotted
 # `module.name` or `alias.name`, or, for a whole deprecated module, any import of it. It names the item, the minor version that deprecated it and
@@ -16448,10 +17382,14 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
             if top.module == 'testing' and top.node.kind == 'FuncDef' and top.node.fields[0].text == '_run_all':
                 top.node.exported = True
     build_scopes(mod, items, imports)
-    warn_unstable(mod, items, imports)
+    rows = unstable_rows()
+    unstable = named_unstable_uses(mod, items, imports, rows)
+    warning_offset = len(mod.warnings)
     warn_deprecated(mod, items, imports)
     plain: list[TopItem] = []
     for top in items:
+        if top.node.frozen:
+            mod.has_frozen = True
         if is_generic_item(top.node):
             gk = mod.key_for(top.module, top.node.fields[0].text)
             if gk in mod.generics:
@@ -16460,8 +17398,7 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
             mod.generic_mods[gk] = top.module
         else:
             plain.append(top)
-    items = plain
-    for top in items:
+    for top in plain:
         item = top.node
         mod.cur = top.module
         if item.kind == 'InterfaceDef':
@@ -16476,10 +17413,11 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
             c.display = item.fields[0].text
             c.module = top.module
             c.node = item
+            c.frozen = item.frozen
             c.line = item.line
             mod.classes.append(c)
     # parents, interfaces and `implements` lines, resolved in the module that wrote them
-    for top in items:
+    for top in plain:
         item = top.node
         mod.cur = top.module
         if item.kind == 'InterfaceDef':
@@ -16496,7 +17434,7 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
             mod.find_class(mod.class_key(item.fields[0].text, item.line), item.line).ifaces.append(mod.iface_key(item.fields[1].text, item.line))
     for c in mod.classes:
         resolve_class(mod, c)
-    for top in items:
+    for top in plain:
         item = top.node
         mod.cur = top.module
         if item.kind == 'InterfaceDef':
@@ -16505,7 +17443,7 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
                 target.reqs.append(function_info(m, mod, 'self'))
     funcs: list[Node] = []
     entry = ''
-    for top in items:
+    for top in plain:
         item = top.node
         mod.cur = top.module
         if item.kind == 'FuncDef':
@@ -16553,6 +17491,7 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
         parts = copy.split('\n')
         mod.instance_class(parts[0], parts[1:], 0)
     mod.populate_pending()
+    check_frozen_fields(mod)
     check_classes(mod)
     check_class_shapes(mod)
     # the constants of the program itself are checked even when nothing uses them
@@ -16597,9 +17536,14 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
     for c in mod.classes:
         if not c.is_closure:
             compile_constructor(c, mod)
+    check_frozen_fields(mod)   # includes specializations discovered while compiling bodies
     for fr in mod.frames:
         mod.classes.append(fr)
     if len(mod.frames) > 0:
+        qualify_worker_starts(mod)
+        if mod.threaded:
+            for i, body in enumerate(bodies):
+                bodies[i] = finish_worker_starts(mod, body)
         bodies.append(scheduler_ir(mod))
     mod.cur = 'main'
     if mod.all_entries:
@@ -16638,6 +17582,8 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
     if mod.mode == 2:
         out.append('!0 = !{!"branch_weights", i32 1, i32 100000}\n')      # loop bailouts, see Gen.cold_br
         out.append('!1 = !{!"branch_weights", i32 1, i32 10}\n')          # runtime errors, see Gen.fail_with
+    # Implicit launches are known only after lowering. Keep unstable warnings in their previous place among other diagnostics.
+    mod.warnings = mod.warnings[:warning_offset] + unstable_warnings(mod, items, unstable, rows) + mod.warnings[warning_offset:]
     return ''.join(out)
 
 def error_label(mod: Mod, message: str) -> str:
@@ -16653,13 +17599,16 @@ def located(mod: Mod, message: str, line: int, col: int, module: str, end: int =
         return format_error(message, line, col, mod.sources[module], where, error_label(mod, message), end, region)
     return format_error(message, 0, 0, '', '', error_label(mod, message))
 
-export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: str = 'debug', path: str = '', seeds: list[str] = [], src_dir: str = '', all_entries: bool = False, embedded: dict[str, str] = {}) -> str:
+export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: str = 'debug', path: str = '', seeds: list[str] = [], src_dir: str = '', all_entries: bool = False, embedded: dict[str, str] = {}, threaded: bool = False, auto_workers: bool = False, explain_islands: bool = False) -> str:
     # LLVM IR for the program, or a Diagnostic whose message is the finished error text
     mod = Mod()
     result = ''
     early: list[str] = []
     for _ in range(40):
         mod = Mod()
+        mod.threaded = threaded
+        mod.explain_islands = explain_islands
+        mod.check_workers = threaded or auto_workers
         mod.preload = early
         mod.main_path = path
         mod.src_dir = src_dir
@@ -16692,6 +17641,23 @@ export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: s
             raise Diagnostic(located(mod, e.message, e.line, e.col, mod.loading))
         catch CompileError as e:
             raise Diagnostic(located(mod, e.message, e.line, e.col, mod.cur, e.end, e.region))
+        if auto_workers and not threaded and not mod.repl_session and not mod.test_driver and len(mod.started_functions) > 0:
+            threaded = True
+            continue
+        if explain_islands:
+            notes: list[str] = []
+            for site in mod.worker_starts:
+                placement = 'free (eligible for an independent native island)'
+                if not mod.check_workers or mod.repl_session or mod.test_driver:
+                    placement = 'pinned (single-worker compilation)'
+                elif not site.eligible:
+                    placement = 'pinned (' + site.reason + ')'
+                note = f';% island {site.location} {placement}\n'
+                if note not in notes:
+                    notes.append(note)
+            if len(notes) == 0:
+                notes.append(';% island no task starts\n')
+            result += ''.join(notes)
         for warning in mod.warnings:
             for text_line in warning.split('\n'):
                 result += f';! {text_line}\n'

@@ -45,7 +45,7 @@ def main():
         print('caught', e.message)
 
     s8 = int[length=8](-2)
-    small = [int[length=8](1), s8, int[length=8](3)]
+    small: list[int[length=8]] = [int[length=8](1), s8, int[length=8](3)]
     small.append(int[length=8](-128))
     print(small, small[3], small + [int[length=8](5)], small[::-1], small * 2)
     u = uint[length=16](7)

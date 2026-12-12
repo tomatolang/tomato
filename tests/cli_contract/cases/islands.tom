@@ -1,0 +1,119 @@
+# tier: full
+# Class markers, test builds and launch diagnostics through the public CLI.
+from contract import Case
+
+def markers(c: Case):
+    src = '@frozen\nclass Label:\n    const tag: str = "ok"\n@main\ndef main(word: str):\n    print(word)\n'
+    c.write('arg.tom', src)
+    c.run_check('a class marker leaves frozen available as an input', '0', 'frozen', '', ['run', 'arg.tom', 'frozen'])
+    c.run_check('the explicit separator also passes frozen', '0', 'frozen', '', ['run', 'arg.tom', '--', 'frozen'])
+    c.run_check('a class marker declares no entry', '1', '', '~error[E228]: no function is marked @frozen', ['run', '--entry', 'frozen', 'arg.tom'])
+    c.write('exported.tom', 'export ' + src)
+    c.run_check('export precedes the class marker', '0', '~define i32 @main', '', ['compile', 'exported.tom'])
+    c.write('app/src/main.tom', src + '@frozen_food.fruit\ndef fruit():\n    print("apple")\n')
+    c.write('app/tomato.toml', f'[project]\nname = "app"\nversion = "1.0.0"\ntomato = "{c.minv}"\n[build.frozen]\nmode = "debug"\n[build.typo]\nmode = "debug"\n[build.frozen_food]\nmode = "debug"\n[build.frozen_food.fruit]\nmode = "debug"\n')
+    result = c.run([c.tomato, 'compile'], cwd='app')
+    c.verdict(result.status == 0 and '[build.frozen] names no entry' in result.stderr and '[build.typo] names no entry' in result.stderr and '[build.frozen_food' not in result.stderr, 'manifest warnings distinguish a class marker from dotted entries and their prefixes', result.stderr)
+    for name in ['frozen_food', 'frozen_food.fruit']:
+        c.run_check(f'run still recognizes the entry {name}', '2', '', f'~so write tomato run --entry {name} src/main.tom', ['run', 'src/main.tom', name], cwd='app')
+    for decl in ['@frozen\nclass Label:\n    pass', 'export class Label:\n    pass', 'def f():\n    pass']:
+        c.write('bad.tom', '@frozen\n' + decl + '\n')
+        bad = c.run([c.tomato, 'compile', 'bad.tom'])
+        c.verdict(bad.status == 1 and 'error[E613]' in bad.stderr and '@frozen once on the line above a class' in bad.stderr and 'export @frozen' in bad.stderr and '@run_frozen' not in bad.stderr, 'explain misplaced @frozen before ' + decl.split('\n')[0], bad.stderr)
+    c.write('bad.tom', '@frozen.food\ndef f():\n    pass\n')
+    c.run_check('a dotted reserved marker still suggests a new entry name', '1', '', '~rename the entry, for example @frozen_food', ['compile', 'bad.tom'])
+
+def workers(c: Case):
+    c.write('jobs.tom', '\n'.join([
+        'import asyncio',
+        'async def free() -> int:',
+        '    return 42',
+        '@main',
+        'async def main(action: str):',
+        '    job = start free()',
+        '    value = await job',
+        '    if action == "wait":',
+        '        lock = asyncio.Lock()',
+        '        await lock.acquire()',
+        '        await lock.acquire()',
+        '    print(value)',
+        '@test.greeting',
+        'def greeting():',
+        '    pass',
+        '']))
+    for entry in ['main', 'test']:
+        for seeds in [False, True]:
+            args = [c.tomato, 'compile', '--entry', entry, '--explain-islands', 'jobs.tom']
+            if seeds:
+                args.append('--test-seeds')
+            result = c.run(args)
+            free = entry == 'main' and not seeds
+            placement = ' free (' if free else ' pinned (single-worker compilation)'
+            c.verdict(result.status == 0 and 'jobs.tom:6' + placement in result.stderr and ('; tomato native worker ABI' in result.stdout) == free, f'placement for {entry} with test seeds {seeds}', result.stderr)
+    c.run_check('explain identifies the launch error', '0', 'error[E725]: RuntimeError: TOMATO_THREADS must be a positive worker count', '', ['explain', 'E725'])
+    for mode in ['debug', 'release']:
+        exe = 'worker_' + mode
+        if not c.run_check(f'build {mode} worker program', '0', 'wrote ' + exe, '', ['build', '--no-warnings', '--mode', mode, '--entry', 'main', 'jobs.tom', '-o', exe]):
+            continue
+        for count in ['0', '2x', '2147483648', '999999999999999999999999']:
+            invalid = c.run(['./' + exe, 'run'], env={'TOMATO_THREADS': count})
+            c.verdict(invalid.status == 1 and invalid.stdout == '' and 'error[E725]: TOMATO_THREADS must be a positive worker count' in invalid.stderr, f'{mode} rejects TOMATO_THREADS={count}', invalid.stderr)
+        valid = c.run(['./' + exe, 'run'], env={'TOMATO_THREADS': '2'})
+        c.verdict(valid.status == 0 and valid.stdout == '42\n' and valid.stderr == '', f'{mode} accepts two workers', valid.stderr)
+        stuck = c.run(['./' + exe, 'wait'], env={'TOMATO_THREADS': '1'})
+        c.verdict(stuck.status == 1 and 'error[E355]: every task is waiting' in stuck.stderr, f'{mode} lock deadlock keeps E355', stuck.stderr)
+    c.run_check('single-worker build ignores the launch setting', '0', '42', '', ['run', '--test-seeds', '--no-warnings', 'jobs.tom', 'run'], env={'TOMATO_THREADS': '0'})
+    c.write('local.tom', 'async def local(xs: list[int]):\n    xs[0] += 1\n@main\nasync def main():\n    xs = [41]\n    job = start local(xs)\n    await job\n    print(xs[0])\n')
+    c.run_check('pinned-only program ignores the launch setting', '0', '42', '', ['run', '--no-warnings', 'local.tom'], env={'TOMATO_THREADS': '0'})
+
+def launch_warnings(c: Case):
+    header = '\n'.join([
+        '@frozen',
+        'class Stream:',
+        '    const n: int = 7',
+        '    @iter  # allow: unstable',
+        '    async def each(self) yields int:',
+        '        yield self.n',
+        'async def statuses() yields int:',
+        '    yield 8',
+        '@main',
+        'async def main():',
+        ''])
+    loop = '    async for i in Stream():\n        print(i)\n'
+    start_line = '    task = start statuses()\n'
+    consume = '    async for i in task:\n        print(i)\n'
+    allowed_loop = loop.replace('Stream():', 'Stream():  # allow: unstable')
+    args = [c.tomato, 'compile', '--entry', 'main', 'iterator.tom']
+    u6 = 'is an unstable feature (U6,'
+    c.write('iterator.tom', header + loop)
+    first = c.run(args)
+    c.verdict(first.status == 0 and first.stderr.count(u6) == 1 and "'async for' " + u6 in first.stderr and 'iterator.tom:11:' in first.stderr and '(U5,' not in first.stderr, 'an implicit launch warns even when the iterator marker is allowed', first.stderr)
+    explained = c.run(args + ['--explain-islands'])
+    c.verdict(explained.status == 0 and explained.stderr.count(u6) == 1 and 'iterator.tom:11 free (' in explained.stderr, 'placement explanations preserve one warning for the launch', explained.stderr)
+    pinned = c.run(args + ['--test-seeds'])
+    c.verdict(pinned.status == 0 and pinned.stderr == first.stderr, 'single-worker compilation gives the same scheduling warning', pinned.stderr)
+    c.run_check('no-warnings hides the implicit launch warning', '0', '~define i32 @main', '', args[1:] + ['--no-warnings'])
+    c.run_check('TOMATO_WARNINGS=off hides the implicit launch warning', '0', '~define i32 @main', '', args[1:], env={'TOMATO_WARNINGS': 'off'})
+
+    for order in ['loop', 'start']:
+        body = loop + start_line + consume if order == 'loop' else start_line + consume + loop
+        c.write('iterator.tom', header + body)
+        result = c.run(args)
+        written = 'async for' if order == 'loop' else 'start'
+        c.verdict(result.status == 0 and result.stderr.count(u6) == 1 and f"'{written}' {u6}" in result.stderr and 'iterator.tom:11:' in result.stderr, f'the first {order} provides the only U6 warning', result.stderr)
+
+    c.write('iterator.tom', header + allowed_loop + loop)
+    second = c.run(args)
+    c.verdict(second.status == 0 and second.stderr.count(u6) == 1 and 'iterator.tom:13:' in second.stderr, 'allowing the first loop moves the warning to the second loop', second.stderr)
+    c.write('iterator.tom', header.replace('  # allow: unstable', '') + allowed_loop)
+    marker = c.run(args)
+    c.verdict(marker.status == 0 and '(U5,' in marker.stderr and u6 not in marker.stderr, 'allowing the loop leaves the marker warning visible', marker.stderr)
+    c.write('iterator.tom', header + start_line.replace('statuses()', 'statuses()  # allow: unstable') + consume)
+    c.run_check('iterating an existing task does not launch it again', '0', '~define i32 @main', '', args[1:])
+
+@main
+def main():
+    c = Case('islands')
+    markers(c)
+    workers(c)
+    launch_warnings(c)

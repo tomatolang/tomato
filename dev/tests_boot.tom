@@ -42,7 +42,7 @@ async def wait_install(r: Run, t: Test) -> bool:
 
 # a program with many functions, globals of each shape the emitter writes (text constants, class tables, the error state) and calls
 # between them, so that a split puts callers and callees in different parts
-const PROGRAM = 'const COUNT = 3\nconst NAMES = "abc"\n\nclass Box:\n    n: int = 0\n\ndef twice(x: int) -> int:\n    return x * 2\n\ndef label(i: int) -> str:\n    return f"item {NAMES[i]}: {twice(i)}"\n\ndef total(xs: list[int]) -> int:\n    s = 0\n    for x in xs:\n        s += twice(x)\n    return s\n\n@main\ndef main():\n    b = Box()\n    for i in range(COUNT):\n        print(label(i))\n        b.n += i\n    print(total([1, 2, 3, 1000000000000000000000]), b.n)\n'
+const PROGRAM = 'const COUNT = 3\nconst NAMES = "abc"\n\nclass Box:\n    n: int = 0\n\ndef twice(x: int) -> int:\n    return x * 2\n\ndef label(i: int) -> str:\n    return f"item {NAMES[i]}: {twice(i)}"\n\ndef total(xs: list[int]) -> int:\n    s = 0\n    double = twice\n    for x in xs:\n        s += double(x)\n    return s\n\n@main\ndef main():\n    b = Box()\n    for i in range(COUNT):\n        print(label(i))\n        b.n += i\n    print(total([1, 2, 3, 1000000000000000000000]), b.n)\n'
 const WANT = 'item a: 0\nitem b: 2\nitem c: 4\n2000000000000000000012 3\n'
 
 # runs a program that a build wrote (a result with status 127 when there is none)

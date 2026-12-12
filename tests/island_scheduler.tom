@@ -1,0 +1,987 @@
+import asyncio
+import os
+import socket
+import sqlite3  # allow: unstable
+
+async def accept_peer(server: socket.Server) -> socket.Socket:
+    return await server.accept()
+
+async def handle(conn: socket.Socket) -> int:
+    line = await conn.recv_line()
+    await conn.send_text(line)
+    conn.close()
+    return len(line)
+
+async def receive_packet(udp: socket.DatagramSocket) -> tuple[bytes, str, int]:
+    return await udp.recvfrom(64)
+
+async def read_line(conn: socket.Socket, ready: asyncio.Event) -> str:
+    ready.set()
+    return await conn.recv_line()
+
+async def socket_handshakes():
+    server = await socket.listen('127.0.0.1', 0)
+    accepting = start accept_peer(server)
+    client = await socket.connect('127.0.0.1', server.port)
+    conn = await accepting
+    handler = start handle(conn)
+    await client.send_text('hello\n')
+    assert await client.recv_line() == 'hello\n'
+    assert await handler == 6 and conn.fd == -1
+    client.close()
+    client = await socket.connect('127.0.0.1', server.port)
+    conn = await server.accept()
+    first = asyncio.Event()
+    second = asyncio.Event()
+    left = start read_line(conn, first)
+    right = start read_line(conn, second)
+    await first.wait()
+    await second.wait()
+    await client.send_text('part')
+    await client.send_text('ial\nsecond\n')
+    a = await left
+    b = await right
+    assert (a == 'partial\n' and b == 'second\n') or (b == 'partial\n' and a == 'second\n')
+    first.clear()
+    second.clear()
+    cancelled = start read_line(conn, first)
+    await first.wait()
+    surviving = start read_line(conn, second)
+    await second.wait()
+    cancelled.cancel()
+    try:
+        await cancelled
+        assert False
+    catch CancelledError:
+        pass
+    await client.send_text('still open\n')
+    assert await surviving == 'still open\n'
+    conn.close()
+    client.close()
+    server.close()
+
+    udp = await socket.udp('127.0.0.1', 0)
+    packet = start receive_packet(udp)
+    await udp.sendto(b'one', udp.host, udp.port)
+    received = await packet
+    assert received == (b'one', udp.host, udp.port)
+    udp.close()
+
+async def event_handshake(entered: asyncio.Event, proceed: asyncio.Event) -> int:
+    entered.set()
+    await proceed.wait()
+    return 19
+
+async def semaphore_handshake(sem: asyncio.Semaphore, entered: asyncio.Event) -> int:
+    entered.set()
+    await sem.acquire()
+    sem.release()
+    return 23
+
+async def lock_handshake(lock: asyncio.Lock) -> int:
+    async with lock:
+        return 29
+
+# A locally owned producer handle crosses in a queue item, including its status cursor.
+async def queue_handshake(q: asyncio.Queue[task[int, str]]) -> int:
+    source = await q.get()
+    async for status in source:
+        assert status == 'private-ready'
+        source.cancel()
+    return await source
+
+@frozen
+class QueueLink:
+    const home: asyncio.Queue[QueueLink]
+    @init
+    def make(self, home: asyncio.Queue[QueueLink]):
+        self.home = home
+
+async def check_queue_link(q: asyncio.Queue[QueueLink]) -> int:
+    return q.qsize()
+
+async def make_queue_cycle():
+    q = asyncio.Queue[QueueLink](1)
+    await q.put(QueueLink(q))
+    reader = start check_queue_link(q)
+    assert await reader == 1
+
+async def compute(n: int, seed: int) -> int:
+    i = 0
+    x = seed
+    while i < n:
+        x = (x * 31 + i) % 1000003
+        i = i + 1
+    await sleep(0)
+    return x
+
+def letter_at(text: str, position: int) -> str:
+    return text[position]
+
+def letters(text: str) -> str:
+    return letter_at(text, 0) + letter_at(text, 300)
+
+async def describe(pair: tuple[str, int], data: bytes) -> tuple[str, str, bytes]:
+    text = pair[0]
+    return (text, letters(text), data + b'!')
+
+async def paused_text(text: str) -> str:
+    await sleep(0)
+    return text + '!'
+
+async def after_pause(text: str) -> str:
+    result = await paused_text(text + 'é')
+    await _fd_wait(1, 2)
+    return result + 'x'
+
+async def cancel_leaf(descriptor: bool) -> int:
+    try:
+        if descriptor:
+            await _fd_wait(1, 2)
+        else:
+            await sleep(3600)
+    catch CancelledError:
+        return 41
+    return 0
+
+async def cancel_parent(descriptor: bool) -> int:
+    value = await cancel_leaf(descriptor)
+    return value + 1
+
+async def cancel_child(waiting: task[int], gate: list[int]):
+    waiting.cancel()
+
+async def progress(text: str) -> int yields tuple[str, int]:
+    yield (text + '1', 123456789012345678901234567890)
+    try:
+        yield (text + '2', 42)
+        await sleep(3600)
+    catch CancelledError:
+        return 17
+    return 0
+
+async def narrow_status() yields uint[length=16]:
+    yield uint[length=16](65534)
+    yield uint[length=16](257)
+
+async def big_status() yields int:
+    yield 123456789012345678901234567890
+
+async def local_status() yields list[int]:
+    yield [3]
+
+async def edit(values: list[int]) -> int:
+    values[0] += 1
+    return values[0]
+
+async def divide(n: int) -> int:
+    return 35 // n
+
+async def read_failure(t: task[int]) -> str:
+    try:
+        await t
+    catch ZeroDivisionError as e:
+        try:
+            e.message = e.message
+        catch RuntimeError as bad:
+            assert bad.id == 'E717' and bad.message == "cannot change field 'message' of a frozen error snapshot"
+            return 'frozen ' + e.message
+        return 'local ' + e.message
+    return 'missing error'
+
+# A user-defined failure contains both transferable and island-local fields.
+class Detail(RuntimeError):
+    count: int = 123456789012345678901234567890
+    context: list[int] = [9]
+    extra: list[int] | None = None
+    label: str | None = None
+    parts: tuple[str, int] = ('record', 3)
+    ratio: float = 1.25
+
+def make_detail() -> Detail:
+    e = Detail()
+    e.message = 'from worker'
+    e.id = 'test'
+    return e
+
+async def fail_detail():
+    raise make_detail()
+
+const INDICES = [1, 3, 5]
+const BIG_OFFSET = 2 ** 100
+const RECORD = ('é' * 320 + '!', BIG_OFFSET)
+const STARTER_TEXT = 'starter' * 30
+
+def constant_result(position: int) -> tuple[str, int]:
+    return (RECORD[0][position], RECORD[1] + BIG_OFFSET)
+
+async def read_record(position: int) -> tuple[str, int]:
+    return constant_result(position)
+
+
+def computed(index: int) -> int:
+    return INDICES[index]
+
+async def computed_child() -> int:
+    await sleep(0)
+    return computed(1)
+
+async def read_computed() -> int:
+    return await computed_child()
+
+def edit_detail(e: Detail):
+    e.message = 'changed on worker'
+    e.context.append(10)
+
+def check_detail(e: Detail) -> bool:
+    if e.message != 'from worker' or e.id != 'test' or e.count != 123456789012345678901234567890:
+        return False
+    if e.parts[0] != 'record' or e.parts[1] != 3 or e.ratio != 1.25 or e.label is not None:
+        return False
+    try:
+        return len(e.context) == 0
+    catch RuntimeError as bad:
+        if bad.id != 'E716' or bad.message != "cross-island error snapshot omits field 'context'":
+            return False
+    try:
+        return e.extra is not None
+    catch RuntimeError as bad:
+        if bad.id != 'E716' or bad.message != "cross-island error snapshot omits field 'extra'":
+            return False
+    try:
+        e.count = 77
+    catch RuntimeError as bad:
+        return bad.message == "cannot change field 'count' of a frozen error snapshot"
+    return False
+
+# The declaring parent can also receive a frozen subclass through this type.
+class Label:
+    const text: str = ''
+    const next: Packet | None = None
+    @init
+    def set_label(self, text: str, other: Label | None = None):
+        if other is not None:
+            other.text = text
+        self.text = text
+
+    async def inherited(self, direct: bool) -> str:
+        await receiver_probe(direct)
+        return self.text
+
+async def receiver_probe(direct: bool):
+    pass
+
+@frozen
+class Packet(Label):
+
+    async def read(self, direct: bool) -> str:
+        return await method_label(self, direct)
+
+@frozen
+class Tagged(Packet):
+    override async def read(self, direct: bool) -> str:
+        return await method_label(self, direct)
+
+@frozen
+class Leaf(Tagged):
+    pass
+
+@frozen
+class Cell[T]:
+    const value: T
+
+    @init
+    def create(self, value: T):
+        self.value = value
+
+    async def read(self) -> T:
+        await cell_probe()
+        return self.value
+
+async def cell_probe():
+    pass
+
+async def method_label(value: Packet, direct: bool) -> str:
+    return value.text
+
+async def virtual_read(value: Packet) -> str:
+    task = start value.read(False)
+    return await task
+
+def increment(value: int) -> int:
+    return value + 1
+
+async def apply_callback(callback: fn(int) -> int, independent: bool) -> int:
+    return callback(1)
+
+async def forward_unknown(callback: fn(int) -> int) -> int:
+    pending = start apply_callback(callback, False)
+    return await pending
+
+async def inline_unknown() -> int:
+    values = [42]
+    return await apply_callback(x -> values[0], False)
+
+async def owner_value(gate: list[int]) -> str:
+    while gate[0] == 0:
+        await sleep(0)
+    return 'export ' + str(gate[0])
+
+async def read_handle(task: task[str]) -> str:
+    value = await task
+    assert task.done()
+    again = await task
+    return value + again
+
+async def owner_failure(gate: list[int]) -> int:
+    while gate[0] == 0:
+        await sleep(0)
+    raise make_detail()
+
+async def read_owner_error(source: task[int]) -> str:
+    try:
+        await source
+    catch Detail as err:
+        try:
+            assert err.context[0] == 9
+            return '9'
+        catch RuntimeError as omitted:
+            assert omitted.message == "cross-island error snapshot omits field 'context'"
+            return err.message
+    return 'missing'
+
+async def abandon_handle(source: task[int]):
+    await _settle(source)
+
+async def cancelled_reader(source: task[str]) -> str:
+    try:
+        value = await source
+    catch CancelledError:
+        return 'wait cancelled'
+    return value
+
+async def cancel_reader(waiter: task[str], gate: list[int]):
+    waiter.cancel()
+    gate[0] = 1
+
+async def cycle_owner(readers: list[task[int]]) -> int:
+    while len(readers) == 0:
+        await sleep(0)
+    try:
+        value = await readers[0]
+    catch CancelledError:
+        return 66
+    catch RuntimeError:
+        return 64
+    return value
+
+async def cycle_reader(source: task[int]) -> int:
+    try:
+        value = await source
+    catch CancelledError:
+        return 66
+    catch RuntimeError:
+        return 65
+    return value
+
+async def consume_statuses(producer: task[int, tuple[str, int]]) -> int:
+    count = 0
+    async for status in producer:
+        count += 1
+        assert status[0] == ('remote1' if count == 1 else 'remote2')
+        if count == 2:
+            producer.cancel()
+    answer = await producer
+    return count + answer
+
+async def release_owner(gate: list[int]):
+    gate[0] = 1
+
+async def nested_compute(value: int) -> int:
+    await sleep(0)
+    return value * value
+
+async def nested_updates() -> str yields str:
+    try:
+        yield 'nested' + '-ready'
+        await sleep(3600)
+    catch CancelledError:
+        return 'nested' + '-cancelled'
+    return 'missed cancellation'
+
+async def nested_parallel() -> int:
+    one = start nested_compute(4)
+    two = start nested_compute(5)
+    total = await one + await two
+    updates = start nested_updates()
+    async for status in updates:
+        assert status == 'nested-ready'
+        updates.cancel()
+    assert await updates == 'nested-cancelled'
+    assert await updates == 'nested-cancelled'
+    failure = start divide(0)
+    for i in range(2):
+        try:
+            await failure
+        catch ZeroDivisionError:
+            total += 1
+    return total
+
+# A private producer retains its mutable input. Two successive boundaries
+# forward the same handle, including its cancellation request and status cursor.
+async def private_producer(values: list[int]) -> int yields str:
+    try:
+        yield 'private' + '-ready'
+        await sleep(3600)
+    catch CancelledError:
+        values[0] += 1
+    return values[0]
+
+async def private_consume(source: task[int, str], alias: task[int, str]) -> int:
+    async for status in alias:
+        assert status == 'private-ready'
+        source.cancel()
+    return await source + await alias
+
+async def private_forward(source: task[int, str]) -> int:
+    reader = start private_consume(source, source)
+    return await reader
+
+async def private_exports() -> int:
+    values = [20]
+    source = start private_producer(values)
+    forwarded = start private_forward(source)
+    assert await forwarded == 42
+    assert await source == values[0]
+    # Export an already-failed local task and keep its original fields locally.
+    failure = start owner_failure([1])
+    try:
+        await failure
+    catch Detail as detail:
+        assert detail.context == [9]
+    observer = start read_owner_error(failure)
+    message = await observer
+    assert message == '9' or message == 'from worker'
+    try:
+        await failure
+    catch Detail as detail:
+        assert detail.context == [9]
+    return values[0]
+
+async def private_cycle() -> int:
+    links: list[task[int]] = []
+    local = start cycle_owner(links)
+    reader = start cycle_reader(local)
+    links.append(reader)
+    value = await reader
+    assert await local == value
+    return value
+
+async def inspect_graph(pair: tuple[task[int], Cell[task[int]]], lookup: fn(int) -> task[int]) -> int:
+    another = lookup(0)
+    return await pair[0] + await pair[1].value + await another
+
+async def private_value(values: list[int], gate: task[str]) -> int:
+    assert await gate == 'export 1'
+    values[0] += 1
+    return values[0]
+
+async def private_graph(gate: task[str]) -> Cell[task[int]] yields tuple[task[int], Cell[task[int]]]:
+    handle = start private_value([40], gate)
+    cell = Cell(handle)
+    yield (handle, cell)
+    return cell
+
+async def read_failure_field(cell: Cell[task[int]]) -> str:
+    try:
+        await cell.value
+    catch Detail as err:
+        return err.message
+    return 'missing'
+
+async def original_failure() -> int:
+    failure = start owner_failure([1])
+    cell = Cell(failure)
+    remote = start read_failure_field(cell)
+    assert await remote == 'from worker'
+    try:
+        await cell.value
+    catch Detail as err:
+        return err.context[0]
+    return 0
+
+async def nested_timer(values: list[int]):
+    try:
+        await sleep(3600)
+    catch CancelledError:
+        values[0] += 1
+
+async def nested_descriptor(values: list[int]):
+    await _fd_wait(1, 2)
+    values[0] += 10
+
+async def nested_reader(values: list[int], source: task[str]):
+    value = await source
+    values[0] += len(value)
+
+async def nested_waits(source: task[str]) -> int:
+    values = [0]
+    timer = start nested_timer(values)
+    descriptor = start nested_descriptor(values)
+    reader = start nested_reader(values, source)
+    await reader
+    timer.cancel()
+    await timer
+    await descriptor
+    return values[0]
+
+async def release_nested(gate: list[int]):
+    gate[0] = 1
+
+async def nested_tail(values: list[int], source: task[str]) -> int:
+    value = await source
+    values[0] += len(value)
+    return values[0]
+
+async def nested_orphan(values: list[int]):
+    await sleep(0)
+    if values[0] == 4:
+        raise RuntimeError('unread nested leaf', 'NESTED')
+
+async def finish_before_orphan():
+    start nested_orphan([4])
+
+async def detached_parent(source: task[str]) -> int:
+    values = [4]
+    start nested_tail(values, source)
+    return values[0]
+
+@main
+async def main():
+    await socket_handshakes()
+    await database_handshakes()
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+    handshake = start event_handshake(entered, proceed)
+    await entered.wait()
+    assert entered.is_set()
+    entered.clear()
+    proceed.set()
+    assert await handshake == 19
+    assert not entered.is_set()
+    sem = asyncio.Semaphore(1)
+    assert sem.try_acquire()
+    sem_entered = asyncio.Event()
+    sem_task = start semaphore_handshake(sem, sem_entered)
+    await sem_entered.wait()
+    assert sem.locked() and not sem.try_acquire()
+    sem.release()
+    assert await sem_task == 23
+    assert not sem.locked()
+    shared_lock = asyncio.Lock()
+    await shared_lock.acquire()
+    locked_task = start lock_handshake(shared_lock)
+    while shared_lock.waiting() == 0:
+        await sleep(0)
+    shared_lock.release()
+    assert await locked_task == 29
+    assert not shared_lock.locked()
+    await make_queue_cycle()
+    for prefilled in [False, True]:
+        handles = asyncio.Queue[task[int, str]](1)
+        queued_values = [36]
+        queued_source = start private_producer(queued_values)
+        if prefilled:
+            await handles.put(queued_source)
+        queued_reader = start queue_handshake(handles)
+        if not prefilled:
+            await handles.put(queued_source)
+        assert await queued_reader == 37
+        assert await queued_source == 37 and queued_values[0] == 37
+        assert handles.empty()
+    a = start compute(12000, 1)
+    b = start compute(12000, 2)
+    shared = [0]
+    c = start edit(shared)
+    d = start edit(shared)
+    print(await a, await b, await a)
+    print(await c, await d, shared[0])
+    e = start divide(0)
+    w = start read_failure(e)
+    v = start read_failure(e)
+    failure_description = await w
+    print(failure_description, await v)
+    for i in range(2):
+        try:
+            print(await e)
+        catch RuntimeError as err:
+            print(err.message)
+
+    # The starter keeps aliases to the input graph throughout the worker call.
+    text = 'a' + 'é' * 320
+    pair: tuple[str, int] = (text, 123456789012345678901234567890)
+    data = b'b' * 4
+    reply = start describe(pair, data)
+    first = await reply
+    again = await reply
+    assert first[0] == pair[0] and first[1] == 'aé'
+    assert again[1] == first[1] and again[2] == b'bbbb!'
+    assert pair[1] == 123456789012345678901234567890 and data == b'bbbb'
+
+    failed = start fail_detail()
+    for i in range(2):
+        try:
+            await failed
+            assert False
+        catch Detail as err:
+            assert err.id == 'test' and err.message == 'from worker'
+            try:
+                assert err.context[0] == 9
+                print('local detail')
+            catch RuntimeError as omitted:
+                assert omitted.message == "cross-island error snapshot omits field 'context'"
+                assert check_detail(err)
+                print('frozen detail')
+    pinned = start read_computed()
+    assert await pinned == 3
+    assert len(STARTER_TEXT) == 210
+    first_record = start read_record(0)
+    last_record = start read_record(320)
+    assert await first_record == ('é', 2 ** 101)
+    assert await last_record == ('!', 2 ** 101)
+
+    paused = start after_pause('kept')
+    assert await paused == 'kepté!x'
+    assert await paused == 'kepté!x'
+
+    # Cancellation reaches the sleeping inline child, which handles it locally.
+    for i in range(8):
+        waiting = start cancel_parent(i % 4 >= 2)
+        control = start cancel_child(waiting, shared)
+        try:
+            assert await waiting == 42
+        catch CancelledError:
+            # The public executable may cancel before the parent's first turn.
+            pass
+        await control
+
+    cancelled = start fail_detail()
+    cancelled.cancel()
+    for i in range(2):
+        try:
+            await cancelled
+            assert False
+        catch CancelledError as err:
+            assert err.message == 'the task was cancelled'
+
+    start fail_detail()
+    try:
+        while True:
+            await sleep(0)
+    catch Detail as err:
+        assert err.id == 'test' and err.message == 'from worker'
+
+    updates = start progress('step')
+    seen: list[tuple[str, int]] = []
+    async for update in updates:
+        seen.append(update)
+        if len(seen) == 2:
+            updates.cancel()
+    assert seen == [('step1', 123456789012345678901234567890), ('step2', 42)]
+    assert await updates == 17 and await updates == 17
+
+    narrow = start narrow_status()
+    count = 0
+    async for code in narrow:
+        assert code == (65534 if count == 0 else 257)
+        count += 1
+    assert count == 2
+    big = start big_status()
+    total = 0
+    async for value in big:
+        total += value
+    assert total == 123456789012345678901234567890
+    local = start local_status()
+    async for mutable in local:
+        mutable.append(4)
+        assert mutable == [3, 4]
+
+    packet = Leaf('frozen ' + text)
+    other_packet = Leaf(text + ' second')
+    direct = start packet.read(True)
+    second = start other_packet.read(True)
+    assert await direct == packet.text and await second == other_packet.text
+    assert await virtual_read(packet) == packet.text
+    cell = Cell(uint[length=16](65534))
+    number = start cell.read()
+    assert await number == 65534
+    same = start packet.inherited(True)
+    assert await same == packet.text
+    parent: Label = packet
+    pinned_method = start parent.inherited(False)
+    assert await pinned_method == packet.text
+    try:
+        parent.set_label('changed')
+        assert False
+    catch RuntimeError as err:
+        assert err.id == 'E720' and err.message == "frozen instance field 'text' cannot be changed"
+    try:
+        Label('changed through alias', parent)
+        assert False
+    catch RuntimeError as err:
+        assert err.id == 'E720' and err.message == "frozen instance field 'text' cannot be changed"
+    assert packet.text == 'frozen ' + text
+
+    named = start apply_callback(increment, True)
+    assert await named == 2
+    empty = start apply_callback(x -> x + 2, True)
+    assert await empty == 3
+    delta = 40
+    captured: fn(int) -> int = x -> x + delta
+    alias = captured
+    delta = 0
+    by_value = start apply_callback(alias, True)
+    assert await by_value == 41
+    composed: fn(int) -> int = x -> captured(x) + 1
+    nested_capture = start apply_callback(composed, True)
+    assert await nested_capture == 42
+    label = 'callback ' + text
+    with_text = start apply_callback(x -> x + len(label), True)
+    assert await with_text == 331
+    values = [6]
+    mutable_callback = start apply_callback(x -> x + values[0], False)
+    assert await mutable_callback == 7
+    unsafe_code = start apply_callback(computed, False)
+    assert await unsafe_code == 3
+    assert await forward_unknown(increment) == 2
+    inline = start inline_unknown()
+    assert await inline == 42
+    changeable: fn(int) -> int = increment
+    for i in range(2):
+        changed = start apply_callback(changeable, False)
+        result = await changed
+        assert result == (2 if i == 0 else 6)
+        changeable = x -> values[0]
+
+    gate = [0]
+    source = start owner_value(gate)
+    left = start read_handle(source)
+    right = start read_handle(source)
+    release = start release_owner(gate)
+    await release
+    assert await left == 'export 1export 1'
+    assert await right == 'export 1export 1'
+    late = start read_handle(source)
+    assert await late == 'export 1export 1'
+
+    gate[0] = 0
+    failure = start owner_failure(gate)
+    first_error = start read_owner_error(failure)
+    second_error = start read_owner_error(failure)
+    release = start release_owner(gate)
+    await release
+    summary = await first_error
+    assert summary == ('9' if failure_description == 'local division by zero' else 'from worker')
+    assert await second_error == summary
+    try:
+        await failure
+        assert False
+    catch Detail as err:
+        assert err.context == [9]
+        err.context.append(10)
+
+    gate[0] = 0
+    source = start owner_value(gate)
+    reader = start cancelled_reader(source)
+    interrupt = start cancel_reader(reader, gate)
+    await interrupt
+    try:
+        assert await reader == 'wait cancelled'
+    catch CancelledError:
+        # The public scheduler may deliver cancellation before the first turn.
+        pass
+    assert await source == 'export 1'
+
+    readers: list[task[int]] = []
+    dependency = start cycle_owner(readers)
+    other = start cycle_reader(dependency)
+    readers.append(other)
+    answer = await dependency
+    assert (answer == 64 or answer == 65) and await other == answer
+
+    # The observer settles the failure without retrieving it. Once the last
+    # reader drops the handle, the starter receives its original local error.
+    abandoned = start owner_failure([1])
+    observer = start abandon_handle(abandoned)
+    abandoned = start divide(1)
+    try:
+        await observer
+        while True:
+            await sleep(0)
+    catch Detail as err:
+        assert err.context == [9]
+    assert await abandoned == 35
+
+    producer = start progress('remote')
+    consumer = start consume_statuses(producer)
+    assert await consumer == 19
+    assert await producer == 17
+
+    gate[0] = 0
+    graph_gate = start owner_value(gate)
+    graph = start private_graph(graph_gate)
+    updates_seen = 0
+    async for update_pair in graph:
+        child_handle = update_pair[0]
+        lookup: fn(int) -> task[int] = x -> child_handle
+        inspected = start inspect_graph(update_pair, lookup)
+        cell_result = await graph
+        assert cell_result is update_pair[1]
+        assert not cell_result.value.done()
+        gate[0] = 1
+        assert await inspected == 123
+        updates_seen += 1
+    assert updates_seen == 1
+    cell_result = await graph
+    assert await cell_result.value == 41
+    original = start original_failure()
+    assert await original == 9
+
+    looped = start private_cycle()
+    cycle_value = await looped
+    if os.getenv('ISLAND_TEST_CANCEL_CYCLE') is not None:
+        assert cycle_value == 66
+    else:
+        assert cycle_value == 64 or cycle_value == 65
+    exports = start private_exports()
+    assert await exports == 21
+
+    parallel = start nested_parallel()
+    assert await parallel == 43
+
+    gate[0] = 0
+    source = start owner_value(gate)
+    family = start nested_waits(source)
+    finish = start release_nested(gate)
+    await finish
+    assert await family == 19
+    gate[0] = 0
+    source = start owner_value(gate)
+    detached = start detached_parent(source)
+    assert await detached == 4
+    gate[0] = 1
+
+    # main can return while an island still owns a timer or descriptor wait.
+    start after_pause('drain')
+    if os.getenv('ISLAND_TEST_UNREAD') is not None:
+        orphan_parent = start finish_before_orphan()
+        await orphan_parent
+
+# Each query decodes fresh mutable rows on the island that submitted it.
+async def db_count(conn: sqlite3.Connection) -> int:
+    rows = await conn.query('SELECT count(*) FROM entries')
+    return rows.rows[0][0].as_int()
+
+async def db_borrow(pool: sqlite3.Pool, entered: asyncio.Event) -> int:
+    entered.set()
+    conn = await pool.writer()
+    try:
+        return await db_count(conn)
+    finally:
+        conn.close()
+
+async def db_close(pool: sqlite3.Pool, entered: asyncio.Event):
+    entered.set()
+    await pool.close()
+
+async def db_waiter(pool: sqlite3.Pool, order: list[int], ticket: int):
+    order.append(ticket)
+    conn = await pool.writer()
+    try:
+        order.append(-ticket)
+    finally:
+        conn.close()
+
+async def database_handshakes():
+    pool = await sqlite3.connect_pool(':memory:')
+    conn = await pool.writer()
+    await conn.execute('CREATE TABLE entries (value)')
+    await conn.begin()
+    await conn.execute('INSERT INTO entries VALUES (1)')
+    first = start db_count(conn)
+    second = start db_count(conn)
+    assert await first == 1 and await second == 1
+
+    entered = asyncio.Event()
+    borrower = start db_borrow(pool, entered)
+    await entered.wait()
+    conn.close()
+    assert await borrower == 0
+
+    # The mutable order list keeps these waiters on the caller's island. Each
+    # reaches its first suspension before the caller gets its next turn.
+    held = await pool.writer()
+    order: list[int] = []
+    before = start db_waiter(pool, order, 1)
+    after = start db_waiter(pool, order, 2)
+    third = start db_waiter(pool, order, 3)
+    fourth = start db_waiter(pool, order, 4)
+    while len(order) < 4:
+        await sleep(0)
+    before.cancel()
+    try:
+        await before
+        assert False
+    catch CancelledError:
+        pass
+    held.close()
+    after.cancel()
+    try:
+        await after
+        assert False
+    catch CancelledError:
+        pass
+    await third
+    await fourth
+    assert order == [1, 2, 3, 4, -3, -4]
+
+    held = await pool.writer()
+    entered.clear()
+    closing = start db_close(pool, entered)
+    await entered.wait()
+    another = asyncio.Event()
+    survivor = start db_close(pool, another)
+    await another.wait()
+    try:
+        await pool.writer()
+        assert False
+    catch sqlite3.ClosedError:
+        pass
+    closing.cancel()
+    try:
+        await closing
+        assert False
+    catch CancelledError:
+        pass
+    held.close()
+    await survivor
+    await pool.close()
+    virtual = start read_virtual_constant()
+    assert await virtual == 3
+
+# A late generic override can reach mutable process state even though the
+# public signature and the independently started function take only scalars.
+class LocalLookup:
+    def get(self) -> int:
+        return 0
+
+class IndexedLookup[T](LocalLookup):
+    values: list[T] = []
+    override def get(self) -> int:
+        return computed(1)
+
+def lookup_value(obj: LocalLookup) -> int:
+    return obj.get()
+
+async def read_virtual_constant() -> int:
+    return lookup_value(IndexedLookup[int]())

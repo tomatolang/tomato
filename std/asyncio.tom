@@ -33,8 +33,8 @@
 #   Lock.acquire, the line where it called acquire and the line where the lock was last taken (Semaphore and Event are not named).
 #   Tasks are numbered as they start (main is 1), and that includes tasks this module starts: wait_for starts a timer task.
 #
-# The waits use three internal waits of the language (`_settle`, `_park`, `_unpark`; see await_settle in the compiler),
-# so a waiting task costs nothing while it waits: nothing polls.
+# Waiting tasks suspend until the runtime delivers completion, a signal or cancellation.
+# Lock and Semaphore reserve a permit for each waiter they signal.
 
 # A wait_for ran out of time. A subclass of the built-in TimeoutError, so `catch TimeoutError` handles this one and requests' too (D114a).
 export class TimeoutError(TimeoutError):
@@ -111,61 +111,15 @@ export async def wait_for[T](t: task[T], seconds: int | float) -> T:
         raise TimeoutError(f'the task took longer than {seconds} seconds', 'E438')
     return await t
 
-# The tasks waiting on one side of a queue, in the order they started waiting. A task that is woken holds a claim on one value
-# (or one free place) until it runs, so no later task can take it first.
-class _Line:
-    tasks: list[task[None]] = []
-    tickets: list[int] = []      # one per task, in the same order
-    claims: set[int] = {}   # the tickets of the tasks that were woken and have not run yet
-    next: int = 0
-
-    def join(self) -> int:
-        ticket = self.next
-        self.next += 1
-        self.tickets.append(ticket)
-        return ticket
-
-    # True when a handed-off turn had no successor; the caller must return its resource.
-    def cancel(self, ticket: int, forward: bool) -> bool:
-        if ticket in self.claims:
-            self.claims.remove(ticket)
-            if forward:
-                return not self.wake()
-        else:
-            for i in range(len(self.tickets)):
-                if self.tickets[i] == ticket:
-                    self.tickets.pop(i)
-                    self.tasks.pop(i)
-                    break
-        return False
-
-    # wait for a turn: gives the claim, which the caller gives back (claims.remove) as it takes what it was woken for
-    async def wait(self) -> int:
-        ticket = self.join()
-        try:
-            await _park(self.tasks)
-        catch Error as e:
-            self.cancel(ticket, True)
-            raise e
-        return ticket
-
-    # wake the first task in line, if there is one
-    def wake(self) -> bool:
-        while len(self.tasks) > 0:
-            t = self.tasks.pop(0)
-            ticket = self.tickets.pop(0)
-            if _unpark(t):                    # False when it was cancelled and has not run yet
-                self.claims.add(ticket)
-                return True
-        return False
-
 export class Queue[T]:
-    # the values, oldest first: those in `front` from its end to its start, then those in `back`
+    # The first items are in front, in reverse order. The rest are in back.
     private front: list[T] = []
     private back: list[T] = []
     const maxsize: int
-    private getters: _Line = _Line()
-    private putters: _Line = _Line()
+    private getters: list[Event] = []
+    private putters: list[Event] = []
+    private get_claims: list[Event] = []
+    private put_claims: list[Event] = []
 
     @init
     def make(self, maxsize: int = 0):
@@ -174,149 +128,146 @@ export class Queue[T]:
         self.maxsize = maxsize
 
     def qsize(self) -> int:
-        return len(self.front) + len(self.back)
+        return _queue_size(self)
 
     def empty(self) -> bool:
         return self.qsize() == 0
 
     def full(self) -> bool:
-        return self.maxsize > 0 and self.qsize() >= self.maxsize
+        return _queue_full(self)
+
+    # Keep the inline wait frame so a resumed one-worker operation takes its
+    # turn at the same point as the original FIFO wait.
+    async def private _wait(self, signal: Event):
+        await _permit_wait(signal)
 
     async def put(self, item: T):
-        if self.maxsize > 0 and self.qsize() + len(self.putters.claims) >= self.maxsize:
-            self.putters.claims.remove(await self.putters.wait())
-        self.back.append(item)
-        self.getters.wake()
+        signal = Event()
+        if not _queue_join(self, signal, True):
+            try:
+                await self._wait(signal)
+            catch Error as e:
+                _queue_cancel(self, signal, True)
+                raise e
+        _queue_put(self, signal, item)
 
     async def get(self) -> T:
-        promised = len(self.getters.claims)          # the first values are for tasks that were woken and have not run yet
-        if self.qsize() <= promised:
-            self.getters.claims.remove(await self.getters.wait())
-            promised = 0
-        if promised >= len(self.front):              # move the values put since into the list that gives them out
-            self.back.reverse()
-            self.back.extend(self.front)
-            self.front = self.back
-            self.back = []
-        item = self.front.pop(len(self.front) - 1 - promised)
-        self.putters.wake()
-        return item
+        signal = Event()
+        if not _queue_join(self, signal, False):
+            try:
+                await self._wait(signal)
+            catch Error as e:
+                _queue_cancel(self, signal, False)
+                raise e
+        return _queue_get(self, signal)
+
 
 # A release has no owner: any task may give up a held lock or semaphore permit.
 export class LockError(RuntimeError):
     pass
 
 export class Lock:
-    private held: bool = False
-    private line: _Line = _Line()
-    # The line where acquire last took the lock (0 when try_acquire did, or when it is free). It is a one-item list so that the
-    # runtime can read it when every task is waiting: a task parked in acquire is reported with this line, whoever holds the
-    # lock by then. Only Lock is reported this way: a Semaphore has no one holder to point at.
-    private taken_at: list[int] = [0]
+    private permits: Semaphore = Semaphore(1)
+    private taken_at: list[int] = [0]   # holder's call site, read at scheduler quiescence
 
     def locked(self) -> bool:
-        return self.held
+        return self.permits.locked()
 
     def waiting(self) -> int:
-        return len(self.line.tasks)
+        return _lock_waiting(self)
 
     def try_acquire(self) -> bool:
-        if self.held:
-            return False
-        self.held = True
-        self.taken_at[0] = 0
-        return True
+        return _lock_try(self, 0)
+
+    async def private _acquire_at(self, site: int):
+        if _lock_exact(self):
+            if _lock_try(self, site):
+                return
+        elif self.try_acquire():
+            _lock_site(self, site)
+            return
+        signal = Event()
+        if _lock_join(self, signal, site):
+            return
+        try:
+            await _permit_wait(signal, self.taken_at, site)
+        catch Error as e:
+            _sem_cancel(self.permits, signal)
+            raise e
+        _lock_claim(self, site)
 
     async def acquire(self):
-        if self.try_acquire():
-            self.taken_at[0] = _site()
-            return
-        ticket = self.line.join()
-        try:
-            await _park(self.line.tasks, self.taken_at)
-        catch Error as e:
-            if self.line.cancel(ticket, True):
-                self.held = False
-            raise e
-        self.line.claims.remove(ticket)
-        self.taken_at[0] = _site()
+        await self._acquire_at(_site())
 
     @open
     async def private _with_open(self) -> Lock:
-        await self.acquire()
-        self.taken_at[0] = _site()
+        if _lock_exact(self):
+            await self._acquire_at(_site())
+        else:
+            await self.acquire()
+            _lock_site(self, _site())
         return self
 
     @close
     def release(self):
-        if not self.held:
+        result = _lock_release(self)
+        if result == 1:
             raise LockError('cannot release an unlocked lock', 'E479')
-        if len(self.line.claims) > 0:
-            # the lock was handed to a waiter that has not run yet, so no task holds it that could release it
+        if result == 2:
             raise LockError('cannot release a lock that was already handed to a waiting task', 'E481')
-        self.taken_at[0] = 0         # the next holder sets it when it runs; until then no line is better than the old holder's
-        if not self.line.wake():
-            self.held = False
 
 export class Semaphore:
     private limit: int = 1
     private held: int = 0
-    private line: _Line = _Line()
+    private reserved: int = 0
+    private pending: list[Event] = []
 
     @init
     def make(self, value: int = 1):
         if value < 0:
             raise ValueError('a Semaphore value cannot be negative', 'E476')
-        self.limit = value
+        _sem_limit(self, value)
 
     def locked(self) -> bool:
-        return self.held + len(self.line.claims) >= self.limit
+        return _sem_locked(self)
 
     def try_acquire(self) -> bool:
         if self.locked():
             return False
-        self.held += 1
-        return True
+        return _sem_try(self)
 
     async def acquire(self):
         if self.try_acquire():
             return
-        ticket = self.line.join()
+        signal = Event()
+        if _sem_join(self, signal):       # a release may have arrived while allocating the signal
+            return
         try:
-            await _park(self.line.tasks)
+            await _permit_wait(signal)
         catch Error as e:
-            self.line.cancel(ticket, True)
+            _sem_cancel(self, signal)
             raise e
-        self.line.claims.remove(ticket)
-        self.held += 1
+        _sem_claim(self)
 
     def release(self):
-        if self.held == 0:
+        if not _sem_release(self):
             raise LockError('cannot release a semaphore above its initial value', 'E480')
-        self.held -= 1
-        self.line.wake()
 
 export class Event:
-    private flag: bool = False
-    private line: _Line = _Line()
+    # The native runtime uses this word to recognize a set/clear pulse that
+    # preceded reactor registration. Single-worker waits stay visible to the
+    # cycle collector through the ordinary list.
+    private generation: uint[length=64] = 0
+    private waiters: list[task[None]] = []
 
     def is_set(self) -> bool:
-        return self.flag
+        return _event_is_set(self)
 
     def set(self):
-        self.flag = True
-        while self.line.wake():
-            pass
+        _event_set(self)
 
     def clear(self):
-        self.flag = False
+        _event_clear(self)
 
     async def wait(self):
-        if not self.flag:
-            ticket = self.line.join()
-            try:
-                await _park(self.line.tasks)
-            catch Error as e:
-                self.line.cancel(ticket, False)
-                raise e
-            self.line.claims.remove(ticket)
+        await _event_wait(self)

@@ -117,8 +117,12 @@ mode = "debug"                         # tomato test uses debug
 
 ### Which tables a build reads (D94b)
 
-`[seeds]` always. `[test-seeds]` too when the build is for tests: `tomato test` does it, and the option `--test-seeds` does it for `run`,
-`build` and `compile` by hand (`tomato run --test-seeds tests/x.tom`). There is no `[seeds.ENTRY]` any more (D92b, replaced): a table
+Every build reads `[seeds]`. The `--test-seeds` option of `run`, `build` and `compile` also reads `[test-seeds]`
+and compiles the program for a single worker. For example, `tomato run --test-seeds tests/x.tom` runs
+`main` on one worker even with `TOMATO_THREADS=2` and no test dependencies. `tomato test` passes this
+option for every file. Selecting `--entry test` alone uses one worker but does not select test dependencies.
+
+There is no `[seeds.ENTRY]` any more (D92b, replaced): a table
 below `[seeds]` or `[test-seeds]` (`[seeds.test]`) is E590, whose message points at `[test-seeds]`. `[build.T]` still applies to the
 entry `x` when `T` is `x` or a prefix of it (the longer table wins, setting by setting, and `[build]` is the base); a plain
 `run` or `build` is entry `main`.

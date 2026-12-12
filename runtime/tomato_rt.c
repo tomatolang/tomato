@@ -4,8 +4,8 @@
  * (D35a); the type code indexes compiler-generated tables that describe the object's fields. A negative count
  * marks an immortal object, such as a string literal. A cycle collector frees reference cycles (D29d), and debug
  * mode reports objects that were never freed (D29c). */
-#if defined(TOMATO_REPL_HOST) && defined(__linux__)
-#define _GNU_SOURCE
+#if (defined(TOMATO_THREADED) || defined(TOMATO_REPL_HOST)) && defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
 #endif
 #include <ctype.h>
 #define NOINLINE __attribute__((noinline))
@@ -31,6 +31,14 @@
 #endif
 #endif
 
+#if defined(TOMATO_THREADED) && !defined(TOMATO_WASM) && !defined(__wasi__) && !defined(TOMATO_REPL_HOST)
+#define THREADED_NATIVE
+#define WORKER_LOCAL _Thread_local
+#include <pthread.h>
+#include <stdatomic.h>
+#else
+#define WORKER_LOCAL
+#endif
 #ifdef TOMATO_REPL_HOST
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -43,6 +51,54 @@ void *tomato_repl_function(void *code);
 #endif
 
 typedef struct { int64_t rc; int64_t type; } Hdr;
+typedef struct { Hdr h; int64_t bytes; int64_t chars; char data[]; } Str;
+#define CHUNK_SLOTS 4
+typedef struct { Str *s; int64_t *offsets; } ChunkIndex;
+typedef struct { void **items; int64_t n, cap; } PtrVec;
+
+/* Trial deletion, including recursive destruction, runs to completion on the island
+ * that owns the candidate roots. Its buffers must follow that island if it migrates. */
+typedef struct {
+    Hdr **roots, **stack, **garbage, **pending;
+    int64_t roots_n, roots_cap, stack_n, stack_cap;
+    int64_t garbage_n, garbage_cap, pending_n, pending_cap;
+    int64_t threshold, work, freed;
+    int collecting, destroying;
+} CycleCollector;
+
+#define TRACE_MAX 24
+typedef struct WorkerJob WorkerJob;
+typedef struct Unread Unread;
+typedef struct { void *frame, *cell; int64_t site; } LockWait;
+typedef struct {
+    ChunkIndex text_index[CHUNK_SLOTS];
+    int next_index;
+    CycleCollector gc;
+    const char *trace_functions[TRACE_MAX];
+    int trace_lines[TRACE_MAX], trace_count, trace_extra, caught_line;
+    Unread *unread;
+    int64_t unread_count, unread_capacity;
+#ifdef THREADED_NATIVE
+    WorkerJob *job;
+    struct WorkerReport *reports, *reports_tail;
+#endif
+    LockWait *lock_waits;
+    int64_t lock_count, lock_capacity;
+    PtrVec ready;
+    int64_t ready_head;
+} Island;
+
+#define ISLAND_INIT { .gc = { .threshold = 10000 } }
+static Island main_island = ISLAND_INIT;
+#ifdef THREADED_NATIVE
+/* A worker binds its exclusively owned island before entering generated code. */
+static _Thread_local Island *current_island;
+__attribute__((constructor)) static void bind_main_island(void) { current_island = &main_island; }
+static inline Island *running_island(void) { return current_island; }
+#else
+static inline Island *running_island(void) { return &main_island; }
+#endif
+
 
 /* Colored errors (docs/errors.md): only when standard error is a terminal, unless TOMATO_COLOR says always or never;
  * NO_COLOR turns color off. The same codes and layout as the `tomato` command and the website (which colors in
@@ -67,29 +123,33 @@ static int use_color(void) {
 
 /* The call trace of an error on its way out: the function and line where it was raised, then the line each caller was
  * at. The compiler emits these calls in debug mode only; a catch that handles the error clears the list. */
-#define TRACE_MAX 24
-static const char *trace_fn[TRACE_MAX];
-static int trace_line[TRACE_MAX], trace_n = 0, trace_more = 0;
-static int trace_caught = 0;
 /* A catch that handles an error clears the trace. The trace ends with the function that catches (a call that failed adds the line it
  * was at), so the entry before the last is the function the catch called and the line that function was at when the error left it:
  * kept for tomato_caught_line, which the test runner reports (the line in the test, not in testing.tom). */
-void tomato_trace_clear(void) { trace_caught = (trace_n >= 2 && trace_more == 0) ? trace_line[trace_n - 2] : 0; trace_n = 0; trace_more = 0; }
+void tomato_trace_clear(void) {
+    Island *owner = running_island();
+    owner->caught_line = owner->trace_count >= 2 && !owner->trace_extra ? owner->trace_lines[owner->trace_count - 2] : 0;
+    owner->trace_count = owner->trace_extra = 0;
+}
 /* A catch block with a bare `raise` keeps what its error was when it was caught: the line it was raised on, who raised it (the program
  * or the runtime) and the call trace so far (D110a). tomato_catch_restore puts them back when the block raises the error again, so
  * the error leaves as if nothing had caught it. The state is a text object, so the compiler's slots free it with the function. */
 typedef struct { int32_t line, rt, n, more; int32_t lines[TRACE_MAX]; const char *fns[TRACE_MAX]; } CatchState;
 /* The line the error that was last caught was at in the function the catch called: in debug mode only, which keeps the call trace
  * (0 in release mode, or when the trace was too long to keep). */
-int64_t tomato_caught_line(void) { return trace_caught; }
+int64_t tomato_caught_line(void) { return running_island()->caught_line; }
 void tomato_trace(const char *fn, int line) {
-    if (trace_n < TRACE_MAX) { trace_fn[trace_n] = fn; trace_line[trace_n] = line; trace_n++; }
-    else trace_more++;
+    Island *owner = running_island();
+    if (owner->trace_count < TRACE_MAX) {
+        owner->trace_functions[owner->trace_count] = fn;
+        owner->trace_lines[owner->trace_count++] = line;
+    } else owner->trace_extra++;
 }
 static void print_trace(void) {
+    Island *owner = running_island();
     const char *on = use_color() ? C_DIM : "", *off = use_color() ? C_OFF : "";
-    for (int i = 0; i < trace_n; i++) fprintf(stderr, "%s  at %s (line %d)%s\n", on, trace_fn[i], trace_line[i], off);
-    if (trace_more > 0) fprintf(stderr, "%s  ... and %d more calls%s\n", on, trace_more, off);
+    for (int i = 0; i < owner->trace_count; i++) fprintf(stderr, "%s  at %s (line %d)%s\n", on, owner->trace_functions[i], owner->trace_lines[i], off);
+    if (owner->trace_extra > 0) fprintf(stderr, "%s  ... and %d more calls%s\n", on, owner->trace_extra, off);
 }
 /* "error:" in bold red (or "warning:" in yellow), then the message in bold */
 static void print_head(const char *label, const char *color, const char *text, int len) {
@@ -119,22 +179,43 @@ extern const int32_t tomato_kinds[];
 extern const int32_t *const tomato_offsets[];
 extern int64_t tomato_parents[];  /* generated: the type code of each class's parent, or 0 */
 #endif
-static int64_t live_objects = 0;
+#if defined(THREADED_NATIVE) && !defined(TOMATO_RELEASE)
+/* Debug totals span allocation on one worker and the final free on another. */
+static _Atomic int64_t live_objects, live_bigs;
+#define COUNT_ADJUST(counter, d) atomic_fetch_add_explicit(&(counter), (d), memory_order_relaxed)
+#else
+static int64_t live_objects, live_bigs;
+#define COUNT_ADJUST(counter, d) ((counter) += (d))
+#endif
 #ifdef TOMATO_RELEASE   /* a release program does not report leaks, so it does not count live objects either */
 #define LIVE_ADJUST(d) ((void)0)
 #else
-#define LIVE_ADJUST(d) (live_objects += (d))
+#define LIVE_ADJUST(d) COUNT_ADJUST(live_objects, d)
 #endif
 /* big numbers are counted apart: they are owned values, so unlike objects they must balance even after an error unwound frames */
-static int64_t live_bigs = 0;
 #ifdef TOMATO_RELEASE
 #define BIG_ADJUST(d) ((void)0)
 #else
-#define BIG_ADJUST(d) (live_bigs += (d))
+#define BIG_ADJUST(d) COUNT_ADJUST(live_bigs, d)
 #endif
 
 /* The type word also carries the cycle collector's state in its upper bits (the type code is the low 32 bits). */
 #define TYPE_MASK 0xFFFFFFFFLL
+#ifdef THREADED_NATIVE
+#define F_HANDLE_VIEW (1LL << 45)    /* shared observation of an island-owned source frame */
+static void worker_export_changed(void);
+static void event_gc_step(void);
+/* Set on a Queue's private reference lists, before either can be shared. */
+#define F_QUEUE_BUFFER (1LL << 53)
+#endif
+#define F_SHARED (1LL << 34)     /* immutable header after publication; rc is then accessed atomically */
+static inline int is_shared(Hdr *h) {
+#ifdef THREADED_NATIVE
+    return (h->type & F_SHARED) != 0;
+#else
+    return 0;
+#endif
+}
 #define F_BUFFERED (1LL << 35)   /* in the collector's list of possible cycle roots */
 #define F_DEAD (1LL << 36)       /* reference count reached 0 while buffered: freed by the collector */
 enum { BLACK = 0, GRAY = 1, WHITE = 2, PURPLE = 3 };
@@ -167,11 +248,11 @@ static _Noreturn void out_of_memory(void) { tomato_fail_id(349, "out of memory")
 #ifdef TOMATO_STACK_GUARD
 /* A function that calls itself without end used to die with a bare segmentation fault. A fault just below the stack
  * (the guard page) is reported as an ordinary error instead; any other fault keeps its default behavior. */
-static char *stack_top, *stack_low;
+static WORKER_LOCAL uintptr_t stack_top, stack_low;
 static void on_fault(int sig, siginfo_t *info, void *ctx) {
     (void)ctx;
-    char *at = (char *)info->si_addr;
-    if (at >= stack_low - 65536 && at <= stack_top) {
+    uintptr_t at = (uintptr_t)info->si_addr;
+    if (stack_top && at >= stack_low && at <= stack_top) {
         static const char msg[] = "error[E350]: stack overflow: a function calls itself too deeply\n";
         static const char colored[] = "\033[1;31merror[E350]:\033[0m \033[1mstack overflow: a function calls itself too deeply\033[0m\n";
         fflush(stdout);
@@ -182,13 +263,42 @@ static void on_fault(int sig, siginfo_t *info, void *ctx) {
     tty_restore_signal();
     signal(sig, SIG_DFL);   /* not a stack overflow: return, and the fault happens again with the default action */
 }
-__attribute__((constructor)) static void install_stack_guard(void) {
+/* An alternate signal stack is per pthread, while sigaction installs a handler
+ * for the whole process. A native worker binds its own stack before running Tomato. */
+static int bind_stack_guard(void) {
+    uintptr_t top, low;
+#if defined(THREADED_NATIVE) && defined(__linux__)
+    pthread_attr_t attr;
+    void *base;
+    size_t size;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return 0;
+    int err = pthread_attr_getstack(&attr, &base, &size);
+    pthread_attr_destroy(&attr);
+    if (err) return 0;
+    low = (uintptr_t)base;
+    top = low + size;
+#elif defined(THREADED_NATIVE) && defined(__APPLE__)
+    top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    low = top - pthread_get_stacksize_np(pthread_self());
+#else
     struct rlimit rl; char here;
-    if (getrlimit(RLIMIT_STACK, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) return;
-    stack_top = &here + 65536; stack_low = &here - (rl.rlim_cur > 65536 ? rl.rlim_cur - 65536 : 0);
-    static char alt[65536];
-    stack_t ss; ss.ss_sp = alt; ss.ss_size = sizeof alt; ss.ss_flags = 0;
-    if (sigaltstack(&ss, NULL) != 0) return;
+    if (getrlimit(RLIMIT_STACK, &rl) != 0 || rl.rlim_cur == RLIM_INFINITY) return 0;
+    top = (uintptr_t)&here + 65536;
+    low = (uintptr_t)&here - (rl.rlim_cur > 65536 ? rl.rlim_cur - 65536 : 0);
+#endif
+    static WORKER_LOCAL char alt[65536];
+    stack_t ss;
+    if (sigaltstack(NULL, &ss) != 0) return 0;
+    if (ss.ss_flags & SS_DISABLE) {
+        ss.ss_sp = alt; ss.ss_size = sizeof alt; ss.ss_flags = 0;
+        if (sigaltstack(&ss, NULL) != 0) return 0;
+    }
+    stack_low = low > 65536 ? low - 65536 : 0;
+    stack_top = top;
+    return 1;
+}
+__attribute__((constructor)) static void install_stack_guard(void) {
+    if (!bind_stack_guard()) return;
     struct sigaction sa; memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_fault; sa.sa_flags = SA_SIGINFO | SA_ONSTACK; sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
@@ -377,7 +487,7 @@ int tomato_parse_bool(const char *text, int position) {
 
 /* x ** y for whole numbers (P57). The status goes in tomato_pow_overflow: 0 fine, 1 the result does not fit 64 bits,
    2 the exponent is negative. */
-int tomato_pow_overflow;
+WORKER_LOCAL int tomato_pow_overflow;
 int64_t tomato_ipow(int64_t x, int64_t y) {
     tomato_pow_overflow = 0;
     if (y < 0) { tomato_pow_overflow = 2; return 0; }
@@ -414,7 +524,7 @@ void tomato_fit_unsigned(uint64_t v, int bits, int position) {
  * header's type word, so freeing needs no size and no prefix. Memory is recycled within its class but never returned to
  * the operating system (chunks live until the program exits). Larger objects and the buffers that grow (list data, dict
  * tables, string builders) keep using malloc. Under AddressSanitizer, and with -DTOMATO_NO_POOL, every object uses
- * malloc so use-after-free and leak detection stay exact. The runtime is single-threaded: no locking. */
+ * malloc so use-after-free and leak detection stay exact. Each native worker owns its active free lists. */
 #if defined(__SANITIZE_ADDRESS__)
 #define TOMATO_NO_POOL 1
 #elif defined(__has_feature)
@@ -445,17 +555,61 @@ static inline void *huge_hint(void *p, size_t n) {
 #define POOL_BIG_CHUNK ((size_t)8 << 20)
 #ifndef TOMATO_NO_POOL
 typedef struct FreeCell { struct FreeCell *next; } FreeCell;
-static FreeCell *pool_free[POOL_MAX / 16 + 1];
-static char *pool_cur, *pool_end;
-static size_t pool_total;
+typedef struct SmallPool {
+    FreeCell *free_cells[POOL_MAX / 16 + 1];
+    char *cur, *end;
+    size_t total;
+#ifdef THREADED_NATIVE
+    struct SmallPool *next;
+#endif
+} SmallPool;
+#ifdef THREADED_NATIVE
+/* A size class identifies a cell regardless of its allocating worker. Free to the
+ * current worker. When a worker exits, lend its entire cache to a future worker. */
+static WORKER_LOCAL SmallPool *worker_pool;
+static SmallPool *idle_pools;
+static pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t pool_key_once = PTHREAD_ONCE_INIT;
+static pthread_key_t pool_key;
 
-NOINLINE static void *pool_refill(int64_t cls) {
+static void return_pool(void *value) {
+    SmallPool *pool = value;
+    worker_pool = NULL;
+    pthread_mutex_lock(&pool_mutex);
+    pool->next = idle_pools;
+    idle_pools = pool;
+    pthread_mutex_unlock(&pool_mutex);
+}
+
+static void make_pool_key(void) {
+    if (pthread_key_create(&pool_key, return_pool) != 0) out_of_memory();
+}
+
+NOINLINE static SmallPool *acquire_pool(void) {
+    pthread_once(&pool_key_once, make_pool_key);
+    pthread_mutex_lock(&pool_mutex);
+    SmallPool *pool = idle_pools;
+    if (pool) idle_pools = pool->next;
+    pthread_mutex_unlock(&pool_mutex);
+    if (!pool) pool = calloc(1, sizeof *pool);
+    if (!pool || pthread_setspecific(pool_key, pool) != 0) out_of_memory();
+    worker_pool = pool;
+    return pool;
+}
+
+static inline SmallPool *current_pool(void) { return worker_pool ? worker_pool : acquire_pool(); }
+#else
+static SmallPool main_pool;
+static inline SmallPool *current_pool(void) { return &main_pool; }
+#endif
+
+NOINLINE static void *pool_refill(SmallPool *pool, int64_t cls) {
     size_t need = (size_t)cls * 16;
-    if ((size_t)(pool_end - pool_cur) < need) {
+    if ((uintptr_t)pool->end - (uintptr_t)pool->cur < need) {
         size_t chunk = POOL_CHUNK;
         char *c;
 #if defined(TOMATO_STACK_GUARD) && defined(__linux__)
-        if (pool_total >= POOL_BIG_CHUNK) {            /* 2 MB pages (see huge_hint); untouched pages of the chunk cost nothing */
+        if (pool->total >= POOL_BIG_CHUNK) {            /* 2 MB pages (see huge_hint); untouched pages of the chunk cost nothing */
             void *q;
             chunk = POOL_BIG_CHUNK;
             c = posix_memalign(&q, HUGE_PAGE, chunk) == 0 ? huge_hint(q, chunk) : NULL;
@@ -463,11 +617,11 @@ NOINLINE static void *pool_refill(int64_t cls) {
 #endif
         c = malloc(chunk);
         if (!c) out_of_memory();
-        pool_total += chunk;
-        pool_cur = c; pool_end = c + chunk;
+        pool->total += chunk;
+        pool->cur = c; pool->end = c + chunk;
     }
-    void *p = pool_cur;
-    pool_cur += need;
+    void *p = pool->cur;
+    pool->cur += need;
     return p;
 }
 #endif
@@ -476,7 +630,13 @@ NOINLINE static void *pool_refill(int64_t cls) {
 static inline void obj_free(Hdr *h) {
 #ifndef TOMATO_NO_POOL
     int64_t cls = (h->type >> POOL_SHIFT) & 31;
-    if (cls) { FreeCell *c = (FreeCell *)h; c->next = pool_free[cls]; pool_free[cls] = c; return; }
+    if (cls) {
+        SmallPool *pool = current_pool();
+        FreeCell *c = (FreeCell *)h;
+        c->next = pool->free_cells[cls];
+        pool->free_cells[cls] = c;
+        return;
+    }
 #endif
     free(h);
 }
@@ -487,8 +647,9 @@ static inline void *obj_alloc(int64_t size, int64_t type, int zero) {
 #ifndef TOMATO_NO_POOL
     if (__builtin_expect(size <= POOL_MAX, 1)) {
         int64_t cls = (size + 15) >> 4;
-        FreeCell *c = pool_free[cls];
-        if (__builtin_expect(c != NULL, 1)) pool_free[cls] = c->next; else c = pool_refill(cls);
+        SmallPool *pool = current_pool();
+        FreeCell *c = pool->free_cells[cls];
+        if (__builtin_expect(c != NULL, 1)) pool->free_cells[cls] = c->next; else c = pool_refill(pool, cls);
         if (zero) memset((char *)c + sizeof(Hdr), 0, (size_t)cls * 16 - sizeof(Hdr));
         h = (Hdr *)c;
         type |= cls << POOL_SHIFT;
@@ -507,12 +668,11 @@ static inline void *obj_alloc(int64_t size, int64_t type, int zero) {
 ALWAYS void *tomato_alloc(int64_t size, int64_t type) { return obj_alloc(size, type, 1); }
 
 ALWAYS void tomato_retain(void *p) {
-    if (p && ((Hdr *)p)->rc > 0) ((Hdr *)p)->rc++;   /* an immortal object (rc < 0) is never counted */
+    if (!p) return;
+    Hdr *h = p;
+    if (is_shared(h)) { __atomic_fetch_add(&h->rc, 1, __ATOMIC_RELAXED); return; }
+    if (h->rc > 0) h->rc++;   /* an immortal object (rc < 0) is never counted */
 }
-
-static Hdr **roots;
-static int64_t roots_n, roots_cap;
-static int64_t gc_threshold = 10000;
 
 /* The common cases (a count that stays above zero on an object that is already a candidate root, or on a string) are
  * decided inline; everything else goes through the out-of-line slow paths. */
@@ -528,19 +688,39 @@ static inline int never_in_cycle(int64_t code) {
     return 0;
 }
 
+/* The caller owns a live reference, including while it tests the immutable header.
+ * The last release acquires preceding releases before destroying the graph. */
+static inline int shared_release(Hdr *h) {
+    if (!is_shared(h)) return 0;
+#ifdef THREADED_NATIVE
+    int view = (h->type & F_HANDLE_VIEW) != 0;
+#endif
+    int64_t before = __atomic_fetch_sub(&h->rc, 1, __ATOMIC_ACQ_REL);
+    if (before == 1) destroy_object(h);
+#ifdef THREADED_NATIVE
+    else if (view && before == 2) worker_export_changed();
+#endif
+    return 1;
+}
+
 ALWAYS void tomato_release(void *p) {
     if (!p) return;
     Hdr *h = p;
-    if (h->rc <= 0) return;                 /* immortal (negative) or already dead */
+    if (shared_release(h) || h->rc <= 0) return;                 /* immortal (negative) or already dead */
     if (--h->rc == 0) { destroy_object(h); return; }
     /* still referenced: it might be the last outside reference of a cycle */
-    if (hcolor(h) == PURPLE ? roots_n < gc_threshold : never_in_cycle(tcode(h))) return;
+    if (hcolor(h) == PURPLE ? running_island()->gc.roots_n < running_island()->gc.threshold : never_in_cycle(tcode(h))) return;
     possible_root(h);
 }
 
 /* Debug mode: objects still alive at exit were never released, usually a reference cycle (D29c). */
 #if !defined(TOMATO_WASM) && !defined(TOMATO_REPL_HOST)
-extern int32_t tomato_exc_seen;   /* set when any error was raised during the run */
+/* Generated code sets this process-wide flag when any worker raises. */
+#ifdef THREADED_NATIVE
+extern _Atomic int32_t tomato_exc_seen;
+#else
+extern int32_t tomato_exc_seen;
+#endif
 extern const char *tomato_class_names[];
 #endif
 
@@ -554,6 +734,9 @@ void tomato_leak_check(void) {
 #endif
     tomato_str_index_free();     /* the text index holds references to a few long strings */
     tomato_collect_cycles();     /* cycles are freed automatically (D29d), so only true leaks are left to report */
+#ifdef THREADED_NATIVE
+    event_gc_step();
+#endif
     /* Big numbers are owned values and every failing check frees the temporaries waiting in its expression, so they must balance even
      * after an error. Objects stay quiet after an error: an unwound frame can leave a cycle or a task frame behind. */
     if (live_bigs != 0) {
@@ -571,7 +754,6 @@ void tomato_leak_check(void) {
 }
 
 /* ---- strings: {header, byte length, character length, UTF-8 bytes}; type code 1 ---- */
-typedef struct { Hdr h; int64_t bytes; int64_t chars; char data[]; } Str;
 
 /* a new text of n bytes (the caller fills in the bytes and the number of characters; the 0 byte after them is written here) */
 static inline Str *str_alloc(int64_t n) {
@@ -605,20 +787,22 @@ void *tomato_str_from_cstr(const char *c) { return str_new(c, (int64_t)strlen(c)
 
 /* see CatchState, near the call trace */
 void *tomato_catch_save(int32_t line, int32_t rt) {
+    Island *owner = running_island();
     CatchState c;
     memset(&c, 0, sizeof c);
-    c.line = line; c.rt = rt; c.n = trace_n; c.more = trace_more;
-    for (int i = 0; i < trace_n; i++) { c.lines[i] = trace_line[i]; c.fns[i] = trace_fn[i]; }
+    c.line = line; c.rt = rt; c.n = owner->trace_count; c.more = owner->trace_extra;
+    for (int i = 0; i < owner->trace_count; i++) { c.lines[i] = owner->trace_lines[i]; c.fns[i] = owner->trace_functions[i]; }
     Str *s = str_alloc((int64_t)sizeof c);
     memcpy(s->data, &c, sizeof c);
     return s;
 }
 void tomato_catch_restore(void *state, int32_t *line, int32_t *rt) {
+    Island *owner = running_island();
     CatchState c;
     memcpy(&c, ((Str *)state)->data, sizeof c);
     *line = c.line; *rt = c.rt;
-    trace_n = c.n; trace_more = c.more;
-    for (int i = 0; i < c.n; i++) { trace_line[i] = c.lines[i]; trace_fn[i] = c.fns[i]; }
+    owner->trace_count = c.n; owner->trace_extra = c.more;
+    for (int i = 0; i < c.n; i++) { owner->trace_lines[i] = c.lines[i]; owner->trace_functions[i] = c.fns[i]; }
 }
 
 void *tomato_str_concat(void *a, void *b) {
@@ -647,11 +831,11 @@ int tomato_str_cmp(void *a, void *b) {
  * listed. A few strings are kept (the oldest is dropped first); more than that at once falls back to the plain scan. */
 #define CHUNK 64
 #define CHUNK_MIN_CHARS 256
-#define CHUNK_SLOTS 4
-static struct { Str *s; int64_t *offsets; } chunk_cache[CHUNK_SLOTS];
-static int chunk_next;
 
 static int64_t *chunk_index_of(Str *s) {
+    Island *owner = running_island();
+    ChunkIndex *chunk_cache = owner->text_index;
+    int chunk_next = owner->next_index;
     for (int k = 0; k < CHUNK_SLOTS; k++) if (chunk_cache[k].s == s) return chunk_cache[k].offsets;
     int64_t n = s->chars / CHUNK + 1;
     int64_t *offsets = malloc((size_t)n * sizeof(int64_t));
@@ -669,11 +853,12 @@ static int64_t *chunk_index_of(Str *s) {
     chunk_cache[chunk_next].offsets = offsets;
     tomato_retain(s);
     if (old) tomato_release(old);
-    chunk_next = (chunk_next + 1) % CHUNK_SLOTS;
+    owner->next_index = (chunk_next + 1) % CHUNK_SLOTS;
     return offsets;
 }
 
 void tomato_str_index_free(void) {
+    ChunkIndex *chunk_cache = running_island()->text_index;
     for (int k = 0; k < CHUNK_SLOTS; k++) {
         Str *old = chunk_cache[k].s;
         chunk_cache[k].s = NULL;
@@ -717,24 +902,40 @@ ALWAYS int32_t tomato_str_char_eq(void *a, int64_t i, void *b) {
     return str_char_eq_slow(s, i, t);
 }
 
+static Str *ascii_char(unsigned char lead) {
+    static Str *ascii[128];
+#ifdef THREADED_NATIVE
+    static pthread_mutex_t init = PTHREAD_MUTEX_INITIALIZER;
+    Str *cached = __atomic_load_n(&ascii[lead], __ATOMIC_ACQUIRE);
+    if (cached) return cached;
+    pthread_mutex_lock(&init);
+    Str *c = __atomic_load_n(&ascii[lead], __ATOMIC_RELAXED);
+#else
+    Str *c = ascii[lead];
+#endif
+    if (!c) {
+        c = str_new((const char *)&lead, 1);
+        c->h.rc = -1;
+        LIVE_ADJUST(-1);
+#ifdef THREADED_NATIVE
+        __atomic_store_n(&ascii[lead], c, __ATOMIC_RELEASE);
+#else
+        ascii[lead] = c;
+#endif
+    }
+#ifdef THREADED_NATIVE
+    pthread_mutex_unlock(&init);
+#endif
+    return c;
+}
+
 void *tomato_str_index(void *a, int64_t i) {
     Str *s = a;
     if (i < 0) i += s->chars;       /* a negative position counts from the end */
     if (i < 0 || i >= s->chars) return NULL;      /* the compiled code raises the error */
     int64_t from = char_offset(s, i);
     unsigned char lead = (unsigned char)s->data[from];
-    if (lead < 0x80) {      /* one ASCII character: a shared immortal string, no allocation */
-        static Str *ascii[128];
-        Str *c = ascii[lead];
-        if (!c) {
-            c = tomato_alloc((int64_t)sizeof(Str) + 2, 1);
-            c->data[0] = (char)lead; c->bytes = 1; c->chars = 1;
-            c->h.rc = -1;       /* immortal, like a string constant */
-            LIVE_ADJUST(-1);
-            ascii[lead] = c;
-        }
-        return c;
-    }
+    if (lead < 0x80) return ascii_char(lead);
     /* the lead byte and the continuation bytes after it, as count_chars counts a character: text read from a file may be
      * cut short or not UTF-8 at all, and the lead byte alone must not decide how far to read */
     int64_t to = from + 1;
@@ -2672,7 +2873,7 @@ void *tomato_str_strip(void *src) {
 }
 
 /* ---- files (bootstrap, D38a): a FILE* the program opens and closes itself ---- */
-static int open_errno;
+static WORKER_LOCAL int open_errno;
 
 #if !defined(TOMATO_WASM) && !defined(__wasi__)
 /* The standard streams by name. macOS opens /dev/stdout as a copy of descriptor 1, but Linux opens the file it points to
@@ -2815,7 +3016,7 @@ static void file_switch(FILE *f, int what) {
 static void file_to_reading(FILE *f) { if (plus_count > 0) file_switch(f, 1); }
 static void file_to_writing(FILE *f) { if (plus_count > 0) file_switch(f, 2); }
 
-static int read_errno;
+static WORKER_LOCAL int read_errno;
 /* read() gives the rest of the file, or NULL when the read fails (a directory, say) */
 void *tomato_file_read(void *fo) {
     FILE *f = ((File *)fo)->f;
@@ -2840,7 +3041,7 @@ void *tomato_file_read(void *fo) {
 
 /* The lines of a text file. readline gives the next line with its \n ('' at the end of the file); next_line gives NULL at the end
  * (for a loop over a File). Both give NULL, with tomato_file_read_failed 1, when the read itself fails. */
-static int file_read_failed;
+static WORKER_LOCAL int file_read_failed;
 static void *file_line(void *fo, int at_end_null) {
     FILE *f = ((File *)fo)->f;
     int64_t cap = 128, len = 0;
@@ -2880,7 +3081,7 @@ void *tomato_file_read_error(void) {
 /* write and close report failure (a full disk, a closed pipe, a permission): they return 0, or 1 with the reason kept
  * for tomato_file_write_error, and the compiled code raises the IOError. A failed fwrite may have buffered nothing and
  * a buffered one fails only when the buffer is flushed, so the close (and any later write) can report it. */
-static int write_errno;
+static WORKER_LOCAL int write_errno;
 int tomato_file_write(void *fo, void *s) {
     FILE *f = ((File *)fo)->f;
     size_t n = (size_t)((Str *)s)->bytes;
@@ -2959,60 +3160,155 @@ void *tomato_input(void *prompt) {
     return r;
 }
 
-/* ---- tasks (async). A task is a frame object made by the compiler (see FRAME_FIXED in the compiler): the sixteen-byte
+/* ---- tasks (async). A task is a frame object made by the compiler (see compile_async_function in the compiler): the sixteen-byte
  * object header, then eight-byte fields. The ones the runtime touches: the tasks waiting for it at byte 40, the text input
  * hands over at byte 88, the task that started it at byte 72. The scheduler loop itself is generated code, because the browser runs generated code in an
  * interpreter and a native function pointer could not reach it; the runtime only keeps the queues. */
-typedef struct { void **items; int64_t n, cap; } PtrVec;
-static PtrVec ready_q; static int64_t ready_head;
 typedef struct { void *frame; void *prompt; } InputWait;
 static InputWait *in_q; static int64_t in_n, in_cap, in_head;
 static int input_prompted;
 
+#ifdef THREADED_NATIVE
+static int worker_active, worker_busy, worker_events[2] = {-1, -1};
+static int worker_completions(void);
+static void worker_cancel(void *handle);
+static void worker_cancel_local(void *frame);
+static int event_cancel_wait(void *frame);
+static void event_gc_step(void);
+static void worker_ready_ticket(void *ticket);
+static void worker_request_close(int fd);
+static void worker_close_fd(int fd);
+static int worker_take_cancel(void *frame);
+static void worker_wait(void *frame, int kind, double seconds, int64_t fd, int64_t mode, void *view);
+static int worker_view_cycle(void *view, void *me);
+void *tomato_task_local(void *frame);
+static void worker_view_wait(void *view, void *frame);
+static void worker_publish_handle(void *frame);
+enum { WORKER_SLEEP = 1, WORKER_FD, WORKER_HANDLE, WORKER_STATUS, WORKER_EVENT };
+static int is_handle_view(void *frame) { return (((Hdr *)frame)->type & F_HANDLE_VIEW) != 0; }
+int64_t tomato_task_status(void *h) {
+    int64_t *status = (int64_t *)((char *)h + 32);
+    return is_handle_view(h) ? __atomic_load_n(status, __ATOMIC_ACQUIRE) : *status;
+}
+#define F_DIRECT_START (1LL << 44)  /* this start site selected a concrete async constructor */
+#define F_PERMIT_WAIT (1LL << 47) /* this leaf is waiting on its own one-shot semaphore signal */
+#define F_WAIT_CYCLE (1LL << 46) /* reactor refused this leaf's current await */
+#define F_REACTOR_TICKET (1LL << 45) /* scheduling-island proxy for one external wait */
+#define F_DISPATCHED (1LL << 43)    /* execution is owned by a worker */
+#endif
+#define F_RETRIEVED (1LL << 37)       /* the task's error was taken by an await, or handed to its starter */
 #define F_CANCEL (1LL << 38)     /* cancelled: CancelledError is raised at the task's next wait */
 #define F_PARKED (1LL << 39)     /* parked by await _park (std/asyncio) */
 #define F_INLINE (1LL << 40)     /* made by await f(...): only the awaiting task waits on it, nobody else can hold it */
 #define F_LOCK_WAIT (1LL << 41)  /* parked in Lock.acquire, for deadlock diagnostics */
+/* Generated native frames place a zero-initialized i64 after eleven i64s
+ * (including the header) and three pointers, before the variable-width result.
+ * The ordinary and browser ABIs keep their existing type-word flags. */
+#ifdef THREADED_NATIVE
+static inline int64_t *task_flags(void *frame) {
+    _Static_assert(sizeof(void *) == 8, "native worker ABI requires 64-bit pointers");
+    return (int64_t *)((char *)frame + 112);
+}
+static inline int task_has(void *frame, int64_t flag) {
+    return (__atomic_load_n(task_flags(frame), __ATOMIC_ACQUIRE) & flag) != 0;
+}
+static inline void task_set(void *frame, int64_t flag) {
+    __atomic_fetch_or(task_flags(frame), flag, __ATOMIC_ACQ_REL);
+}
+static inline int task_take(void *frame, int64_t flag) {
+    return (__atomic_fetch_and(task_flags(frame), ~flag, __ATOMIC_ACQ_REL) & flag) != 0;
+}
+#else
+static inline int task_has(void *frame, int64_t flag) { return (((Hdr *)frame)->type & flag) != 0; }
+static inline void task_set(void *frame, int64_t flag) { ((Hdr *)frame)->type |= flag; }
+static inline int task_take(void *frame, int64_t flag) {
+    int set = task_has(frame, flag);
+    ((Hdr *)frame)->type &= ~flag;
+    return set;
+}
+#endif
 /* The tasks parked in Lock.acquire, in the order they started waiting, each with the lock's cell: a one-item list[int] that
  * holds the line where the lock was last taken, which the lock keeps up to date. The cell is kept alive by the parked frame
  * (it holds the lock), and the entry goes before the frame does (lock_wait_clear), so no reference is kept here. */
-typedef struct { void *frame; void *cell; } LockWait;
-static LockWait *lw_q; static int64_t lw_n, lw_cap;
-/* Removal searches from the front and moves the tail: tasks wake in FIFO order, so the entry is nearly always first and the move is
- * 16 bytes per task still queued. That only matters for a lock with a very long queue; then an index kept in the frame would be O(1). */
-static void lock_wait_clear(Hdr *h) {
-    if (!(h->type & F_LOCK_WAIT)) return;
-    h->type &= ~F_LOCK_WAIT;
-    for (int64_t i = 0; i < lw_n; i++)
-        if (lw_q[i].frame == h) { memmove(lw_q + i, lw_q + i + 1, (size_t)(lw_n - i - 1) * sizeof *lw_q); lw_n--; break; }
+static void lock_wait_add(void *frame, void *cell, int64_t site) {
+    Island *owner = running_island();
+    if (owner->lock_count == owner->lock_capacity) {
+        owner->lock_capacity = owner->lock_capacity ? owner->lock_capacity * 2 : 8;
+        owner->lock_waits = realloc(owner->lock_waits, (size_t)owner->lock_capacity * sizeof(LockWait));
+        if (!owner->lock_waits) out_of_memory();
+    }
+    task_set(frame, F_LOCK_WAIT);
+    owner->lock_waits[owner->lock_count++] = (LockWait){frame, cell, site};
+}
+
+static void lock_wait_clear(Hdr *frame) {
+    if (!task_take(frame, F_LOCK_WAIT)) return;
+    Island *owner = running_island();
+    for (int64_t i = 0; i < owner->lock_count; i++) {
+        if (owner->lock_waits[i].frame == frame) {
+            owner->lock_count--;
+            memmove(owner->lock_waits + i, owner->lock_waits + i + 1,
+                    (size_t)(owner->lock_count - i) * sizeof(LockWait));
+            return;
+        }
+    }
 }
 static int64_t task_count;
 /* number a task when it starts (the first task is 1): a deadlock report names it by this, in byte 56, which is otherwise
  * only used once a task has failed */
-void tomato_task_number(void *h) { *(int64_t *)((char *)h + 56) = ++task_count; }
+void tomato_task_number(void *h) {
+#ifdef THREADED_NATIVE
+    *(int64_t *)((char *)h + 56) = __atomic_add_fetch(&task_count, 1, __ATOMIC_RELAXED);
+#else
+    *(int64_t *)((char *)h + 56) = ++task_count;
+#endif
+}
 void tomato_task_cancel(void *h);
 
 void tomato_q_push(void *f) {
+    Island *owner = running_island();
+    PtrVec *q = &owner->ready;
     tomato_retain(f);
-    if (ready_q.n == ready_q.cap) {
-        if (ready_head > 0) { memmove(ready_q.items, ready_q.items + ready_head, (size_t)(ready_q.n - ready_head) * sizeof(void *)); ready_q.n -= ready_head; ready_head = 0; }
-        if (ready_q.n == ready_q.cap) {
-            ready_q.cap = ready_q.cap ? ready_q.cap * 2 : 16;
-            ready_q.items = realloc(ready_q.items, (size_t)ready_q.cap * sizeof(void *));
-            if (!ready_q.items) out_of_memory();
-        }
+    if (q->n == q->cap && owner->ready_head > 0) {
+        q->n -= owner->ready_head;
+        memmove(q->items, q->items + owner->ready_head, (size_t)q->n * sizeof *q->items);
+        owner->ready_head = 0;
     }
-    ready_q.items[ready_q.n++] = f;
+    if (q->n == q->cap) {
+        q->cap = q->cap ? q->cap * 2 : 16;
+        q->items = realloc(q->items, (size_t)q->cap * sizeof *q->items);
+        if (!q->items) out_of_memory();
+    }
+    q->items[q->n++] = f;
 }
 
 void *tomato_q_pop(void) {
-    if (ready_head >= ready_q.n) { ready_head = 0; ready_q.n = 0; return NULL; }
-    return ready_q.items[ready_head++];
+    Island *owner = running_island();
+#ifdef THREADED_NATIVE
+    if (owner == &main_island && worker_events[0] >= 0) {
+        worker_completions();
+        while (owner->ready_head < owner->ready.n) {
+            void *frame = owner->ready.items[owner->ready_head];
+            if (!task_has(frame, F_REACTOR_TICKET)) break;
+            owner->ready_head++;
+            worker_ready_ticket(frame);
+            tomato_release(frame);
+        }
+    }
+#endif
+#ifdef THREADED_NATIVE
+    if (owner == &main_island) event_gc_step();
+#endif
+    if (owner->ready_head >= owner->ready.n) {
+        owner->ready_head = owner->ready.n = 0;
+        return NULL;
+    }
+    return owner->ready.items[owner->ready_head++];
 }
 
 /* a task about to wait that was cancelled while it ran does not wait: it is made ready, so it raises at once */
 static int cancelled_before_wait(void *me) {
-    if (!(((Hdr *)me)->type & F_CANCEL)) return 0;
+    if (!task_has(me, F_CANCEL)) return 0;
     tomato_q_push(me);
     return 1;
 }
@@ -3020,20 +3316,28 @@ static int cancelled_before_wait(void *me) {
 /* 1 when me waiting for h would never end: h is me, or h waits (through awaits, which are recorded at byte 80) for me. A wait for a
  * task made with start is refused first, and the generated code raises an error instead (tomato_task_wait is not called). */
 int32_t tomato_task_cycle(void *h, void *me) {
-    for (void *x = h; x; x = (void *)(uintptr_t)*(uint64_t *)((char *)x + 80))
+    for (void *x = h; x; x = (void *)(uintptr_t)*(uint64_t *)((char *)x + 80)) {
         if (x == me) return 1;
+#ifdef THREADED_NATIVE
+        if (is_handle_view(x)) return worker_view_cycle(x, me);
+#endif
+    }
     return 0;
 }
 
 void tomato_task_wait(void *h, void *me) {
     int pass_on = 0;
-    if (((Hdr *)me)->type & F_CANCEL) {
-        if (((Hdr *)h)->type & F_INLINE) { ((Hdr *)me)->type &= ~F_CANCEL; pass_on = 1; }    /* D76b: into the call it awaits */
+    if (task_has(me, F_CANCEL)) {
+        if (task_has(h, F_INLINE)) { task_take(me, F_CANCEL); pass_on = 1; }    /* D76b: into the call it awaits */
         else { tomato_q_push(me); return; }
     }
+#ifdef THREADED_NATIVE
+    h = tomato_task_local(h);
+    if (is_handle_view(h)) { worker_view_wait(h, me); return; }
+#endif
     /* an awaited call runs before its caller waits for it, so the cycle can only close here: in await wait_for(me, 5) the call is
      * already waiting for me. It is cancelled, which breaks the cycle at once (the caller sees CancelledError from it). */
-    int cycle = (((Hdr *)h)->type & F_INLINE) && tomato_task_cycle(h, me);
+    int cycle = task_has(h, F_INLINE) && tomato_task_cycle(h, me);
     PtrVec *v = *(PtrVec **)((char *)h + 40);
     if (!v) { v = calloc(1, sizeof *v); if (!v) out_of_memory(); *(PtrVec **)((char *)h + 40) = v; }
     if (v->n == v->cap) {
@@ -3048,14 +3352,17 @@ void tomato_task_wait(void *h, void *me) {
 }
 
 void tomato_wake_waiters(void *h) {
+#ifdef THREADED_NATIVE
+    worker_publish_handle(h);
+#endif
     PtrVec *v = *(PtrVec **)((char *)h + 40);
     if (!v) return;
-    Hdr *x = h;
-    if (x->type & F_INLINE) {
+    if (task_has(h, F_INLINE)) {
         /* a status nobody can read: the awaiting task waits for the end only, and stays linked so that a cancel finds this task */
         if (*(int64_t *)((char *)h + 32) == 0) return;
         /* cancelled, but it ended without another wait: the awaiting task raises at its own next wait */
-        if (x->type & F_CANCEL) { x->type &= ~F_CANCEL; for (int64_t i = 0; i < v->n; i++) ((Hdr *)v->items[i])->type |= F_CANCEL; }
+        if (task_take(h, F_CANCEL))
+            for (int64_t i = 0; i < v->n; i++) task_set(v->items[i], F_CANCEL);
     }
     for (int64_t i = 0; i < v->n; i++) { *(uint64_t *)((char *)v->items[i] + 80) = 0; tomato_q_push(v->items[i]); tomato_release(v->items[i]); }
     v->n = 0;
@@ -3167,6 +3474,9 @@ static double clock_now(void) {
 
 void tomato_sleep_wait(void *frame, double seconds) {
     if (cancelled_before_wait(frame)) return;
+#ifdef THREADED_NATIVE
+    if (running_island()->job) { worker_wait(frame, WORKER_SLEEP, seconds, 0, 0, NULL); return; }
+#endif
     if (clock_is_real()) net_wait_begins();      /* real time: the clock follows the real one from the first sleep (D160a) */
     if (sl_origin < 0) sl_origin = real_seconds();
     if (!(seconds > 0)) seconds = 0;
@@ -3663,7 +3973,7 @@ static void fd_register(int fd, int mode, int delta) { (void)fd; (void)mode; (vo
 #endif
 
 /* Blocking jobs own only C memory. Workers publish results under the pool mutex and signal a pipe. The scheduler owns
- * the waiting frames, the per-resource lanes, and each caller's claim on a result. A lane advances only when both the
+ * the waiting frames. Submitting islands and the scheduler serialize lane updates and result claims. A lane advances when the
  * worker and the caller have let go, so cancellation and result cleanup happen before the next job can use the resource. */
 typedef struct BlockingJob BlockingJob;
 typedef struct {
@@ -3679,8 +3989,8 @@ struct BlockingJob {
     BlockingJob *lane_next, *queue_next, *wait_next;
     BlockingJob **wait_link;             /* scheduler only */
     void *frame;                         /* scheduler only */
-    size_t slot;                         /* scheduler only, one-based while registered */
-    int owned, complete, releases_resource; /* scheduler only */
+    size_t slot;                         /* admission lock, one-based while registered */
+    int owned, complete, releases_resource; /* admission lock once submitted */
     int cancelled, running;              /* pool mutex */
 };
 typedef struct { BlockingJob *head, *tail; size_t count; } BlockingQueue;
@@ -3691,7 +4001,19 @@ static BlockingQueue blocking_pending, blocking_urgent, blocking_done;
 static size_t blocking_idle;             /* pool mutex, regular workers waiting for work */
 static BlockingJob *blocking_waiters;
 static int blocking_events[2] = {-1, -1};
-static size_t blocking_active;           /* jobs sent to the workers, awaiting scheduler drain */
+/* The admission lock orders lane, handle table and result-claim changes. C workers
+ * take only blocking_lock. Only the reactor edits fd registrations or waiter frames. */
+#ifdef THREADED_NATIVE
+static pthread_mutex_t blocking_admission = PTHREAD_MUTEX_INITIALIZER;
+static void blocking_enter(void) { pthread_mutex_lock(&blocking_admission); }
+static void blocking_leave(void) { pthread_mutex_unlock(&blocking_admission); }
+static _Atomic size_t blocking_active;
+static int blocking_registered;          /* reactor only */
+#else
+static void blocking_enter(void) {}
+static void blocking_leave(void) {}
+static size_t blocking_active;
+#endif
 static BlockingJob **blocking_handles;
 static size_t blocking_handles_n;
 
@@ -3799,7 +4121,9 @@ static int blocking_start(void) {
         blocking_events[0] = blocking_events[1] = -1;
         return error;
     }
+#ifndef THREADED_NATIVE
     fd_register(blocking_events[0], 1, 1);
+#endif
     return 0;
 }
 
@@ -3874,8 +4198,9 @@ static int64_t blocking_handle(BlockingJob *job) {
 
 static void blocking_wait(int64_t id, void *frame) {
     if (cancelled_before_wait(frame)) return;
+    blocking_enter();
     BlockingJob *job = id > 0 && (uint64_t)id <= blocking_handles_n ? blocking_handles[id - 1] : NULL;
-    if (!job || job->complete || job->frame) { tomato_q_push(frame); return; }
+    if (!job || job->complete || job->frame) { blocking_leave(); tomato_q_push(frame); return; }
     net_wait_begins();
     tomato_retain(frame);
     job->frame = frame;
@@ -3883,6 +4208,7 @@ static void blocking_wait(int64_t id, void *frame) {
     job->wait_link = &blocking_waiters;
     if (blocking_waiters) blocking_waiters->wait_link = &job->wait_next;
     blocking_waiters = job;
+    blocking_leave();
 }
 
 static void blocking_unlink_waiter(BlockingJob *job) {
@@ -3899,7 +4225,9 @@ static int blocking_cancel_frame(void *frame) {
         if (job->frame != frame) continue;
         blocking_unlink_waiter(job);
         /* Jobs with an interrupt hook may be abandoned. Cleanup jobs always finish, even with no waiter. */
+        blocking_enter();
         if (job->interrupt) blocking_cancel(job);
+        blocking_leave();
         return 1;
     }
     return 0;
@@ -3919,6 +4247,7 @@ static int blocking_step(void) {
     int ready = 0;
     while (job) {
         BlockingJob *next = job->queue_next;
+        blocking_enter();
         blocking_active--;
         job->complete = 1;
         if (job->frame) {
@@ -3927,6 +4256,7 @@ static int blocking_step(void) {
             ready++;
         }
         if (!job->owned) blocking_retire(job);
+        blocking_leave();
         job = next;
     }
     return ready;
@@ -3941,6 +4271,9 @@ static int blocking_step(void) { return 0; }
 #endif
 
 void tomato_fd_wait(void *frame, int64_t fd, int64_t mode) {
+#ifdef THREADED_NATIVE
+    if (running_island()->job) { worker_wait(frame, WORKER_FD, 0, fd, mode, NULL); return; }
+#endif
 #if !defined(TOMATO_WASM) && !defined(__wasi__)
     /* The internal wait shares the compiler's descriptor-wait lowering. Mode 3 takes a job handle instead of an fd. */
     if (mode == 3) {
@@ -3987,7 +4320,7 @@ static int fd_cancel_frame(void *frame) {
  * the process can have open (poll refuses more than RLIMIT_NOFILE); slot[i] says which pollfd wait i uses */
 static int64_t fd_poll_set(struct pollfd **out, int64_t **slot) {
     static int64_t *of; static int64_t of_n;      /* by descriptor: its pollfd + 1 in this set, or 0 (all 0 between calls) */
-    struct pollfd *p = malloc((size_t)(fd_n + 2) * sizeof *p);
+    struct pollfd *p = malloc((size_t)(fd_n + 3) * sizeof *p); /* stdin and both completion pipes */
     int64_t *at = malloc((size_t)(fd_n + 1) * sizeof *at);
     if (!p || !at) out_of_memory();
     int64_t m = 0;
@@ -4013,9 +4346,17 @@ static int64_t fd_poll_set(struct pollfd **out, int64_t **slot) {
 /* wait up to ms for a listed descriptor (and for libcurl when requests are running) */
 static void io_block(int ms) {
     if (ms < 0) ms = 0;
-    if (fd_n == 0 && in_head >= in_n && !blocking_active) { http_block(ms); return; }
+    int completion_fd = -1;
+#ifdef THREADED_NATIVE
+    if (worker_active) completion_fd = worker_events[0];
+    if (blocking_active && !blocking_registered) {
+        fd_register(blocking_events[0], 1, 1);
+        blocking_registered = 1;
+    }
+#endif
+    if (completion_fd < 0 && !blocking_active && fd_n == 0 && in_head >= in_n) { http_block(ms); return; }
 #ifdef FD_KERNEL_SET
-    if (fd_backend >= 0 && in_head >= in_n) {     /* a task waiting for input also watches descriptor 0: the poll set below does that */
+    if (completion_fd < 0 && fd_backend >= 0 && in_head >= in_n) {     /* a task waiting for input also watches descriptor 0: the poll set below does that */
         if (http_active > 0) {
             struct { int fd; short events, revents; } w = {fd_backend, 1, 0};
             int n; cu.multi_poll(cu.multi, &w, 1, ms, &n);
@@ -4032,6 +4373,7 @@ static void io_block(int ms) {
         p[m].fd = 0; p[m].events = POLLIN; p[m].revents = 0; m++;
     }
     if (blocking_active) p[m++] = (struct pollfd){blocking_events[0], POLLIN, 0};
+    if (completion_fd >= 0) p[m++] = (struct pollfd){completion_fd, POLLIN, 0};
     if (http_active > 0) {
         struct { int fd; short events, revents; } *w = malloc((size_t)m * sizeof *w);    /* struct curl_waitfd */
         if (!w) out_of_memory();
@@ -4213,7 +4555,11 @@ int tomato_sched_idle(void) {
     if (ready > 0) return 1;
     if (input_waiting()) { net_wait_begins(); s = sleeper_first(); }
     #endif
-    if (http_active > 0 || fd_n > 0 || in_head < in_n || blocking_waiting()
+    int work_pending = 0;
+#ifdef THREADED_NATIVE
+    work_pending = worker_busy;
+#endif
+    if (http_active > 0 || fd_n > 0 || in_head < in_n || work_pending || blocking_waiting()
 #if !defined(TOMATO_WASM) && !defined(__wasi__)
         || (s >= 0 && blocking_active)
 #endif
@@ -4229,13 +4575,17 @@ int tomato_sched_idle(void) {
             io_block(ms);
             clock_catch_up(s);
             int woke = blocking_step();
+#ifdef THREADED_NATIVE
+            if (worker_active) woke += worker_completions();
+            work_pending = worker_busy;
+#endif
             if (http_active > 0) woke += http_step();
             woke += fd_step();
             #if !defined(TOMATO_WASM) && !defined(__wasi__)
             woke += input_step(woke == 0);
             #endif
             if (woke > 0) return 1;
-            if (http_active <= 0 && fd_n <= 0 && in_head >= in_n && !blocking_waiting()
+            if (http_active <= 0 && fd_n <= 0 && in_head >= in_n && !work_pending && !blocking_waiting()
 #if !defined(TOMATO_WASM) && !defined(__wasi__)
                 && !(s >= 0 && blocking_active)
 #endif
@@ -4255,34 +4605,74 @@ int tomato_sched_idle(void) {
     return 0;
 }
 
-/* ---- cancelling a task (D58d). The flag is a bit in the frame header; the task raises CancelledError at its next wait
+/* ---- cancelling a task (D58d). The frame records the request; the task raises CancelledError at its next wait
  * (generated code asks tomato_task_cancelled at the start and after every wait). A task that is waiting is taken out of
  * whatever it waits in (sleepers, the input queue, the waiters of another task) and made ready, so it raises at once. */
 
 
 int32_t tomato_task_cancelled(void *h) {
-    Hdr *x = h;
-    if (!(x->type & F_CANCEL)) return 0;
-    x->type &= ~F_CANCEL;
-    return 1;
+    int cancelled = task_take(h, F_CANCEL);
+#ifdef THREADED_NATIVE
+    if (running_island()->job && worker_take_cancel(h)) cancelled = 1;
+    if (cancelled) task_take(h, F_WAIT_CYCLE);
+#endif
+    return cancelled;
 }
 
 /* a new task that nothing has run or started yet */
 int32_t tomato_task_unstarted(void *h) {
+#ifdef THREADED_NATIVE
+    if (is_handle_view(h)) return 0;
+#endif
     char *f = h;
     return *(int64_t *)(f + 24) == 0 && *(int64_t *)(f + 32) == 0 && *(int64_t *)(f + 72) == 0;
 }
-void tomato_task_inline(void *h) { ((Hdr *)h)->type |= F_INLINE; }
+void tomato_task_inline(void *h) { task_set(h, F_INLINE); }
+
+/* The target owns the waiter's reference until cancellation unlinks it.
+ * Only the island that owns both links calls this helper. */
+static int task_unlink_waiter(void *frame) {
+    uint64_t *awaiting = (uint64_t *)((char *)frame + 80);
+    void *target = (void *)(uintptr_t)*awaiting;
+    if (!target) return 0;
+    PtrVec *waiters = *(PtrVec **)((char *)target + 40);
+    *awaiting = 0;
+    for (int64_t i = 0; waiters && i < waiters->n; i++) {
+        if (waiters->items[i] != frame) continue;
+        waiters->n--;
+        memmove(waiters->items + i, waiters->items + i + 1, (size_t)(waiters->n - i) * sizeof(void *));
+        tomato_release(frame);
+        return 1;
+    }
+    return 0;
+}
 
 void tomato_task_cancel(void *h) {
+#ifdef THREADED_NATIVE
+    h = tomato_task_local(h);
+    if (is_handle_view(h)) {
+        task_set(h, F_CANCEL);
+        worker_export_changed();
+        return;
+    }
+#endif
     if (*(int64_t *)((char *)h + 32) != 0) return;            /* already finished */
+#ifdef THREADED_NATIVE
+    if (task_has(h, F_DISPATCHED)) { worker_cancel(h); return; }
+#endif
     /* a task waiting in await f(...) is cancelled where it really waits, inside f (and so on down): CancelledError starts at the
      * innermost wait and comes back out through each await, as one error. Waiting on a task made with start, only the waiter is
      * cancelled (D58d), since others may hold that task. */
     void *child = (void *)(uintptr_t)*(uint64_t *)((char *)h + 80);
-    if (child && (((Hdr *)child)->type & F_INLINE) && *(int64_t *)((char *)child + 32) == 0) { tomato_task_cancel(child); return; }
-    ((Hdr *)h)->type |= F_CANCEL;
+    if (child && task_has(child, F_INLINE) && *(int64_t *)((char *)child + 32) == 0) { tomato_task_cancel(child); return; }
+    task_set(h, F_CANCEL);
+#ifdef THREADED_NATIVE
+    if (running_island()->job) { worker_cancel_local(h); return; }
+#endif
     int waiting = 0;
+#ifdef THREADED_NATIVE
+    waiting = event_cancel_wait(h);
+#endif
     for (int64_t i = 0; i < sl_n; i++)
         if (sl_q[i].frame == h) {
             memmove(sl_q + i, sl_q + i + 1, (size_t)(sl_n - i - 1) * sizeof *sl_q); sl_n--;
@@ -4296,20 +4686,10 @@ void tomato_task_cancel(void *h) {
             tomato_release(h); waiting = 1;
         }
     if (!waiting && http_cancel_frame(h)) waiting = 1;
-    if (!waiting && (((Hdr *)h)->type & F_PARKED)) { ((Hdr *)h)->type &= ~F_PARKED; lock_wait_clear(h); waiting = 1; }
+    if (!waiting && task_take(h, F_PARKED)) { lock_wait_clear(h); waiting = 1; }
     if (!waiting && fd_cancel_frame(h)) waiting = 1;
     if (!waiting && blocking_cancel_frame(h)) waiting = 1;
-    void *on = waiting ? NULL : (void *)(uintptr_t)*(uint64_t *)((char *)h + 80);
-    if (on) {
-        PtrVec *v = *(PtrVec **)((char *)on + 40);
-        for (int64_t i = 0; v && i < v->n; i++)
-            if (v->items[i] == h) {
-                memmove(v->items + i, v->items + i + 1, (size_t)(v->n - i - 1) * sizeof(void *)); v->n--;
-                tomato_release(h); waiting = 1; break;
-            }
-        *(uint64_t *)((char *)h + 80) = 0;
-    }
-    if (waiting) tomato_q_push(h);
+    if (waiting || task_unlink_waiter(h)) tomato_q_push(h);
 }
 
 /* The repl runs the whole session again from the top for every piece it is given, and prints a mark (compiler/src/cli_repl.tom) when the earlier lines are
@@ -4687,27 +5067,74 @@ void tomato_park(void *frame, void *list, void *cell) {
     tomato_retain(frame);
     *(int64_t *)tomato_list_push(list, 8) = (int64_t)(uintptr_t)frame;
     if (cancelled_before_wait(frame)) return;
-    ((Hdr *)frame)->type |= F_PARKED;
-    if (cell) {
-        if (lw_n == lw_cap) {
-            lw_cap = lw_cap ? lw_cap * 2 : 8;
-            lw_q = realloc(lw_q, (size_t)lw_cap * sizeof *lw_q);
-            if (!lw_q) out_of_memory();
-        }
-        ((Hdr *)frame)->type |= F_LOCK_WAIT;
-        lw_q[lw_n].frame = frame; lw_q[lw_n].cell = cell; lw_n++;
-    }
+    task_set(frame, F_PARKED);
+    if (cell) lock_wait_add(frame, cell, *(int64_t *)((char *)frame + 48));
 }
 
 /* make a parked task ready again (the caller has taken it out of its list); 0 when it is not parked */
 int32_t tomato_unpark(void *frame) {
     Hdr *h = frame;
-    if (!(h->type & F_PARKED)) return 0;
-    h->type &= ~F_PARKED;
+    if (!task_take(h, F_PARKED)) return 0;
     lock_wait_clear(h);
     tomato_q_push(frame);
     return 1;
 }
+
+/* The two private fields of std asyncio.Event follow its object header.
+ * Single-worker execution keeps the waiters in a normal, collector-visible
+ * list. The threaded implementation below uses reactor tickets instead. */
+typedef struct {
+    Hdr h;
+    uint64_t generation;
+    List *waiters;
+} NativeEvent;
+
+/* A permit signal belongs to a single acquire. In multicore mode its Event
+ * generation is 0 while queued, 1 once reserved, or 2 if cancelled first.
+ * Ordinary user Events never enter the permit cancellation path. */
+#ifdef THREADED_NATIVE
+static void permit_cancel_pending(NativeEvent *signal) {
+    uint64_t pending = 0;
+    __atomic_compare_exchange_n(&signal->generation, &pending, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#endif
+
+static void event_set_local(NativeEvent *event, int set) {
+    event->generation = set;
+    if (!set) return;
+    List *waiters = event->waiters;
+    for (int64_t i = 0; i < waiters->len; i++) {
+        void *frame = LIST_SLOT(waiters, i, void *);
+        tomato_unpark(frame);
+    }
+    int64_t n = waiters->len;
+    waiters->len = 0;
+    for (int64_t i = 0; i < n; i++) tomato_release(LIST_SLOT(waiters, i, void *));
+}
+
+static int32_t event_wait_local(void *frame, NativeEvent *event) {
+    if (event->generation) return 0;
+    tomato_park(frame, event->waiters, NULL);
+    return 1;
+}
+
+static void event_leave_local(void *frame, NativeEvent *event) {
+    List *list = event->waiters;
+    for (int64_t i = 0; i < list->len; i++) {
+        if (LIST_SLOT(list, i, void *) != frame) continue;
+        list->len--;
+        memmove(list->data + i * 8, list->data + (i + 1) * 8, (size_t)(list->len - i) * 8);
+        tomato_release(frame);
+        return;
+    }
+}
+
+#ifndef THREADED_NATIVE
+int32_t tomato_event_is_set(void *value) { return ((NativeEvent *)value)->generation != 0; }
+void tomato_event_update(void *value, int32_t set) { event_set_local(value, set); }
+int32_t tomato_event_wait(void *frame, void *value) { return event_wait_local(frame, value); }
+void tomato_event_leave(void *frame, void *value) { lock_wait_clear(frame); event_leave_local(frame, value); }
+#endif
 
 static int64_t int_mk_small(int64_t v);
 
@@ -4867,6 +5294,13 @@ static int sql_open_job(SqlJob *job) {
         if (rc != SQL_OK) sql_db_error(job, rc);
         sq.finalize(stmt);
         if (rc != SQL_OK) return rc;
+        /* On macOS, switching an empty database to WAL can leave its shared-memory
+         * file uninitialized until the writer reads a page. A read-only pool
+         * connection opened first cannot initialize it. */
+        if (!job->readonly) {
+            rc = sq.exec(conn->db, "SELECT 1 FROM sqlite_master LIMIT 1", NULL, NULL, NULL);
+            if (rc != SQL_OK) return sql_db_error(job, rc);
+        }
     }
     rc = sq.exec(conn->db, job->foreign_keys ? "PRAGMA foreign_keys=ON" : "PRAGMA foreign_keys=OFF",
                  NULL, NULL, NULL);
@@ -5510,7 +5944,11 @@ int64_t tomato_sql_statement(int64_t handle, int64_t kind, void *text, void *par
     if (repl_sql_socket >= 0) job = repl_sql_job((int)kind, (uint64_t)handle);
     else
 #endif
-    job = sql_new_job((SqlConn *)(intptr_t)handle, (int)kind);
+    {
+        blocking_enter();
+        job = sql_new_job((SqlConn *)(intptr_t)handle, (int)kind);
+        blocking_leave();
+    }
     job->text = sql_copy(text);
     job->params = (unsigned char *)sql_copy(params);
     job->param_len = (size_t)((Str *)params)->bytes;
@@ -5529,12 +5967,16 @@ int64_t tomato_sql_cleanup(int64_t handle, int64_t close_it, int64_t wait) {
     }
 #endif
     SqlConn *conn = (SqlConn *)(intptr_t)handle;
+    blocking_enter();
     if (kind == SQL_RESET) {
         conn->lease++;
         conn->in_transaction = 0;
     }
-    if (!wait) { sql_detached(conn, kind); return 0; }
-    return (int64_t)(intptr_t)sql_new_job(conn, kind);
+    SqlJob *job = NULL;
+    if (wait) job = sql_new_job(conn, kind);
+    else sql_detached(conn, kind);
+    blocking_leave();
+    return (int64_t)(intptr_t)job;
 }
 
 int64_t tomato_sql_submit(int64_t id) {
@@ -5542,14 +5984,18 @@ int64_t tomato_sql_submit(int64_t id) {
 #ifdef TOMATO_REPL_HOST
     if (repl_sql_socket >= 0) return repl_sql_submit(job);
 #endif
+    blocking_enter();
     int error = blocking_start();
     if (error) {
+        blocking_leave();
         sql_fail(job, SQL_CANTOPEN, strerror(error));
         return 0;
     }
     job->submitted = 1;
     blocking_submit(&job->job);
-    return blocking_handle(&job->job);
+    int64_t token = blocking_handle(&job->job);
+    blocking_leave();
+    return token;
 }
 
 void tomato_sql_release(int64_t id, int64_t received) {
@@ -5561,6 +6007,7 @@ void tomato_sql_release(int64_t id, int64_t received) {
         return;
     }
 #endif
+    blocking_enter();
     if (job->submitted) {
         blocking_release(&job->job, !received && job->job.interrupt != NULL);
     } else if (job->kind >= SQL_RESET) {
@@ -5571,6 +6018,7 @@ void tomato_sql_release(int64_t id, int64_t received) {
     } else {
         sql_dispose(&job->job);
     }
+    blocking_leave();
 }
 
 int64_t tomato_sql_code(int64_t id) {
@@ -5614,7 +6062,10 @@ int64_t tomato_sql_transaction(int64_t handle) {
     }
 #endif
     SqlConn *conn = (SqlConn *)(intptr_t)handle;
-    return conn->in_transaction && !conn->pending_rollbacks;
+    blocking_enter();
+    int active = conn->in_transaction && !conn->pending_rollbacks;
+    blocking_leave();
+    return active;
 }
 
 #ifdef TOMATO_REPL_HOST
@@ -5845,7 +6296,7 @@ int64_t tomato_sql_transaction(int64_t h) { (void)h; return 0; }
  * fails with kind SK_AGAIN and the library waits with await _fd_wait(fd, mode), then calls it again. A failing call sets
  * the kind and text that tomato_sock_err_kind/_text give. The browser has no sockets: there every call fails with SK_BROWSER. */
 enum { SK_NONE = 0, SK_REFUSED = 1, SK_RESET = 2, SK_ADDRESS = 3, SK_OTHER = 4, SK_AGAIN = 5, SK_BROWSER = 6 };
-static int sk_kind; static char sk_text[256];
+static WORKER_LOCAL int sk_kind; static WORKER_LOCAL char sk_text[256];
 static int64_t sk_fail(int kind, const char *text) { sk_kind = kind; snprintf(sk_text, sizeof sk_text, "%s", text); return -1; }
 int64_t tomato_sock_err_kind(void) { return sk_kind; }
 void *tomato_sock_err_text(void) { return tomato_str_from_cstr(sk_text); }
@@ -5913,7 +6364,19 @@ static void *sk_lookup_worker(void *arg) {
     pthread_mutex_lock(&q->lock); q->result = result; q->error = error; pthread_mutex_unlock(&q->lock);
     close(q->writer); sk_lookup_release(q); return NULL;
 }
-static struct addrinfo **sk_res; static int64_t sk_res_n;
+/* _resolve gives its caller sole ownership of an immutable address list until
+ * its finally releases the ID. Different owners may insert, read and remove
+ * table slots concurrently, and a suspended owner may change pthreads. */
+static struct addrinfo **sk_res;
+static int64_t sk_res_n;
+#ifdef THREADED_NATIVE
+static pthread_mutex_t sk_res_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define SK_RES_LOCK() pthread_mutex_lock(&sk_res_mutex)
+#define SK_RES_UNLOCK() pthread_mutex_unlock(&sk_res_mutex)
+#else
+#define SK_RES_LOCK() ((void)0)
+#define SK_RES_UNLOCK() ((void)0)
+#endif
 int64_t tomato_sock_lookup_start(void *host, int64_t port, int64_t passive, int64_t dgram) {
     Str *h = host;
     if (port < 0 || port > 65535) { sk_fail(SK_ADDRESS, "the port must be from 0 to 65535"); return 0; }
@@ -5936,22 +6399,38 @@ int64_t tomato_sock_lookup_result(int64_t id) {
     SkLookup *q = (SkLookup *)(intptr_t)id;
     pthread_mutex_lock(&q->lock); struct addrinfo *res = q->result; q->result = NULL; int error = q->error; pthread_mutex_unlock(&q->lock);
     if (error || !res) { char t[220]; snprintf(t, sizeof t, "could not find the address of '%.100s': %s", q->host, gai_strerror(error)); sk_fail(SK_ADDRESS, t); if (res) freeaddrinfo(res); return 0; }
-    int64_t slot = -1;
-    for (int64_t i = 0; i < sk_res_n; i++) if (!sk_res[i]) { slot = i; break; }
-    if (slot < 0) { sk_res = realloc(sk_res, (size_t)(sk_res_n + 1) * sizeof *sk_res); if (!sk_res) out_of_memory(); slot = sk_res_n++; }
-    sk_res[slot] = res; return slot + 1;
+    SK_RES_LOCK();
+    int64_t slot = 0;
+    while (slot < sk_res_n && sk_res[slot]) slot++;
+    if (slot == sk_res_n) {
+        sk_res = realloc(sk_res, (size_t)(slot + 1) * sizeof *sk_res);
+        if (!sk_res) out_of_memory();
+        sk_res_n++;
+    }
+    sk_res[slot] = res;
+    SK_RES_UNLOCK();
+    return slot + 1;
 }
 static struct addrinfo *sk_addr(int64_t id, int64_t i) {
-    if (id < 1 || id > sk_res_n || !sk_res[id - 1]) return NULL;
-    struct addrinfo *a = sk_res[id - 1];
+    SK_RES_LOCK();
+    struct addrinfo *a = id >= 1 && id <= sk_res_n ? sk_res[id - 1] : NULL;
+    SK_RES_UNLOCK();
     while (a && i-- > 0) a = a->ai_next;
     return a;
 }
 int64_t tomato_sock_addr_count(int64_t id) { int64_t n = 0; for (struct addrinfo *a = sk_addr(id, 0); a; a = a->ai_next) n++; return n; }
 void tomato_sock_resolve_free(int64_t id) {
-    if (id < 1 || id > sk_res_n || !sk_res[id - 1]) return;
-    freeaddrinfo(sk_res[id - 1]); sk_res[id - 1] = NULL;
+    struct addrinfo *res = NULL;
+    SK_RES_LOCK();
+    if (id >= 1 && id <= sk_res_n) {
+        res = sk_res[id - 1];
+        sk_res[id - 1] = NULL;
+    }
+    SK_RES_UNLOCK();
+    if (res) freeaddrinfo(res);
 }
+#undef SK_RES_LOCK
+#undef SK_RES_UNLOCK
 
 static int sk_addr_name(struct sockaddr *addr, socklen_t len, char *host, size_t hn, int *port) {
     char ps[16]; if (getnameinfo(addr, len, host, (socklen_t)hn, ps, sizeof ps, NI_NUMERICHOST | NI_NUMERICSERV)) return 0;
@@ -5976,10 +6455,19 @@ static int sk_socket(struct addrinfo *a) {
 #define MSG_NOSIGNAL 0
 #endif
 
+/* Private socket creation follows the resolver wait, which has already
+ * selected the real clock on the reactor. Only the reactor owns sleepers. */
+static void sk_net_begins(void) {
+#ifdef THREADED_NATIVE
+    if (running_island()->job) return;
+#endif
+    net_wait_begins();
+}
+
 /* start connecting to address i of a lookup: the descriptor (the connection may still be on its way: wait until it can be
  * written, then ask tomato_sock_connected), or -1 */
 int64_t tomato_sock_open(int64_t id, int64_t i) {
-    net_wait_begins();
+    sk_net_begins();
     struct addrinfo *a = sk_addr(id, i);
     if (!a) return sk_fail(SK_ADDRESS, "no such address");
     int fd = sk_socket(a);
@@ -6002,7 +6490,7 @@ int64_t tomato_sock_connected(int64_t fd) {
 
 /* listen on address i of a lookup (SO_REUSEADDR, so a restarted server can use its port again at once) */
 int64_t tomato_sock_bind(int64_t id, int64_t i, int64_t backlog) {
-    net_wait_begins();
+    sk_net_begins();
     struct addrinfo *a = sk_addr(id, i);
     if (!a) return sk_fail(SK_ADDRESS, "no such address");
     int fd = sk_socket(a);
@@ -6014,7 +6502,7 @@ int64_t tomato_sock_bind(int64_t id, int64_t i, int64_t backlog) {
 }
 
 int64_t tomato_sock_udp_bind(int64_t id, int64_t i) {
-    net_wait_begins(); struct addrinfo *a = sk_addr(id, i); if (!a) return sk_fail(SK_ADDRESS, "no such address");
+    sk_net_begins(); struct addrinfo *a = sk_addr(id, i); if (!a) return sk_fail(SK_ADDRESS, "no such address");
     int fd = sk_socket(a); if (fd < 0) return sk_errno(errno, "could not make a socket");
     if (bind(fd, a->ai_addr, a->ai_addrlen)) { int e = errno; close(fd); return sk_errno(e, "could not bind"); } return fd;
 }
@@ -6029,7 +6517,7 @@ int64_t tomato_sock_udp_send(int64_t fd, void *data, int64_t id) {
     }
     if (!compatible) return sk_fail(SK_ADDRESS, "no address matches the socket family"); return sk_errno(error, "could not send datagram");
 }
-static char sk_datagram_host[NI_MAXHOST]; static int sk_datagram_port;
+static WORKER_LOCAL char sk_datagram_host[NI_MAXHOST]; static WORKER_LOCAL int sk_datagram_port;
 int64_t tomato_sock_udp_recv(int64_t fd, void *out, int64_t n) {
     if (n < 0 || n > 65535) return sk_fail(SK_OTHER, "datagram buffer size must be from 0 to 65535");
     unsigned char *b = malloc((size_t)(n ? n : 1)); if (!b) out_of_memory();
@@ -6095,13 +6583,23 @@ int64_t tomato_sock_recv(int64_t fd, void *out, int64_t n) {
  * left waiting on a number the next socket may reuse */
 void tomato_sock_close(int64_t fd) {
     if (fd < 0) return;
+#ifdef THREADED_NATIVE
+    if (running_island()->job) {
+        worker_request_close((int)fd);
+        return;
+    }
+#endif
     int64_t keep = 0, n = fd_n;
     for (int64_t i = 0; i < n; i++) {
         if (fd_q[i].fd == fd) { fd_register((int)fd, fd_q[i].mode, -1); tomato_q_push(fd_q[i].frame); tomato_release(fd_q[i].frame); }
         else fd_q[keep++] = fd_q[i];
     }
     fd_n = keep;
+#ifdef THREADED_NATIVE
+    worker_close_fd((int)fd);
+#else
     close((int)fd);
+#endif
 }
 
 static int sk_name(int64_t fd, int peer, char *host, size_t hn, int *port) {
@@ -6652,12 +7150,12 @@ int tomato_str_contains(void *hay, void *needle) { return find_bytes(hay, needle
 
 /* An error nobody caught reached the entry point (D22a). `runtime` is 1 for an implicit check emitted by the
  * compiler. Mode is 1 debug, 2 release (D34b). */
+typedef struct { Hdr header; Str *message; Str *id; } ErrorFields;
 static void print_uncaught(void *obj, int line, int runtime, int mode, const char *where) {
     line &= 0x3fffffff;           /* bit 30 marks a line of the standard library (the compiler's Gen.line_word); one that was never replaced is shown as it is */
     fflush(stdout);
     tty_restore_all();
     /* The prefix of Error and its subclasses in std/builtin/errors.tom. Pointers are 32-bit on wasm. */
-    typedef struct { Hdr header; Str *message; Str *id; } ErrorFields;
     ErrorFields *error = obj;
     Str *msg = error->message;
     Str *id = error->id;
@@ -6786,23 +7284,81 @@ static void free_internals(Hdr *h) {
     }
 }
 
-/* Objects whose count reached 0 while another is being destroyed wait here, so a long chain does not recurse. */
-static Hdr **pending;
-static int64_t pending_n, pending_cap;
-static int destroying;
-
 /* A failed task that nobody awaited (D58a). Its frame has the task that started it at byte 72 (counted by hand, since the
  * collector does not see it), and the error, its line and kind where the compiler put them. When the last reference to such
  * a task goes, the error is handed to the starter if it is still running: it is raised there at the starter's next await. Otherwise
  * it is reported at once and the program will exit with code 1 at its end. */
-typedef struct { void *starter; void *err; int32_t line, rt; } Unread;
-static Unread *unread_q; static int64_t unread_n, unread_cap;
-static int unread_failed; static int32_t unread_mode = 2;
-#define F_RETRIEVED (1LL << 37)       /* the task's error was taken by an await, or handed to its starter */
-static int collecting;
+struct Unread { void *starter; void *err; int32_t line, rt;
+#ifdef THREADED_NATIVE
+    void *trace;
+#endif
+};
+static int unread_failed;
+static int32_t unread_mode = 2;
+
+#ifdef THREADED_NATIVE
+typedef struct WorkerReport {
+    ErrorFields error;
+    int line, rt;
+    void *trace;
+    struct WorkerReport *next;
+} WorkerReport;
+
+/* A report may originate in trial deletion, when even the error's strings
+ * can belong to the garbage. Save just the fields the diagnostic displays.
+ * Only the reactor restores process terminal modes and writes the report. */
+static void save_worker_report(Island *owner, ErrorFields *err, int line, int rt) {
+    WorkerReport *r = calloc(1, sizeof *r);
+    if (!r) out_of_memory();
+    r->error.header.type = tcode(&err->header);
+    r->error.message = str_new(err->message->data, err->message->bytes);
+    if (err->id) r->error.id = str_new(err->id->data, err->id->bytes);
+    r->trace = tomato_catch_save(line, rt);
+    r->line = line;
+    r->rt = rt;
+    if (owner->reports_tail) owner->reports_tail->next = r;
+    else owner->reports = r;
+    owner->reports_tail = r;
+}
+
+static void flush_worker_reports(Island *owner) {
+    if (!owner->reports) return;
+    Island *previous = current_island;
+    current_island = owner;
+    int32_t line, rt;
+    void *saved = tomato_catch_save(0, 0);
+    while (owner->reports) {
+        WorkerReport *r = owner->reports;
+        owner->reports = r->next;
+        tomato_catch_restore(r->trace, &line, &rt);
+        print_uncaught(&r->error, r->line, r->rt, unread_mode, " in a task nobody awaited");
+        unread_failed = 1;
+        tomato_release(r->error.message);
+        tomato_release(r->error.id);
+        tomato_release(r->trace);
+        free(r);
+    }
+    owner->reports_tail = NULL;
+    tomato_catch_restore(saved, &line, &rt);
+    tomato_release(saved);
+    current_island = previous;
+}
+#endif
 
 void tomato_set_mode(int32_t mode) { unread_mode = mode; }
-void tomato_task_retrieved(void *h) { ((Hdr *)h)->type |= F_RETRIEVED; }
+void tomato_task_retrieved(void *h) { task_set(h, F_RETRIEVED); }
+#ifdef THREADED_NATIVE
+static void *worker_trace_of(void *h) {
+    return *(void **)((char *)h + 120);
+}
+static void restore_worker_trace(void *trace) {
+    if (trace) {
+        int32_t line, rt;
+        tomato_catch_restore(trace, &line, &rt);
+    }
+}
+void tomato_worker_trace(void *h) { restore_worker_trace(worker_trace_of(h)); }
+#endif
 /* Standard output is buffered, so a full disk or a closed pipe shows only when the buffer is written out: sys.flush() and sys.write_stdout()
  * raise an IOError for it (the reason is left in open_errno for tomato_os_error), and the end of the program, and sys.exit(), say so on
  * standard error and give status 1 (D134a). 1 when the stream has failed. */
@@ -6826,6 +7382,12 @@ int32_t tomato_exit_code(void) { return stdout_end_check() ? 1 : unread_failed; 
 static void *frame_starter(Hdr *h) { return (void *)(uintptr_t)*(uint64_t *)((char *)h + 72); }
 
 static void unread_report(void *err, int line, int rt) {
+#ifdef THREADED_NATIVE
+    if (running_island()->job) {
+        save_worker_report(running_island(), err, line, rt);
+        return;
+    }
+#endif
     print_uncaught(err, line, rt, unread_mode, " in a task nobody awaited");
     unread_failed = 1;
 }
@@ -6862,33 +7424,47 @@ static void frame_forget_traced(Hdr *h) {
 /* a failed task in a cycle that is being freed, whose error nobody took (D58a): its starter may be garbage as well, so the error
  * is reported here rather than handed over */
 static void frame_report_unread(Hdr *h) {
-    if (*(int64_t *)((char *)h + 32) != 2 || (h->type & F_RETRIEVED)) return;
+    if (*(int64_t *)((char *)h + 32) != 2 || task_has(h, F_RETRIEVED)) return;
     void *err = *(void **)((char *)h + 88 + sizeof(void *));
     const char *cname = err ? tomato_class_names[((Hdr *)err)->type & TYPE_MASK] : "";
     if (!err || (cname && strcmp(cname, "CancelledError") == 0)) return;
-    h->type |= F_RETRIEVED;
+    task_set(h, F_RETRIEVED);
+#ifdef THREADED_NATIVE
+    tomato_worker_trace(h);
+#endif
     unread_report(err, (int)*(int64_t *)((char *)h + 48), (int)*(int64_t *)((char *)h + 56));
 }
 
 static void frame_dropped(Hdr *h) {
+    Island *owner = running_island();
     lock_wait_clear(h);
     frame_free_waiters(h);
     void *starter = frame_starter(h);
     *(uint64_t *)((char *)h + 72) = 0;
-    if (*(int64_t *)((char *)h + 32) == 2 && !(h->type & F_RETRIEVED) && !collecting) {
+    if (*(int64_t *)((char *)h + 32) == 2 && !task_has(h, F_RETRIEVED) && !owner->gc.collecting) {
         void *err = *(void **)((char *)h + 88 + sizeof(void *));
         const char *cname = err ? tomato_class_names[((Hdr *)err)->type & TYPE_MASK] : "";
         if (cname && strcmp(cname, "CancelledError") == 0) err = NULL;          /* a cancelled task is not an unread error */
         int line = (int)*(int64_t *)((char *)h + 48), rt = (int)*(int64_t *)((char *)h + 56);
         if (err && starter && *(int64_t *)((char *)starter + 32) == 0) {
-            if (unread_n == unread_cap) {
-                unread_cap = unread_cap ? unread_cap * 2 : 4;
-                unread_q = realloc(unread_q, (size_t)unread_cap * sizeof *unread_q);
-                if (!unread_q) out_of_memory();
+            if (owner->unread_count == owner->unread_capacity) {
+                owner->unread_capacity = owner->unread_capacity ? owner->unread_capacity * 2 : 4;
+                owner->unread = realloc(owner->unread, (size_t)owner->unread_capacity * sizeof *owner->unread);
+                if (!owner->unread) out_of_memory();
             }
             tomato_retain(starter); tomato_retain(err);
-            unread_q[unread_n++] = (Unread){ starter, err, line, rt };
-        } else if (err) unread_report(err, line, rt);
+            Unread u = {.starter = starter, .err = err, .line = line, .rt = rt};
+#ifdef THREADED_NATIVE
+            u.trace = worker_trace_of(h);
+            tomato_retain(u.trace);
+#endif
+            owner->unread[owner->unread_count++] = u;
+        } else if (err) {
+#ifdef THREADED_NATIVE
+            tomato_worker_trace(h);
+#endif
+            unread_report(err, line, rt);
+        }
     }
     if (starter) tomato_release(starter);
 }
@@ -6902,11 +7478,16 @@ void tomato_task_drop_starter(void *h) {
 
 /* the error of a dropped task this one started, if there is one; the caller owns it */
 void *tomato_pending_pop(void *frame, int32_t *line, int32_t *rt) {
-    for (int64_t i = 0; i < unread_n; i++) {
-        if (unread_q[i].starter != frame) continue;
-        Unread u = unread_q[i];
-        memmove(unread_q + i, unread_q + i + 1, (size_t)(unread_n - i - 1) * sizeof *unread_q);
-        unread_n--;
+    Island *owner = running_island();
+    for (int64_t i = 0; i < owner->unread_count; i++) {
+        if (owner->unread[i].starter != frame) continue;
+        Unread u = owner->unread[i];
+        memmove(owner->unread + i, owner->unread + i + 1, (size_t)(owner->unread_count - i - 1) * sizeof *owner->unread);
+        owner->unread_count--;
+#ifdef THREADED_NATIVE
+        restore_worker_trace(u.trace);
+        tomato_release(u.trace);
+#endif
         *line = u.line; *rt = u.rt;
         tomato_release(u.starter);
         return u.err;
@@ -6916,14 +7497,63 @@ void *tomato_pending_pop(void *frame, int32_t *line, int32_t *rt) {
 
 /* the program is over: errors that were handed to a task that never reached another await are reported now */
 void tomato_pending_flush(void) {
-    for (int64_t i = 0; i < unread_n; i++) {
-        unread_report(unread_q[i].err, unread_q[i].line, unread_q[i].rt);
-        tomato_release(unread_q[i].err); tomato_release(unread_q[i].starter);
+    Island *owner = running_island();
+    for (int64_t i = 0; i < owner->unread_count; i++) {
+#ifdef THREADED_NATIVE
+        restore_worker_trace(owner->unread[i].trace);
+        tomato_release(owner->unread[i].trace);
+#endif
+        unread_report(owner->unread[i].err, owner->unread[i].line, owner->unread[i].rt);
+        tomato_release(owner->unread[i].err); tomato_release(owner->unread[i].starter);
     }
-    unread_n = 0;
+    owner->unread_count = 0;
 }
 
+#ifdef THREADED_NATIVE
+/* Weak roots for cycles through the payload of a shared mutable Queue. The
+ * owner registers its buffers at promotion. The last releaser unlinks them
+ * before freeing their storage. Workers can publish and destroy concurrently. */
+typedef struct QueueBuffer {
+    List *list;
+    struct QueueBuffer *next;
+} QueueBuffer;
+enum { QUEUE_BUCKETS = 256 };
+static QueueBuffer *queue_buffers[QUEUE_BUCKETS];
+static size_t queue_buffer_count;
+static pthread_mutex_t queue_buffers_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static QueueBuffer **queue_bucket(Hdr *h) {
+    uintptr_t key = (uintptr_t)h >> 4;
+    return &queue_buffers[(key ^ (key >> 12)) % QUEUE_BUCKETS];
+}
+
+static void register_queue_buffer(Hdr *h) {
+    QueueBuffer *entry = malloc(sizeof *entry);
+    if (!entry) out_of_memory();
+    QueueBuffer **bucket = queue_bucket(h);
+    pthread_mutex_lock(&queue_buffers_lock);
+    *entry = (QueueBuffer){(List *)h, *bucket};
+    *bucket = entry;
+    queue_buffer_count++;
+    pthread_mutex_unlock(&queue_buffers_lock);
+}
+
+static void forget_queue_buffer(Hdr *h) {
+    QueueBuffer **link = queue_bucket(h);
+    pthread_mutex_lock(&queue_buffers_lock);
+    while ((*link)->list != (List *)h) link = &(*link)->next;
+    QueueBuffer *entry = *link;
+    *link = entry->next;
+    queue_buffer_count--;
+    pthread_mutex_unlock(&queue_buffers_lock);
+    free(entry);
+}
+#endif
+
 static void destroy_one(Hdr *h) {
+#ifdef THREADED_NATIVE
+    if (is_shared(h) && (h->type & F_QUEUE_BUFFER)) forget_queue_buffer(h);
+#endif
     int64_t code = tcode(h);
     int32_t full = tomato_kinds[code];
     if (full & 1024) frame_dropped(h);
@@ -6949,6 +7579,7 @@ static void destroy_one(Hdr *h) {
 }
 
 static void destroy_object(Hdr *h) {
+    CycleCollector *gc = &running_island()->gc;
     /* The common cases need no walk of children: a string, or a list of plain numbers, owns nothing but its own memory,
      * so it is freed at once (even while another object is being destroyed: it cannot recurse). */
     int32_t full = tomato_kinds[tcode(h)];
@@ -6957,68 +7588,1557 @@ static void destroy_object(Hdr *h) {
         free(((List *)h)->data); ((List *)h)->data = NULL;
         obj_free(h); LIVE_ADJUST(-1); return;
     }
-    if (destroying) {
-        if (pending_n == pending_cap) {
-            pending_cap = pending_cap ? pending_cap * 2 : 64;
-            pending = realloc(pending, (size_t)pending_cap * sizeof(Hdr *));
-            if (!pending) out_of_memory();
+    if (gc->destroying) {
+        if (gc->pending_n == gc->pending_cap) {
+            gc->pending_cap = gc->pending_cap ? gc->pending_cap * 2 : 64;
+            gc->pending = realloc(gc->pending, (size_t)gc->pending_cap * sizeof(Hdr *));
+            if (!gc->pending) out_of_memory();
         }
-        pending[pending_n++] = h;
+        gc->pending[gc->pending_n++] = h;
         return;
     }
-    destroying = 1;
+    gc->destroying = 1;
     destroy_one(h);
-    while (pending_n) destroy_one(pending[--pending_n]);
-    destroying = 0;
+    while (gc->pending_n) destroy_one(gc->pending[--gc->pending_n]);
+    gc->destroying = 0;
 }
 
-static int64_t gc_freed, gc_runs;
-
-static Hdr **stack;
-static int64_t stack_n, stack_cap;
 static void spush(Hdr *h) {
-    if (stack_n == stack_cap) {
-        stack_cap = stack_cap ? stack_cap * 2 : 256;
-        stack = realloc(stack, (size_t)stack_cap * sizeof(Hdr *));
-        if (!stack) out_of_memory();
+    CycleCollector *gc = &running_island()->gc;
+    if (gc->stack_n == gc->stack_cap) {
+        gc->stack_cap = gc->stack_cap ? gc->stack_cap * 2 : 256;
+        gc->stack = realloc(gc->stack, (size_t)gc->stack_cap * sizeof(Hdr *));
+        if (!gc->stack) out_of_memory();
     }
-    stack[stack_n++] = h;
+    gc->stack[gc->stack_n++] = h;
 }
 
-static Hdr **garbage;
-static int64_t garbage_n, garbage_cap;
+#ifdef THREADED_NATIVE
+static void *publish_owned(void *value);
 
-static void mg_visit(Hdr *c) { if (c->rc > 0) { c->rc--; spush(c); } }
-static int64_t gc_work;
+static void share_visit(Hdr *h) {
+    if (is_shared(h) || h->rc < 0) return;
+    h->type |= F_SHARED;
+    if (h->type & F_QUEUE_BUFFER) register_queue_buffer(h);
+    spush(h);
+}
+
+/* Save owned task slots until the collector stack is empty. Exporting a
+ * completed task can recursively publish its result or trigger a collection. */
+static void share_slot(Hdr **slot, PtrVec *handles) {
+    Hdr *child = *slot;
+    if (!child || is_shared(child)) return;
+    if (tomato_kinds[tcode(child)] & 1024) {
+        if (handles->n == handles->cap) {
+            handles->cap = handles->cap ? 2 * handles->cap : 8;
+            handles->items = realloc(handles->items, handles->cap * sizeof *handles->items);
+            if (!handles->items) out_of_memory();
+        }
+        handles->items[handles->n++] = slot;
+    } else share_visit(child);
+}
+
+/* Only the owning island calls this, outside collection, with a compiler-proven
+ * sendable, fully initialized graph. The scheduler publishes it after this returns.
+ * An already shared node is a boundary, and an immortal literal is read-only. */
+void tomato_promote(void *value) {
+    if (!value || is_shared(value)) return;
+    CycleCollector *gc = &running_island()->gc;
+    PtrVec handles = {0};
+    share_visit(value);
+    int buffered = 0;
+    while (gc->stack_n) {
+        Hdr *h = gc->stack[--gc->stack_n];
+        if (h->type & F_BUFFERED) {
+            buffered = 1;
+            h->type &= ~F_BUFFERED;
+            set_color(h, BLACK);
+        }
+        int kind = tomato_kinds[tcode(h)];
+        if ((kind & 15) == 1) {
+            for (const int32_t *off = tomato_offsets[tcode(h)]; *off >= 0; off++)
+                share_slot((Hdr **)((char *)h + *off), &handles);
+        } else if ((kind & (15 | 256)) == (2 | 256)) {
+            List *list = (List *)h;
+            for (int64_t i = 0; i < list->len; i++)
+                share_slot(&LIST_SLOT(list, i, Hdr *), &handles);
+        } else each_child(h, share_visit);
+    }
+    if (buffered) {
+        int64_t keep = 0;
+        for (int64_t i = 0; i < gc->roots_n; i++)
+            if (!is_shared(gc->roots[i])) gc->roots[keep++] = gc->roots[i];
+        gc->roots_n = keep;
+    }
+    for (int64_t i = 0; i < handles.n; i++) {
+        Hdr **slot = handles.items[i];
+        *slot = publish_owned(*slot);
+    }
+    free(handles.items);
+}
+#endif
+
+#ifdef THREADED_NATIVE
+/* The handle and its waiter/starter links stay on the scheduling island. The
+ * worker owns a separate execution frame with only the transferable payload.
+ * Only that island publishes completion and wakes waiters, in one scheduler
+ * turn. Its cancellation bit crosses with the first turn. */
+typedef struct {
+    Hdr h;
+    void (*resume)(void *);
+    int64_t state, status, waiters, line, origin, cursor, starter, awaiting;
+    void *input, *error, *statuses;
+    int64_t flags;
+    void *trace;
+    struct HandleExport *export;
+    unsigned char payload[];
+} WorkerFrame;
+_Static_assert(sizeof(WorkerFrame) == 136, "worker frame prefix disagrees with generated IR");
+/* Exact std socket classes put the guard in their first fixed-width field.
+ * Only the owner may first publish an object. A private socket therefore
+ * needs no mutex. In a shared socket a synchronous step may call another
+ * method on self; only the outer acquisition returns a guard to release.
+ * The condition protects acquisition, not socket I/O on independent peers. */
+typedef struct { Hdr h; uintptr_t owner; } SocketGuard;
+static pthread_mutex_t socket_guard_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t socket_guard_ready = PTHREAD_COND_INITIALIZER;
+static unsigned socket_guard_waiters;
+static _Thread_local char socket_thread;
+
+void *tomato_socket_enter(void *value) {
+    SocketGuard *guard = value;
+    if (!is_shared(&guard->h)) return NULL;
+    uintptr_t owner = (uintptr_t)&socket_thread;
+    pthread_mutex_lock(&socket_guard_lock);
+    if (guard->owner == owner) {
+        pthread_mutex_unlock(&socket_guard_lock);
+        return NULL;
+    }
+    while (guard->owner) {
+        socket_guard_waiters++;
+        pthread_cond_wait(&socket_guard_ready, &socket_guard_lock);
+        socket_guard_waiters--;
+    }
+    guard->owner = owner;
+    pthread_mutex_unlock(&socket_guard_lock);
+    tomato_retain(guard); /* the completing resume may drop its receiver slot */
+    return guard;
+}
+
+void tomato_socket_leave(void *value) {
+    SocketGuard *guard = value;
+    if (!guard) return;
+    pthread_mutex_lock(&socket_guard_lock);
+    guard->owner = 0;
+    if (socket_guard_waiters) pthread_cond_broadcast(&socket_guard_ready);
+    pthread_mutex_unlock(&socket_guard_lock);
+    tomato_release(guard);
+}
+
+void tomato_socket_publish(void *receiver, void *value) {
+    if (is_shared(receiver)) tomato_promote(value); /* bytes, endpoint text or a read notification */
+}
+
+/* A wait retains its leaf on the private island. Its scheduling-island
+ * ticket can remain registered while a sibling runs. Only the reactor writes
+ * delivered and manipulates the ticket, even while a turn is in flight. */
+typedef struct WorkerWait {
+    WorkerJob *job;
+    WorkerFrame *leaf, *view, *ticket;
+    int kind, cancelled, delivered, cycle, event_registered;
+    double seconds, started;
+    int64_t fd, mode;
+    void *event;
+    uint64_t generation;
+    struct WorkerWait *next;
+    struct WorkerWait *fd_next, **fd_link; /* pending transfer to reactor */
+} WorkerWait;
+/* A child started in a private island has a normal local handle. Only the
+ * reactor copies publications from the child's public handle into that local
+ * handle, between the parent's turns. Both handles live until completion. */
+typedef struct NestedTask {
+    WorkerFrame *local, *remote;
+    int64_t published;
+    struct NestedTask *next;
+} NestedTask;
+struct WorkerJob {
+    Island island;
+    WorkerWait *waits;
+    NestedTask *children;
+    struct HandleExport *exports;
+    WorkerJob *parent;
+    WorkerFrame *next_frame;
+    int cancelled, parked, discarding;
+    WorkerFrame *handle, *execution;
+    size_t result_size, yielded_size;
+    unsigned char yielded[sizeof(uint64_t)];
+    unsigned char result[sizeof(uint64_t)];
+    int64_t status, line, origin;
+    void *error, *trace;
+    WorkerJob *next, *active_next;
+};
+typedef struct NativeWorker {
+    pthread_t thread;
+    struct NativeWorker *next;
+} NativeWorker;
+/* The registry owns one reference at each end. Only its scheduling island
+ * reads the source, edits the list, and releases the last view reference.
+ * A reader acquires terminal status before reading the once-written result. */
+typedef struct HandleExport {
+    WorkerFrame *source, *view, *endpoint;
+    WorkerJob *owner;
+    int publication;
+    pthread_mutex_t statuses_lock;
+    int64_t first_status;
+    struct HandleExport *next;
+} HandleExport;
+extern const int32_t tomato_frame_layouts[][4]; /* frame size, result width and ownership, status width */
+static HandleExport *worker_exports;
+static int exports_changed;
+static int events_changed;
+/* The reactor detaches kernel interest before closing a descriptor. Until then
+ * the OS cannot reuse its number. A published private wait may still be in
+ * flight at that point, so close invalidates those registrations as well. */
+typedef struct WorkerClose {
+    int fd;
+    struct WorkerClose *next;
+} WorkerClose;
+static WorkerClose *worker_closes;
+static WorkerWait *pending_fd_waits;
+static NativeWorker *workers;
+static int worker_count, worker_limit, workers_stopping;
+static WorkerJob *worker_jobs, *worker_jobs_tail, *worker_done;
+/* Only the starter looks up a public handle or changes its reactor registration.
+ * A worker owns the private island from queue claim until it posts the turn. */
+static WorkerJob *active_jobs;
+static pthread_mutex_t workers_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t workers_ready = PTHREAD_COND_INITIALIZER;
+
+void tomato_workers_begin(void) {
+    const char *setting = getenv("TOMATO_THREADS");
+    if (!setting || !*setting) return;
+    char *end;
+    errno = 0;
+    long n = strtol(setting, &end, 10);
+    if (errno == ERANGE || *end || n < 1 || n > INT32_MAX)
+        tomato_fail_id(725, "TOMATO_THREADS must be a positive worker count");
+    worker_limit = (int)n - 1;              /* the scheduling thread also runs ready work */
+}
+
+/* Entry setup calls this after initializing constants and selecting the launch
+ * worker count. Single-worker runs keep their ordinary local ownership. */
+void tomato_worker_constant(void *value) {
+    if (worker_limit) tomato_promote(value);
+}
+
+/* A snapshot has the original dynamic class layout, so catches and methods use
+ * the normal dispatch tables. Its non-sendable slots are zero for destruction.
+ * Generated reads distinguish those slots from a present optional holding None. */
+#define F_ERROR_SNAPSHOT (1LL << 37)
+extern const int32_t *const tomato_error_layouts[];
+
+int32_t tomato_error_is_snapshot(void *error) {
+    return (((Hdr *)error)->type & F_ERROR_SNAPSHOT) != 0;
+}
+
+static void *snapshot_error(Hdr *error) {
+    if (tomato_error_is_snapshot(error)) {
+        tomato_retain(error);
+        return error;
+    }
+    int64_t code = tcode(error);
+    const int32_t *layout = tomato_error_layouts[code];
+    size_t size = (size_t)*layout++;
+    Hdr *copy = tomato_alloc((int64_t)size, code);
+    memcpy(copy + 1, error + 1, size - sizeof *copy);
+    for (; *layout >= 0; layout++)
+        *(void **)((char *)copy + *layout) = NULL;
+    const int32_t *off = tomato_offsets[code];
+    for (; *off >= 0; off++) tomato_retain(*(void **)((char *)copy + *off));
+    for (off++; *off >= 0; off++) {
+        int64_t *field = (int64_t *)((char *)copy + *off);
+        *field = tomato_int_dup(*field);
+    }
+    if (tomato_kinds[code] & 8192) {
+        for (off++; *off >= 0; off++) {
+            int64_t *field = (int64_t *)((char *)copy + *off);
+            *field = tomato_bf_dup(*field);
+        }
+    }
+    copy->type |= F_ERROR_SNAPSHOT;
+    tomato_promote(copy);
+    return copy;
+}
+
+static int status_ownership(List *list) {
+    int kind = tomato_kinds[tcode(&list->h)];
+    return kind & 256 ? 1 : kind & 2048 ? 2 : kind & 8192 ? 3 : 0;
+}
+
+static void copy_status(List *list, int64_t index, int width, void *out, int publish) {
+    int ownership = status_ownership(list);
+    int64_t word = 0;
+    memcpy(&word, list->data + index * width, (size_t)width);
+    word = item_copy(ownership, word);
+    if (publish && ownership == 1) word = (intptr_t)publish_owned((void *)(intptr_t)word);
+    memcpy(out, &word, (size_t)width);
+}
+
+/* The registry owns the view's status list. Readers copy exactly one item
+ * while holding the cursor lock. All its reference-valued items are already
+ * shared, and no reader retains the list or its reallocatable backing store. */
+int32_t tomato_task_next_status(void *frame, void *out) {
+    WorkerFrame *h = frame;
+    HandleExport *entry = h->export;
+    if (entry) {
+        pthread_mutex_lock(&entry->statuses_lock);
+        h = entry->view;
+    }
+    List *list = h->statuses;
+    int available = h->cursor < list->len;
+    if (available) copy_status(list, h->cursor++, tomato_frame_layouts[tcode(&h->h)][3], out, 0);
+    int state = available ? 1 : tomato_task_status(h) ? -1 : 0;
+    if (entry) pthread_mutex_unlock(&entry->statuses_lock);
+    return state;
+}
+
+/* A returned handle can reach its owner again through a shared tuple or
+ * frozen field. Its owner still observes the original result and failure. */
+void *tomato_task_local(void *frame) {
+    if (frame && is_handle_view(frame)) {
+        HandleExport *entry = ((WorkerFrame *)frame)->export;
+        if (entry->owner == running_island()->job) return entry->source;
+    }
+    return frame;
+}
+
+static void publish_export(HandleExport *entry) {
+    WorkerFrame *source = entry->source, *view = entry->view;
+    if (tomato_task_status(view)) return;
+    if (source->statuses) {
+        List *local = source->statuses, *published = view->statuses;
+        int width = tomato_frame_layouts[tcode(&source->h)][3];
+        pthread_mutex_lock(&entry->statuses_lock);
+        if (entry->first_status + published->len < local->len) entry->publication = 1;
+        for (int64_t i = entry->first_status + published->len; i < local->len; i++)
+            copy_status(local, i, width, tomato_list_push(published, width), 1);
+        pthread_mutex_unlock(&entry->statuses_lock);
+    }
+    if (!source->status) return;
+    if (source->status == 2) {
+        view->error = snapshot_error(source->error);
+        view->line = source->line;
+        view->origin = source->origin;
+        view->trace = source->trace;
+        tomato_promote(view->trace);
+        tomato_retain(view->trace);
+    } else {
+        const int32_t *layout = tomato_frame_layouts[tcode(&source->h)];
+        int64_t word = 0;
+        memcpy(&word, source->payload, (size_t)layout[1]);
+        word = item_copy(layout[2], word);
+        if (layout[2] == 1) word = (intptr_t)publish_owned((void *)(intptr_t)word);
+        memcpy(view->payload, &word, (size_t)layout[1]);
+    }
+    entry->publication = 1;
+    __atomic_store_n(&view->status, source->status, __ATOMIC_RELEASE);
+}
+
+static void worker_publish_handle(void *frame) {
+    WorkerFrame *source = frame;
+    if (worker_limit) {
+        if (source->status == 2 && !source->trace)
+            source->trace = tomato_catch_save((int32_t)source->line, (int32_t)source->origin);
+        if (source->export) publish_export(source->export);
+    }
+}
+
+/* Consume one source reference from the outgoing argument slot. The original
+ * retains its local starter, waiters and spills throughout the export. */
+static WorkerFrame *export_handle(WorkerFrame *source) {
+    if (is_handle_view(source)) return source;  /* forward the owned slot, including its status cursor */
+    HandleExport *entry = source->export;
+    if (!entry) {
+        entry = calloc(1, sizeof *entry);
+        if (!entry) out_of_memory();
+        int64_t code = tcode(&source->h);
+        entry->owner = running_island()->job;
+        entry->endpoint = entry->owner ? tomato_alloc(tomato_frame_layouts[code][0], code) : source;
+        WorkerFrame *view = tomato_alloc(tomato_frame_layouts[code][0], code);
+        view->h.type |= F_HANDLE_VIEW | F_SHARED;
+        entry->source = source;
+        entry->view = view;
+        entry->first_status = source->cursor;
+        if (source->statuses) {
+            if (pthread_mutex_init(&entry->statuses_lock, NULL)) abort();
+            view->statuses = tomato_list_new(tcode(source->statuses));
+        }
+        view->export = source->export = entry;
+        HandleExport **list = entry->owner ? &entry->owner->exports : &worker_exports;
+        entry->next = *list;
+        *list = entry;
+        publish_export(entry);
+    } else tomato_release(source);
+    tomato_retain(entry->view);
+    return entry->view;
+}
+
+/* Only reactor code changes these synthetic dependency edges. The target may
+ * finish while the private turn that supplied the edge is still running. */
+static void worker_dependency(WorkerFrame *from, WorkerFrame *to) {
+    WorkerFrame *old = (WorkerFrame *)(uintptr_t)from->awaiting;
+    if (old == to) return;
+    tomato_retain(to);
+    from->awaiting = (intptr_t)to;
+    tomato_release(old);
+}
+
+/* A private registry is serviced exclusively between owner turns. An endpoint
+ * has only reactor waiters. The shared view contains the published data. */
+static void service_exports(HandleExport **link) {
+    while (*link) {
+        HandleExport *entry = *link;
+        WorkerFrame *view = entry->view;
+        Island *owner = entry->owner ? &entry->owner->island : &main_island;
+        if (entry->owner && entry->publication) {
+            entry->publication = 0;
+            if (tomato_task_status(view)) worker_dependency(entry->endpoint, NULL);
+            tomato_wake_waiters(entry->endpoint);
+        }
+        current_island = owner;
+        if (task_take(view, F_CANCEL)) tomato_task_cancel(entry->source);
+        if (task_has(view, F_RETRIEVED)) task_set(entry->source, F_RETRIEVED);
+        if (__atomic_load_n(&view->h.rc, __ATOMIC_ACQUIRE) != 1) {
+            link = &entry->next;
+            current_island = &main_island;
+            continue;
+        }
+        /* All readers have released. Observe retrieval even if it happened
+         * between the earlier flag check and acquiring their last release. */
+        if (task_has(view, F_RETRIEVED)) task_set(entry->source, F_RETRIEVED);
+        if (task_take(view, F_CANCEL)) tomato_task_cancel(entry->source);
+        *link = entry->next;
+        entry->source->export = NULL;
+        if (view->statuses) {
+            entry->source->cursor = entry->first_status + view->cursor;
+            pthread_mutex_destroy(&entry->statuses_lock);
+        }
+        task_set(view, F_RETRIEVED);    /* only the source reports an unread failure */
+        tomato_release(view);
+        tomato_release(entry->source);
+        current_island = &main_island;
+        if (entry->owner) {
+            worker_dependency(entry->endpoint, NULL);
+            tomato_release(entry->endpoint);
+        }
+        free(entry);
+    }
+}
+
+static void *publish_owned(void *value) {
+    if (!value || is_shared(value)) return value;
+    if (tomato_kinds[tcode(value)] & 1024) return export_handle(value);
+    tomato_promote(value);
+    return value;
+}
+
+/* The frame descriptor identifies every owned pointer in its variable-sized
+ * payload. The prefix (waiters, starter, pending error) has separate ownership.
+ * An owned numeric slot moves with the bytes; its box already belongs to the slot. */
+static void promote_payload(WorkerFrame *frame) {
+    for (const int32_t *off = tomato_offsets[tcode(&frame->h)]; *off >= 0; off++) {
+        if ((size_t)*off < sizeof *frame) continue;
+        Hdr **slot = (Hdr **)((char *)frame + *off);
+        *slot = publish_owned(*slot);
+    }
+}
+
+static void worker_wait(void *frame, int kind, double seconds, int64_t fd, int64_t mode, void *view) {
+    WorkerJob *job = running_island()->job;
+    WorkerWait *wait = malloc(sizeof *wait);
+    if (!wait) out_of_memory();
+    tomato_retain(frame);
+    *wait = (WorkerWait){.job = job, .leaf = frame, .kind = kind, .seconds = seconds,
+                         .started = real_seconds(), .fd = fd, .mode = mode, .view = view,
+                         .next = job->waits};
+    job->waits = wait;
+    if (kind == WORKER_FD && (mode == 1 || mode == 2)) {
+        pthread_mutex_lock(&workers_lock);
+        wait->fd_next = pending_fd_waits;
+        wait->fd_link = &pending_fd_waits;
+        if (wait->fd_next) wait->fd_next->fd_link = &wait->fd_next;
+        pending_fd_waits = wait;
+        pthread_mutex_unlock(&workers_lock);
+    }
+}
+
+/* Retire all handoffs for this descriptor before the kernel can reuse its
+ * number. An alias can have queued a close before a direct reactor close. */
+static void worker_close_fd(int fd) {
+    pthread_mutex_lock(&workers_lock);
+    for (WorkerWait *w = pending_fd_waits; w; w = w->fd_next)
+        if (w->fd == fd) w->fd = -1;
+    for (WorkerClose *r = worker_closes; r; r = r->next)
+        if (r->fd == fd) r->fd = -1;
+    close(fd);
+    pthread_mutex_unlock(&workers_lock);
+}
+
+/* Called on the reactor before registration or disposal. */
+static void worker_take_fd_wait(WorkerWait *w) {
+    if (w->kind != WORKER_FD || w->mode == 3) return;
+    pthread_mutex_lock(&workers_lock);
+    if (w->fd_link) {
+        *w->fd_link = w->fd_next;
+        if (w->fd_next) w->fd_next->fd_link = w->fd_link;
+        w->fd_link = NULL;
+    }
+    pthread_mutex_unlock(&workers_lock);
+}
+
+static void worker_cancel_local(void *frame) {
+    WorkerJob *job = running_island()->job;
+    for (WorkerWait *w = job->waits; w; w = w->next) {
+        if (w->leaf == frame) {
+            if (w->event && task_has(frame, F_PERMIT_WAIT)) permit_cancel_pending(w->event);
+            w->cancelled = 1;
+            return;
+        }
+    }
+    if (task_unlink_waiter(frame)) tomato_q_push(frame);
+}
+
+static void worker_view_wait(void *view, void *frame) {
+    if (running_island()->job) worker_wait(frame, WORKER_HANDLE, 0, 0, 0, view);
+    else tomato_task_wait(((WorkerFrame *)view)->export->endpoint, frame);
+}
+
+void tomato_task_wait_status(void *view, void *frame) {
+    view = tomato_task_local(view);
+    if (!is_handle_view(view)) { tomato_task_wait(view, frame); return; }
+    if (cancelled_before_wait(frame)) return;
+    if (running_island()->job) worker_wait(frame, WORKER_STATUS, 0, 0, 0, view);
+    else tomato_task_wait(((WorkerFrame *)view)->export->endpoint, frame);
+}
+
+static int worker_view_cycle(void *view, void *me) {
+    WorkerJob *job = running_island()->job;
+    HandleExport *entry = ((WorkerFrame *)view)->export;
+    if (entry->owner == job) return tomato_task_cycle(entry->source, me);
+    if (!job) return tomato_task_cycle(entry->endpoint, me);
+    return 0;                   /* the reactor checks cross-owner edges */
+}
+
+int32_t tomato_task_wait_rejected(void *frame) {
+    return task_take(frame, F_WAIT_CYCLE) != 0;
+}
+
+/* A free task yields at most one item per turn. Its private list and
+ * the public cursor never cross. Move the slot (including ownership of a
+ * boxed number) and publish reference-valued graphs before the handoff. */
+void tomato_task_yield(void *frame, int64_t width) {
+    WorkerJob *job = running_island()->job;
+    if (job && job->execution == frame) {
+        List *q = job->execution->statuses;
+        if (q->len != 1 || width < 1 || (size_t)width > sizeof job->yielded) abort();
+        if (tomato_kinds[tcode(&q->h)] & 256) *(void **)q->data = publish_owned(*(void **)q->data);
+        memcpy(job->yielded, q->data, (size_t)width);
+        q->len = 0;
+        job->yielded_size = (size_t)width;
+    }
+    tomato_wake_waiters(frame);
+    tomato_q_push(frame);
+}
+
+static int worker_take_cancel(void *frame) {
+    WorkerJob *job = running_island()->job;
+    if (!__atomic_load_n(&job->cancelled, __ATOMIC_ACQUIRE)) return 0;
+    WorkerFrame *leaf = job->execution;
+    while (leaf && leaf != frame) {
+        leaf = (WorkerFrame *)(uintptr_t)leaf->awaiting;
+        if (leaf && !task_has(leaf, F_INLINE)) return 0;
+    }
+    return leaf && __atomic_exchange_n(&job->cancelled, 0, __ATOMIC_ACQ_REL);
+}
+
+static void worker_turn(WorkerJob *job) {
+    Island *previous = current_island;
+    current_island = &job->island;
+    WorkerFrame *step = job->next_frame;
+    job->next_frame = NULL;
+    if (!step) step = tomato_q_pop();
+    if (!step) abort();
+    step->resume(step);
+    WorkerFrame *f = job->execution;
+    tomato_release(step);
+    if (f && f->status) {
+        job->status = f->status;
+        if (f->status == 2) {
+            job->line = f->line;
+            job->origin = f->origin;
+            job->trace = f->trace;
+            f->trace = NULL;
+            tomato_promote(job->trace);
+            job->error = snapshot_error(f->error);
+        } else {
+            for (const int32_t *off = tomato_offsets[tcode(&f->h)]; *off >= 0; off++)
+                if ((size_t)*off == sizeof *f) *(void **)f->payload = publish_owned(*(void **)f->payload);
+            memcpy(job->result, f->payload, job->result_size);
+            memset(f->payload, 0, job->result_size);
+        }
+        /* The handle reports unread failures on the starter. Destroy local spills
+         * and the original error here, including any cyclic graph they retained. */
+        task_set(f, F_RETRIEVED);
+        tomato_release(f);
+        job->execution = NULL;
+    }
+    current_island = previous;
+}
+
+/* The pipe carries one notification for a nonempty list. Both operations
+ * happen under workers_lock so draining the list cannot lose its signal. */
+static void signal_workers(void) {
+    if (!worker_done && !exports_changed && !events_changed && !worker_closes) {
+        char byte = 1;
+        ssize_t sent;
+        do { sent = write(worker_events[1], &byte, 1); } while (sent < 0 && errno == EINTR);
+        if (sent != 1) abort();
+    }
+}
+
+static void worker_request_close(int fd) {
+    pthread_mutex_lock(&workers_lock);
+    for (WorkerClose *r = worker_closes; r; r = r->next) {
+        if (r->fd == fd) {
+            pthread_mutex_unlock(&workers_lock);
+            return;
+        }
+    }
+    WorkerClose *request = malloc(sizeof *request);
+    if (!request) out_of_memory();
+    request->fd = fd;
+    signal_workers();
+    request->next = worker_closes;
+    worker_closes = request;
+    pthread_mutex_unlock(&workers_lock);
+}
+
+static void worker_apply_closes(WorkerClose *requests) {
+    while (requests) {
+        WorkerClose *next = requests->next;
+        tomato_sock_close(requests->fd);
+        free(requests);
+        requests = next;
+    }
+}
+
+/* An even generation is clear, an odd one is set. A waiter remembers its
+ * generation before it suspends, so a complete set/clear pulse between a
+ * private turn and reactor registration still wakes it. Only the reactor
+ * holds frames on this list. A private island retains its own event and leaf
+ * until the ticket returns. */
+typedef struct EventRegistration {
+    NativeEvent *event;
+    uint64_t observed;
+    void *frame;
+    struct EventRegistration *next;
+} EventRegistration;
+static EventRegistration *event_head, **event_tail = &event_head;
+static size_t event_registrations;
+static size_t event_gc_countdown;
+static int event_gc_due;
+
+static uint64_t event_generation(NativeEvent *event) {
+    return __atomic_load_n(&event->generation, __ATOMIC_ACQUIRE);
+}
+
+int32_t tomato_event_is_set(void *event) {
+    return event_generation(event) & 1;
+}
+
+static void event_register(NativeEvent *event, uint64_t observed, void *frame) {
+    if (event_generation(event) != observed) {
+        tomato_q_push(frame);
+        return;
+    }
+    EventRegistration *reg = malloc(sizeof *reg);
+    if (!reg) out_of_memory();
+    tomato_retain(frame);
+    if (!task_has(frame, F_REACTOR_TICKET)) tomato_retain(event);
+    *reg = (EventRegistration){.event = event, .observed = observed, .frame = frame};
+    *event_tail = reg;
+    event_tail = &reg->next;
+    if (task_has(frame, F_REACTOR_TICKET)) {
+        WorkerWait *w = (WorkerWait *)(uintptr_t)((WorkerFrame *)frame)->cursor;
+        w->event_registered = 1;
+    }
+    event_registrations++;
+}
+
+static EventRegistration *event_detach(EventRegistration **link) {
+    EventRegistration *reg = *link;
+    *link = reg->next;
+    if (!*link) event_tail = link;
+    event_registrations--;
+    return reg;
+}
+
+static void event_drop(EventRegistration *reg) {
+    if (task_has(reg->frame, F_REACTOR_TICKET)) {
+        WorkerWait *w = (WorkerWait *)(uintptr_t)((WorkerFrame *)reg->frame)->cursor;
+        w->event_registered = 0;
+    } else tomato_release(reg->event);
+    tomato_release(reg->frame);
+    free(reg);
+}
+
+static void event_remove(EventRegistration **link) {
+    event_drop(event_detach(link));
+}
+
+/* A main-island Event owns its parked frames, and a suspended wait owns
+ * its receiver. The reactor represents these edges outside the Tomato heap.
+ * At a scheduling boundary, count incoming edges in the registered graph
+ * and mark from any remaining outside references. No trial count is ever
+ * written to an object shared with a worker. For a private island parked
+ * entirely on Events, any reachable handle, execution frame, leaf, or Event
+ * keeps the whole island alive. Islands with other wake sources, children or
+ * exports retain their own roots outside this traversal. */
+typedef struct EventNode EventNode;
+typedef struct EventEdge {
+    EventNode *to;
+    struct EventEdge *next;
+} EventEdge;
+struct EventNode {
+    Hdr *object;
+    size_t incoming;
+    int live;
+    EventEdge *edges;
+    struct EventNode *bucket_next, *next, *work_next;
+};
+
+typedef struct {
+    EventNode **buckets, *nodes, *work;
+    size_t capacity, count;
+} EventGraph;
+
+/* each_child's visitor has no context parameter. Only the reactor runs
+ * this traversal, between turns, without releasing any objects. */
+static EventGraph *event_graph;
+
+static size_t event_bucket(Hdr *object, size_t capacity) {
+    uintptr_t key = (uintptr_t)object >> 3;
+    return (key ^ (key >> 17)) & (capacity - 1);
+}
+
+static EventNode *event_node(Hdr *object) {
+    EventGraph *g = event_graph;
+    size_t bucket = event_bucket(object, g->capacity);
+    for (EventNode *n = g->buckets[bucket]; n; n = n->bucket_next)
+        if (n->object == object) return n;
+    if (g->count == g->capacity) {
+        g->capacity *= 2;
+        free(g->buckets);
+        g->buckets = calloc(g->capacity, sizeof *g->buckets);
+        if (!g->buckets) out_of_memory();
+        for (EventNode *n = g->nodes; n; n = n->next) {
+            size_t slot = event_bucket(n->object, g->capacity);
+            n->bucket_next = g->buckets[slot];
+            g->buckets[slot] = n;
+        }
+        bucket = event_bucket(object, g->capacity);
+    }
+    EventNode *n = calloc(1, sizeof *n);
+    if (!n) out_of_memory();
+    n->object = object;
+    n->bucket_next = g->buckets[bucket];
+    g->buckets[bucket] = n;
+    n->next = g->nodes;
+    g->nodes = n;
+    n->work_next = g->work;
+    g->work = n;
+    g->count++;
+    return n;
+}
+
+static void event_count_edge(Hdr *object) { event_node(object)->incoming++; }
+
+static void event_mark(Hdr *object) {
+    EventNode *n = event_node(object);
+    if (n->live) return;
+    n->live = 1;
+    n->work_next = event_graph->work;
+    event_graph->work = n;
+}
+
+static void event_connect(EventNode *from, EventNode *to) {
+    EventEdge *edge = malloc(sizeof *edge);
+    if (!edge) out_of_memory();
+    *edge = (EventEdge){.to = to, .next = from->edges};
+    from->edges = edge;
+}
+
+/* A C-held reference counts as internal. Model membership separately from
+ * the count: several slots, including the root and the current leaf, can
+ * legitimately own the same object. */
+static void event_hold(EventNode *group, void *object) {
+    if (!object) return;
+    EventNode *n = event_node(object);
+    n->incoming++;
+    if (n != group) {
+        event_connect(n, group);
+        event_connect(group, n);
+    }
+}
+
+static int worker_only_events(WorkerJob *job) {
+    if (!job->parked || !job->waits || job->children || job->parent || job->exports) return 0;
+    for (WorkerWait *w = job->waits; w; w = w->next)
+        if (!w->event_registered || w->cancelled) return 0;
+    return 1;
+}
+
+static void worker_drop_job(WorkerJob *job);
+
+static void event_trace(Visit visit) {
+    while (event_graph->work) {
+        EventNode *n = event_graph->work;
+        event_graph->work = n->work_next;
+        /* Between worker turns the reactor can also trace the published
+         * result and statuses. A buffered view may be the last reader of a
+         * source which itself retains the Queue. Count each registry slot
+         * once and keep its source and view together if either is reachable. */
+        if (is_handle_view(n->object) && visit == event_count_edge) {
+            HandleExport *entry = ((WorkerFrame *)n->object)->export;
+            event_hold(n, entry->view);
+            event_hold(n, entry->source);
+        }
+        each_child(n->object, visit);
+        if (visit == event_mark)
+            for (EventEdge *edge = n->edges; edge; edge = edge->next)
+                event_mark(edge->to->object);
+    }
+}
+
+static void event_gc_step(void) {
+    if (worker_busy || (!event_registrations && !queue_buffer_count)) return;
+    if (!event_gc_due && event_gc_countdown) { event_gc_countdown--; return; }
+    EventGraph g = {.capacity = 64};
+    g.buckets = calloc(g.capacity, sizeof *g.buckets);
+    if (!g.buckets) out_of_memory();
+    event_graph = &g;
+    for (size_t i = 0; queue_buffer_count && i < QUEUE_BUCKETS; i++)
+        for (QueueBuffer *b = queue_buffers[i]; b; b = b->next)
+            if (b->list->len) event_node(&b->list->h);
+    for (EventRegistration *r = event_head; r; r = r->next) {
+        if (task_has(r->frame, F_REACTOR_TICKET)) continue;
+        EventNode *event = event_node(&r->event->h);
+        event_hold(event, r->event);
+        event_hold(event, r->frame);
+    }
+    for (WorkerJob *job = active_jobs; job; job = job->active_next) {
+        if (!worker_only_events(job)) continue;
+        EventNode *group = event_node(&job->waits->leaf->h);
+        event_hold(group, job->handle);
+        event_hold(group, job->execution);
+        for (WorkerWait *w = job->waits; w; w = w->next) {
+            event_hold(group, w->leaf);
+            event_hold(group, w->event);
+        }
+    }
+    event_trace(event_count_edge);
+    for (EventNode *n = g.nodes; n; n = n->next) {
+        int64_t rc = is_shared(n->object) ? __atomic_load_n(&n->object->rc, __ATOMIC_ACQUIRE) : n->object->rc;
+        if (rc < 0 || (uint64_t)rc > n->incoming) event_mark(n->object);
+    }
+    event_trace(event_mark);
+    WorkerJob *discard = NULL;
+    for (WorkerJob **jobs = &active_jobs; *jobs;) {
+        WorkerJob *job = *jobs;
+        if (worker_only_events(job) && !event_node(&job->waits->leaf->h)->live) {
+            *jobs = job->active_next;
+            job->discarding = 1;
+            job->active_next = discard;
+            discard = job;
+        } else jobs = &job->active_next;
+    }
+    EventRegistration *unreachable = NULL;
+    EventRegistration **link = &event_head;
+    while (*link) {
+        EventRegistration *r = *link;
+        WorkerWait *w = task_has(r->frame, F_REACTOR_TICKET)
+                      ? (WorkerWait *)(uintptr_t)((WorkerFrame *)r->frame)->cursor : NULL;
+        if (w ? w->job->discarding : !event_node(r->frame)->live) {
+            event_detach(link);
+            r->next = unreachable;
+            unreachable = r;
+        } else link = &r->next;
+    }
+    /* Retain every doomed buffer before dropping any payload edge. One
+     * release can destroy another Queue and unlink both its weak roots. */
+    EventNode *buffers = NULL;
+    for (EventNode *n = g.nodes; n; n = n->next) {
+        if (!n->live && is_shared(n->object) && (n->object->type & F_QUEUE_BUFFER)) {
+            tomato_retain(n->object);
+            n->work_next = buffers;
+            buffers = n;
+        }
+    }
+    while (buffers) {
+        List *list = (List *)buffers->object;
+        buffers = buffers->work_next;
+        while (list->len) {
+            list->len--;
+            tomato_release(LIST_SLOT(list, list->len, Hdr *));
+        }
+        tomato_release(list);
+    }
+    event_graph = NULL;
+    while (g.nodes) {
+        EventNode *n = g.nodes;
+        g.nodes = n->next;
+        while (n->edges) {
+            EventEdge *edge = n->edges;
+            n->edges = edge->next;
+            free(edge);
+        }
+        free(n);
+    }
+    free(g.buckets);
+    while (unreachable) {
+        EventRegistration *r = unreachable;
+        unreachable = r->next;
+        event_drop(r);
+    }
+    while (discard) {
+        WorkerJob *job = discard;
+        discard = discard->active_next;
+        worker_drop_job(job);
+    }
+    event_gc_due = 0;
+    event_gc_countdown = 256 + g.count;
+}
+
+static int event_cancel_wait(void *frame) {
+    for (EventRegistration **link = &event_head; *link; link = &(*link)->next) {
+        if ((*link)->frame == frame) {
+            if (task_has(frame, F_PERMIT_WAIT)) permit_cancel_pending((*link)->event);
+            event_remove(link);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void event_deliver(void) {
+    EventRegistration **link = &event_head;
+    while (*link) {
+        EventRegistration *reg = *link;
+        if (event_generation(reg->event) == reg->observed) {
+            link = &reg->next;
+        } else {
+            tomato_q_push(reg->frame);
+            event_remove(link);
+        }
+    }
+}
+
+static void event_notify(void) {
+    if (!running_island()->job) { event_deliver(); return; }
+    pthread_mutex_lock(&workers_lock);
+    signal_workers();
+    events_changed = 1;
+    pthread_mutex_unlock(&workers_lock);
+}
+
+void tomato_event_update(void *value, int32_t set) {
+    NativeEvent *event = value;
+    if (!worker_limit) { event_set_local(event, set); return; }
+    uint64_t old = event_generation(event);
+    do {
+        if ((old & 1) == (unsigned)set) return;
+    } while (!__atomic_compare_exchange_n(&event->generation, &old, old + 1, 0,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    if (!set) return;
+    event_notify();
+}
+
+/* Return 1 to suspend, or 0 if the event was already set at entry. */
+int32_t tomato_event_wait(void *frame, void *value) {
+    NativeEvent *event = value;
+    if (!worker_limit) return event_wait_local(frame, event);
+    uint64_t observed = event_generation(event);
+    if (observed & 1) return 0;
+    if (cancelled_before_wait(frame)) return 1;
+    WorkerJob *job = running_island()->job;
+    if (job) {
+        worker_wait(frame, WORKER_EVENT, 0, 0, 0, NULL);
+        tomato_retain(event);
+        job->waits->event = event;
+        job->waits->generation = observed;
+    } else event_register(event, observed, frame);
+    return 1;
+}
+
+void tomato_event_leave(void *frame, void *value) {
+    task_take(frame, F_PERMIT_WAIT);
+    lock_wait_clear(frame);
+    if (!worker_limit) event_leave_local(frame, value);
+}
+
+static void worker_export_changed(void) {
+    pthread_mutex_lock(&workers_lock);
+    signal_workers();
+    exports_changed = 1;
+    pthread_mutex_unlock(&workers_lock);
+}
+
+static void worker_post_turn(WorkerJob *job) {
+    signal_workers();
+    job->next = worker_done;
+    worker_done = job;
+}
+
+static void *worker_run(void *unused) {
+    (void)unused;
+    bind_stack_guard();
+    pthread_mutex_lock(&workers_lock);
+    for (;;) {
+        while (!worker_jobs && !workers_stopping) pthread_cond_wait(&workers_ready, &workers_lock);
+        if (workers_stopping) break;
+        WorkerJob *job = worker_jobs;
+        worker_jobs = job->next;
+        if (!worker_jobs) worker_jobs_tail = NULL;
+        pthread_mutex_unlock(&workers_lock);
+        worker_turn(job);
+        pthread_mutex_lock(&workers_lock);
+        worker_post_turn(job);
+    }
+    pthread_mutex_unlock(&workers_lock);
+    return NULL;
+}
+
+static void worker_enqueue(WorkerJob *job) {
+    worker_busy++;
+    pthread_mutex_lock(&workers_lock);
+    job->next = NULL;
+    if (worker_jobs_tail) worker_jobs_tail->next = job;
+    else worker_jobs = job;
+    worker_jobs_tail = job;
+    pthread_cond_signal(&workers_ready);
+    pthread_mutex_unlock(&workers_lock);
+}
+
+static int worker_add(void) {
+    if (worker_events[0] < 0) {
+        if (pipe(worker_events) < 0) return 0;
+        if (fcntl(worker_events[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(worker_events[1], F_SETFD, FD_CLOEXEC) < 0) {
+            close(worker_events[0]); close(worker_events[1]);
+            worker_events[0] = worker_events[1] = -1;
+            return 0;
+        }
+    }
+    NativeWorker *w = malloc(sizeof *w);
+    if (!w) out_of_memory();
+    if (pthread_create(&w->thread, NULL, worker_run, NULL)) { free(w); return 0; }
+    w->next = workers;
+    workers = w;
+    worker_count++;
+    return 1;
+}
+
+void tomato_task_direct_start(void *handle) { task_set(handle, F_DIRECT_START); }
+
+static void worker_start(WorkerFrame *h, int64_t size, int64_t result_size, WorkerJob *parent) {
+    WorkerJob *job = calloc(1, sizeof *job);
+    if (!job) out_of_memory();
+    job->island = (Island)ISLAND_INIT;
+    job->island.job = job;
+    job->parent = parent;
+    job->cancelled = task_take(h, F_CANCEL);
+    job->handle = h;                        /* takes the ready queue's reference */
+    job->result_size = (size_t)result_size;
+    size_t payload_size = (size_t)size - sizeof *h;
+    WorkerFrame *f = job->execution = tomato_alloc(size, tcode(&h->h));
+    f->resume = h->resume;
+    f->line = h->line;
+    f->origin = h->origin;   /* the acquisition site and started task number until an exception replaces them */
+    if (h->statuses) f->statuses = tomato_list_new(tcode(h->statuses));
+    promote_payload(h);
+    memcpy(f->payload, h->payload, payload_size);
+    memset(h->payload, 0, payload_size); /* ownership moves to the execution frame */
+    task_set(h, F_DISPATCHED);
+    worker_active++;
+    job->active_next = active_jobs;
+    active_jobs = job;
+    job->next_frame = f;
+    tomato_retain(f);                       /* one resume, separate from island ownership */
+    if (worker_busy < worker_count) worker_enqueue(job);
+    else {
+        /* The starter contributes a core, with the same isolation and transfer
+         * rules as a pool thread. A suspended turn returns to the reactor. */
+        worker_turn(job);
+        worker_busy++;
+        pthread_mutex_lock(&workers_lock);
+        worker_post_turn(job);
+        pthread_mutex_unlock(&workers_lock);
+    }
+}
+
+int32_t tomato_worker_try(void *handle, int64_t size, int64_t result_size) {
+    WorkerFrame *h = handle;
+    if (!worker_limit || !h->starter || h->state || !task_has(h, F_DIRECT_START)) return 0;
+    if (worker_busy >= worker_count && worker_count < worker_limit && !worker_add() && !worker_count) return 0;
+    worker_start(h, size, result_size, NULL);
+    return 1;
+}
+
+static WorkerJob *worker_job_for(void *handle) {
+    for (WorkerJob *job = active_jobs; job; job = job->active_next)
+        if (job->handle == handle) return job;
+    abort();
+}
+
+static void worker_register_wait(WorkerWait *w) {
+    int64_t code = tcode(&w->leaf->h);
+    WorkerFrame *ticket = tomato_alloc(tomato_frame_layouts[code][0], code);
+    task_set(ticket, F_REACTOR_TICKET);
+    ticket->cursor = (intptr_t)w;
+    w->ticket = ticket;
+    if (w->kind == WORKER_SLEEP) {
+        double seconds = w->seconds;
+        if (clock_is_real() || net_used) seconds -= real_seconds() - w->started;
+        tomato_sleep_wait(ticket, seconds);
+    } else if (w->kind == WORKER_FD) {
+        worker_take_fd_wait(w);
+        tomato_fd_wait(ticket, w->fd, w->mode);
+    } else if (w->kind == WORKER_EVENT) event_register(w->event, w->generation, ticket);
+    else {
+        HandleExport *entry = w->view->export;
+        int ready = tomato_task_status(w->view) != 0;
+        if (!ready && w->kind == WORKER_STATUS) {
+            pthread_mutex_lock(&entry->statuses_lock);
+            ready = w->view->cursor < ((List *)w->view->statuses)->len;
+            pthread_mutex_unlock(&entry->statuses_lock);
+        }
+        if (ready) tomato_q_push(ticket);
+        else tomato_task_wait(entry->endpoint, ticket);
+    }
+}
+
+static void worker_cancel_wait(WorkerWait *w) {
+    if (!w->ticket) { worker_take_fd_wait(w); w->delivered = 1; return; }
+    /* Readiness may already have moved the ticket to the ready queue. */
+    if (w->kind == WORKER_SLEEP) {
+        for (int64_t i = 0; i < sl_n; i++) {
+            if (sl_q[i].frame == w->ticket) { sleeper_wake(i); break; }
+        }
+    } else if (w->kind == WORKER_FD) {
+        int removed = w->mode == 3 ? blocking_cancel_frame(w->ticket) : fd_cancel_frame(w->ticket);
+        if (removed) tomato_q_push(w->ticket);
+    } else if (event_cancel_wait(w->ticket) || task_unlink_waiter(w->ticket))
+        tomato_q_push(w->ticket);
+}
+
+static void worker_start_children(WorkerJob *job) {
+    Island *island = &job->island;
+    while (island->ready_head < island->ready.n) {
+        WorkerFrame *local = island->ready.items[island->ready_head];
+        if (!task_take(local, F_DIRECT_START) || local->state) break;
+        island->ready_head++;
+        int64_t code = tcode(&local->h);
+        const int32_t *layout = tomato_frame_layouts[code];
+        NestedTask *child = malloc(sizeof *child);
+        if (!child) out_of_memory();
+        WorkerFrame *remote = tomato_alloc(layout[0], code);
+        remote->resume = local->resume;
+        remote->line = local->line;
+        remote->origin = local->origin;
+        if (local->statuses) remote->statuses = tomato_list_new(tcode(local->statuses));
+        current_island = island;
+        promote_payload(local);
+        current_island = &main_island;
+        size_t bytes = (size_t)layout[0] - sizeof *local;
+        memcpy(remote->payload, local->payload, bytes);
+        memset(local->payload, 0, bytes);
+        task_set(remote, F_RETRIEVED);   /* only the local starter reports unread failures */
+        if (task_take(local, F_CANCEL)) task_set(remote, F_CANCEL);
+        *child = (NestedTask){.local = local, .remote = remote, .next = job->children};
+        job->children = child;          /* takes the local queue's reference */
+        tomato_retain(remote);
+        if (worker_busy >= worker_count && worker_count < worker_limit) worker_add();
+        worker_start(remote, layout[0], layout[1], job);
+    }
+}
+
+static void worker_update_children(WorkerJob *job) {
+    NestedTask **link = &job->children;
+    while (*link) {
+        NestedTask *child = *link;
+        WorkerFrame *local = child->local, *remote = child->remote;
+        const int32_t *layout = tomato_frame_layouts[tcode(&local->h)];
+        if (task_take(local, F_CANCEL)) tomato_task_cancel(remote);
+        List *statuses = remote->statuses;
+        current_island = &job->island;
+        int wake = statuses && child->published < statuses->len;
+        while (statuses && child->published < statuses->len)
+            copy_status(statuses, child->published++, layout[3], tomato_list_push(local->statuses, layout[3]), 0);
+        local->status = remote->status;
+        if (local->status == 2) {
+            local->line = remote->line;
+            local->origin = remote->origin;
+            local->error = remote->error;
+            local->trace = remote->trace;
+            remote->error = remote->trace = NULL;
+        } else if (local->status) {
+            memcpy(local->payload, remote->payload, (size_t)layout[1]);
+            memset(remote->payload, 0, (size_t)layout[1]);
+            tomato_task_drop_starter(local);
+        }
+        if (wake || local->status) tomato_wake_waiters(local);
+        if (local->status) {
+            tomato_release(local);
+            current_island = &main_island;
+            tomato_release(remote);
+            *link = child->next;
+            free(child);
+        } else {
+            current_island = &main_island;
+            link = &child->next;
+        }
+    }
+}
+
+/* Mirror a suspended local chain as one edge between reactor frames. If it
+ * closes a cycle, resume the particular await that supplied the final edge.
+ * Multiple exports may describe paths through the same local leaf. */
+static void worker_route_dependency(WorkerJob *job, WorkerFrame *local, WorkerFrame *public) {
+    WorkerFrame *leaf = local, *waiter = NULL, *target = NULL;
+    WorkerWait *registration = NULL;
+    while (leaf->awaiting) {
+        waiter = leaf;
+        leaf = (WorkerFrame *)(uintptr_t)leaf->awaiting;
+    }
+    if (!leaf->status) {
+        for (NestedTask *child = job->children; child; child = child->next)
+            if (child->local == leaf) { target = child->remote; break; }
+        for (WorkerWait *w = job->waits; !target && w; w = w->next) {
+            if (w->leaf == leaf && w->view && w->ticket && w->ticket->awaiting && !w->cancelled) {
+                registration = w;
+                target = w->view->export->endpoint;
+            }
+        }
+    }
+    if (target && tomato_task_cycle(target, public)) {
+        if (registration) {
+            registration->cycle = 1;
+            if (task_unlink_waiter(registration->ticket)) tomato_q_push(registration->ticket);
+        } else if (waiter) {
+            current_island = &job->island;
+            task_set(waiter, F_WAIT_CYCLE);
+            tomato_retain(waiter);
+            if (task_unlink_waiter(waiter)) tomato_q_push(waiter);
+            tomato_release(waiter);
+            current_island = &main_island;
+        }
+        target = NULL;
+    }
+    worker_dependency(public, target);
+}
+
+static void worker_free_island(WorkerJob *job) {
+    current_island = &job->island;
+    tomato_pending_flush();
+    tomato_str_index_free();
+    tomato_collect_cycles();
+    flush_worker_reports(&job->island);
+    free(job->island.gc.roots);
+    free(job->island.gc.stack);
+    free(job->island.gc.garbage);
+    free(job->island.gc.pending);
+    free(job->island.ready.items);
+    free(job->island.unread);
+    free(job->island.lock_waits);
+    current_island = &main_island;
+    free(job);
+}
+
+/* Called only between turns, when the scheduler has exclusive access to the
+ * island. Bind it for operations on private frames, then register main-owned
+ * tickets on the reactor. A wake that arrived during a turn is consumed here. */
+static void worker_schedule(WorkerJob *job) {
+    service_exports(&job->exports);
+    worker_update_children(job);
+    flush_worker_reports(&job->island);
+    worker_start_children(job);
+    WorkerFrame *root = job->execution;
+    if (root && __atomic_exchange_n(&job->cancelled, 0, __ATOMIC_ACQ_REL)) {
+        current_island = &job->island;
+        tomato_task_cancel(root);
+        current_island = &main_island;
+    }
+
+    WorkerWait **link = &job->waits;
+    while (*link) {
+        WorkerWait *w = *link;
+        if (!w->delivered) {
+            if (w->cancelled) worker_cancel_wait(w);
+            else if (!w->ticket) worker_register_wait(w);
+        }
+        if (w->delivered && !job->next_frame) {
+            job->next_frame = w->leaf;
+            if (w->cycle) task_set(w->leaf, F_WAIT_CYCLE);
+            if (w->event) {
+                current_island = &job->island;
+                tomato_release(w->event);
+                current_island = &main_island;
+            }
+            tomato_release(w->ticket);
+            *link = w->next;
+            free(w);
+        } else link = &w->next;
+    }
+    service_exports(&job->exports);  /* child publications and last drops in this handoff */
+    if (root) worker_route_dependency(job, root, job->handle);
+    for (HandleExport *entry = job->exports; entry; entry = entry->next)
+        worker_route_dependency(job, entry->source, entry->endpoint);
+    if (job->next_frame || job->island.ready_head < job->island.ready.n) {
+        job->parked = 0;
+        worker_enqueue(job);
+    } else job->parked = 1;
+    if (!job->parked || job->waits || job->execution || job->children || job->exports) return;
+    WorkerJob **active = &active_jobs;
+    while (*active != job) active = &(*active)->active_next;
+    *active = job->active_next;
+    worker_active--;
+    worker_free_island(job);
+}
+
+static void worker_ready_ticket(void *ticket) {
+    WorkerWait *w = (WorkerWait *)(uintptr_t)((WorkerFrame *)ticket)->cursor;
+    WorkerJob *job = w->job;
+    w->delivered = 1;
+    if (job->parked) worker_schedule(job);
+}
+
+static void worker_cancel(void *handle) {
+    WorkerJob *job = worker_job_for(handle);
+    __atomic_store_n(&job->cancelled, 1, __ATOMIC_RELEASE);
+    if (job->parked) worker_schedule(job);
+}
+
+static int worker_completions(void) {
+    pthread_mutex_lock(&workers_lock);
+    WorkerJob *jobs = worker_done;
+    int changed = exports_changed;
+    int deliver_events = events_changed;
+    WorkerClose *closes = worker_closes;
+    if (jobs || changed || deliver_events || closes) {
+        worker_closes = NULL;
+        exports_changed = 0;
+        events_changed = 0;
+        char byte;
+        ssize_t got;
+        do { got = read(worker_events[0], &byte, 1); } while (got < 0 && errno == EINTR);
+        if (got != 1) abort();
+        worker_done = NULL;
+    }
+    pthread_mutex_unlock(&workers_lock);
+    int count = changed || deliver_events || closes;
+    worker_apply_closes(closes);
+    if (deliver_events) event_deliver();
+    if (changed) {
+        service_exports(&worker_exports);
+        for (WorkerJob *job = active_jobs, *next; job; job = next) {
+            next = job->active_next;
+            if (job->parked && job->exports) worker_schedule(job);
+        }
+    }
+    while (jobs) {
+        WorkerJob *job = jobs;
+        jobs = job->next;
+        WorkerFrame *h = job->handle;
+        worker_busy--;
+        count++;
+        WorkerJob *notify = (job->yielded_size || job->status) ? job->parent : NULL;
+        if (job->yielded_size) {
+            void *slot = tomato_list_push(h->statuses, (int64_t)job->yielded_size);
+            memcpy(slot, job->yielded, job->yielded_size);
+            job->yielded_size = 0;
+            tomato_wake_waiters(h);
+        }
+        if (job->status) {
+            worker_dependency(h, NULL);
+            task_take(h, F_DISPATCHED);
+            h->status = job->status;
+            if (job->status == 2) {
+                h->line = job->line;
+                h->origin = job->origin;
+                h->error = job->error;
+                h->trace = job->trace;
+            } else {
+                memcpy(h->payload, job->result, job->result_size);
+                tomato_task_drop_starter(h);
+            }
+            tomato_wake_waiters(h);
+            tomato_release(h);
+            job->handle = NULL;
+            job->parent = NULL;
+            job->status = 0;
+        }
+        worker_schedule(job);
+        if (notify && notify->parked) worker_schedule(notify);
+    }
+    return count;
+}
+
+/* The generated scheduler reaches this boundary only after draining ready
+ * work, timers, descriptors, and in-flight turns. A parked task with no
+ * remaining source of readiness is dropped (D51b), without running user code. */
+static void worker_end_exports(HandleExport **list) {
+    while (*list) {
+        HandleExport *entry = *list;
+        *list = entry->next;
+        WorkerFrame *view = entry->view;
+        if (entry->owner) {
+            worker_dependency(entry->endpoint, NULL);
+            tomato_release(entry->endpoint);
+            current_island = &entry->owner->island;
+        }
+        if (task_has(view, F_RETRIEVED)) task_set(entry->source, F_RETRIEVED);
+        task_set(view, F_RETRIEVED);
+        entry->source->export = view->export = NULL;
+        /* No reader or publisher can run again. A surviving shared graph
+         * may release its view after the pipe and owner island are gone. */
+        view->h.type &= ~F_HANDLE_VIEW;
+        if (view->statuses) {
+            pthread_mutex_destroy(&entry->statuses_lock);
+            tomato_promote(view->statuses);
+        }
+        tomato_release(entry->source);
+        tomato_release(view);
+        current_island = &main_island;
+        free(entry);
+    }
+}
+
+static void worker_drop_job(WorkerJob *job) {
+    while (job->waits) {
+        WorkerWait *w = job->waits;
+        job->waits = w->next;
+        worker_take_fd_wait(w);
+        tomato_release(w->ticket);
+        current_island = &job->island;
+        tomato_release(w->event);
+        tomato_release(w->leaf);
+        current_island = &main_island;
+        free(w);
+    }
+    while (job->children) {
+        NestedTask *child = job->children;
+        job->children = child->next;
+        tomato_release(child->remote);
+        current_island = &job->island;
+        tomato_release(child->local);
+        current_island = &main_island;
+        free(child);
+    }
+    if (job->handle) task_take(job->handle, F_DISPATCHED);
+    tomato_release(job->handle);
+    current_island = &job->island;
+    tomato_release(job->execution);
+    worker_free_island(job);
+    worker_active--;
+}
+
+static void worker_drop_parked(void) {
+    /* Unlink tickets while all handles and endpoints still exist. An Event
+     * registration owns a reactor frame, a WorkerWait owns its private leaf. */
+    while (event_head) event_remove(&event_head);
+    for (WorkerJob *job = active_jobs; job; job = job->active_next) {
+        if (job->handle) worker_dependency(job->handle, NULL);
+        for (WorkerWait *w = job->waits; w; w = w->next) {
+            if (w->ticket) worker_cancel_wait(w);
+        }
+    }
+    /* Cancelling a registration, descriptor readiness, or a queued close
+     * may already have placed its ticket in the ready queue. At shutdown
+     * release that queue reference without delivering it to a retiring job. */
+    PtrVec *ready = &main_island.ready;
+    int64_t keep = main_island.ready_head;
+    for (int64_t i = keep; i < ready->n; i++) {
+        void *frame = ready->items[i];
+        if (task_has(frame, F_REACTOR_TICKET)) tomato_release(frame);
+        else ready->items[keep++] = frame;
+    }
+    ready->n = keep;
+    worker_end_exports(&worker_exports);
+    for (WorkerJob *job = active_jobs; job; job = job->active_next)
+        worker_end_exports(&job->exports);
+    while (active_jobs) {
+        WorkerJob *job = active_jobs;
+        active_jobs = job->active_next;
+        worker_drop_job(job);
+    }
+}
+
+void tomato_workers_end(void) {
+    pthread_mutex_lock(&workers_lock);
+    workers_stopping = 1;
+    pthread_cond_broadcast(&workers_ready);
+    pthread_mutex_unlock(&workers_lock);
+    while (workers) {
+        NativeWorker *w = workers;
+        workers = w->next;
+        pthread_join(w->thread, NULL);
+        free(w);
+    }
+    WorkerClose *closes = worker_closes;
+    worker_closes = NULL;
+    worker_apply_closes(closes);
+    worker_drop_parked();
+    event_gc_due = 1;
+    event_gc_step();
+    exports_changed = events_changed = 0;
+    if (worker_events[0] >= 0) { close(worker_events[0]); close(worker_events[1]); }
+    worker_events[0] = worker_events[1] = -1;
+    worker_count = worker_limit = workers_stopping = 0;
+}
+#endif
+
+static void mg_visit(Hdr *c) { if (!is_shared(c) && c->rc > 0) { c->rc--; spush(c); } }
 static void mark_gray(Hdr *s) {
+    CycleCollector *gc = &running_island()->gc;
     spush(s);
-    while (stack_n) {
-        Hdr *h = stack[--stack_n];
+    while (gc->stack_n) {
+        Hdr *h = gc->stack[--gc->stack_n];
         if (hcolor(h) == GRAY) continue;
         set_color(h, GRAY);
-        gc_work++;
+        gc->work++;
         each_child(h, mg_visit);
     }
 }
 
-static void sb_visit(Hdr *c) { if (c->rc >= 0) { c->rc++; if (hcolor(c) != BLACK) spush(c); } }
+static void sb_visit(Hdr *c) { if (!is_shared(c) && c->rc >= 0) { c->rc++; if (hcolor(c) != BLACK) spush(c); } }
 static void scan_black(Hdr *s) {
-    int64_t base = stack_n;          /* what scan still has to look at stays: it is not reached from s */
+    CycleCollector *gc = &running_island()->gc;
+    int64_t base = gc->stack_n;          /* what scan still has to look at stays: it is not reached from s */
     set_color(s, BLACK);
     each_child(s, sb_visit);
-    while (stack_n > base) {
-        Hdr *h = stack[--stack_n];
+    while (gc->stack_n > base) {
+        Hdr *h = gc->stack[--gc->stack_n];
         if (hcolor(h) == BLACK) continue;
         set_color(h, BLACK);
         each_child(h, sb_visit);
     }
 }
 
-static void scan_visit(Hdr *c) { spush(c); }
+static void scan_visit(Hdr *c) { if (!is_shared(c)) spush(c); }
 static void scan(Hdr *s) {
+    CycleCollector *gc = &running_island()->gc;
     spush(s);
-    while (stack_n) {
-        Hdr *h = stack[--stack_n];
+    while (gc->stack_n) {
+        Hdr *h = gc->stack[--gc->stack_n];
         if (hcolor(h) != GRAY) continue;
         if (h->rc > 0) {
             scan_black(h);
@@ -7029,89 +9149,102 @@ static void scan(Hdr *s) {
     }
 }
 
-static void cw_visit(Hdr *c) { spush(c); }
+#ifdef THREADED_NATIVE
+static void release_shared_child(Hdr *c) { shared_release(c); }
+#endif
 /* release of a value whose static type can never be part of a cycle (text, a class with no reference-counted fields and no
  * subclasses): the compiler picks this one, so a count that stays above zero costs no table lookups. */
 ALWAYS void tomato_release_flat(void *p) {
     if (!p) return;
     Hdr *h = p;
-    if (h->rc <= 0) return;
+    if (shared_release(h) || h->rc <= 0) return;
     if (--h->rc == 0) destroy_object(h);
 }
 
 static void collect_white(Hdr *s) {
+    CycleCollector *gc = &running_island()->gc;
     spush(s);
-    while (stack_n) {
-        Hdr *h = stack[--stack_n];
+    while (gc->stack_n) {
+        Hdr *h = gc->stack[--gc->stack_n];
         if (hcolor(h) != WHITE || (h->type & F_BUFFERED)) continue;
         set_color(h, BLACK);
-        each_child(h, cw_visit);
-        if (garbage_n == garbage_cap) {
-            garbage_cap = garbage_cap ? garbage_cap * 2 : 256;
-            garbage = realloc(garbage, (size_t)garbage_cap * sizeof(Hdr *));
-            if (!garbage) out_of_memory();
+        each_child(h, scan_visit);
+        if (gc->garbage_n == gc->garbage_cap) {
+            gc->garbage_cap = gc->garbage_cap ? gc->garbage_cap * 2 : 256;
+            gc->garbage = realloc(gc->garbage, (size_t)gc->garbage_cap * sizeof(Hdr *));
+            if (!gc->garbage) out_of_memory();
         }
-        garbage[garbage_n++] = h;
+        gc->garbage[gc->garbage_n++] = h;
     }
 }
 
 void tomato_collect_cycles(void) {
-    if (collecting) return;
-    collecting = 1;
-    gc_runs++;
-    gc_work = 0;
+    CycleCollector *gc = &running_island()->gc;
+    if (gc->collecting) return;
+    gc->collecting = 1;
+    gc->work = 0;
     int64_t keep = 0;
-    for (int64_t i = 0; i < roots_n; i++) {          /* mark: subtract the counts that come from inside the graph */
-        Hdr *s = roots[i];
+    for (int64_t i = 0; i < gc->roots_n; i++) {          /* mark: subtract the counts that come from inside the graph */
+        Hdr *s = gc->roots[i];
         if (hcolor(s) == PURPLE && s->rc > 0) {
             mark_gray(s);
-            roots[keep++] = s;
+            gc->roots[keep++] = s;
         } else {
             s->type &= ~F_BUFFERED;
             if (s->rc == 0 && (s->type & F_DEAD)) { obj_free(s); LIVE_ADJUST(-1); }
         }
     }
-    roots_n = keep;
-    for (int64_t i = 0; i < roots_n; i++) scan(roots[i]);      /* scan: restore what is still reachable from outside */
-    for (int64_t i = 0; i < roots_n; i++) roots[i]->type &= ~F_BUFFERED;
-    garbage_n = 0;
-    for (int64_t i = 0; i < roots_n; i++) collect_white(roots[i]);   /* collect: what is left white is a cycle */
+    gc->roots_n = keep;
+    for (int64_t i = 0; i < gc->roots_n; i++) scan(gc->roots[i]);      /* scan: restore what is still reachable from outside */
+    for (int64_t i = 0; i < gc->roots_n; i++) gc->roots[i]->type &= ~F_BUFFERED;
+    gc->garbage_n = 0;
+    for (int64_t i = 0; i < gc->roots_n; i++) collect_white(gc->roots[i]);   /* collect: what is left white is a cycle */
     /* A task frame's waiters and starter are traced (each_child), so like any other reference from the garbage their counts
      * were already taken off: the frame lets go of them without releasing. */
-    for (int64_t i = 0; i < garbage_n; i++)
-        if (tomato_kinds[tcode(garbage[i])] & 1024) {
-            frame_report_unread(garbage[i]);
-            frame_forget_traced(garbage[i]);
-        }
-    for (int64_t i = 0; i < garbage_n; i++) {
-        free_internals(garbage[i]);
-        obj_free(garbage[i]);
-        LIVE_ADJUST(-1);
-        gc_freed++;
+    for (int64_t i = 0; i < gc->garbage_n; i++) {
+        Hdr *h = gc->garbage[i];
+        int frame = tomato_kinds[tcode(h)] & 1024;
+        if (frame) frame_report_unread(h);
+#ifdef THREADED_NATIVE
+        /* Trial deletion skipped outgoing shared edges. Drop each once while all
+         * local headers and the manually traced frame links are still valid. */
+        each_child(h, release_shared_child);
+#endif
+        if (frame) frame_forget_traced(h);
     }
-    roots_n = 0;
+    for (int64_t i = 0; i < gc->garbage_n; i++) {
+        free_internals(gc->garbage[i]);
+        obj_free(gc->garbage[i]);
+        LIVE_ADJUST(-1);
+        gc->freed++;
+    }
+    gc->roots_n = 0;
     /* Tracing costs time in proportion to the graph reached, so wait for roots in proportion to it too: a big live
      * graph is not rescanned every 10000 roots. */
-    gc_threshold = gc_work / 8 > 10000 ? gc_work / 8 : 10000;
-    collecting = 0;
-    if (getenv("TOMATO_GC_STATS") && gc_freed) fprintf(stderr, "gc: %lld object(s) freed in cycles\n", (long long)gc_freed);
+    gc->threshold = gc->work / 8 > 10000 ? gc->work / 8 : 10000;
+#ifdef THREADED_NATIVE
+    if (running_island() == &main_island) event_gc_due = 1;
+#endif
+    gc->collecting = 0;
+    if (getenv("TOMATO_GC_STATS") && gc->freed) fprintf(stderr, "gc: %lld object(s) freed in cycles\n", (long long)gc->freed);
 }
 
 static void possible_root(Hdr *h) {
+    CycleCollector *gc = &running_island()->gc;
     if (never_in_cycle(tcode(h))) return;
     if (hcolor(h) != PURPLE) {
         set_color(h, PURPLE);
         if (!(h->type & F_BUFFERED)) {
             h->type |= F_BUFFERED;
-            if (roots_n == roots_cap) {
-                roots_cap = roots_cap ? roots_cap * 2 : 1024;
-                roots = realloc(roots, (size_t)roots_cap * sizeof(Hdr *));
-                if (!roots) out_of_memory();
+            if (gc->roots_n == gc->roots_cap) {
+                gc->roots_cap = gc->roots_cap ? gc->roots_cap * 2 : 1024;
+                gc->roots = realloc(gc->roots, (size_t)gc->roots_cap * sizeof(Hdr *));
+                if (!gc->roots) out_of_memory();
             }
-            roots[roots_n++] = h;
+            gc->roots[gc->roots_n++] = h;
         }
     }
-    if (roots_n >= gc_threshold && !collecting) tomato_collect_cycles();
+    if (gc->roots_n >= gc->threshold && !gc->collecting) tomato_collect_cycles();
 }
 
 /* ---- ** and // helpers (the compiler declares these; see compiler.tom num_power and float_op) */
@@ -7196,16 +9329,17 @@ static int64_t int_mk_small(int64_t v) { return (int64_t)(((uint64_t)v << 1) | 1
 /* one line for each task waiting for a lock: its number, the line where it called acquire (byte 48, set by the call), and the
  * line where the lock was last taken. The frame waiting is the acquire call; the task is the first one above it, going by whoever awaits it,
  * that was started (has a number). */
-void tomato_lock_wait_diagnostic(void) {
-    for (int64_t i = 0; i < lw_n; i++) {
-        void *f = lw_q[i].frame, *t = f;
+static void lock_wait_diagnostic(Island *owner) {
+    for (int64_t i = 0; i < owner->lock_count; i++) {
+        LockWait *wait = &owner->lock_waits[i];
+        void *t = wait->frame;
         for (int d = 0; d < 64 && *(int64_t *)((char *)t + 56) == 0; d++) {
             PtrVec *v = *(PtrVec **)((char *)t + 40);
             if (!v || v->n == 0) break;
             t = v->items[0];
         }
-        long long num = (long long)*(int64_t *)((char *)t + 56), at = (long long)*(int64_t *)((char *)f + 48);
-        List *cell = lw_q[i].cell;
+        long long num = (long long)*(int64_t *)((char *)t + 56), at = (long long)wait->site;
+        List *cell = wait->cell;
         long long held = cell && cell->len > 0 ? (long long)int_small_val(LIST_SLOT(cell, 0, int64_t)) : 0;
         if (num > 0) fprintf(stderr, "  task %lld is waiting", num); else fprintf(stderr, "  a task is waiting");
         if (at > 0) fprintf(stderr, " at line %lld", at);
@@ -7213,6 +9347,16 @@ void tomato_lock_wait_diagnostic(void) {
         if (held > 0) fprintf(stderr, " held since line %lld", held);
         fprintf(stderr, "\n");
     }
+}
+
+/* Generated code reports a deadlock after the scheduler reaches quiescence.
+ * No private turn can be modifying a frame or a holder cell at this point. */
+void tomato_lock_wait_diagnostic(void) {
+    lock_wait_diagnostic(&main_island);
+#ifdef THREADED_NATIVE
+    for (WorkerJob *job = active_jobs; job; job = job->active_next)
+        lock_wait_diagnostic(&job->island);
+#endif
 }
 
 static void int_view(int64_t w, IntView *v) {
@@ -8272,6 +10416,387 @@ ALWAYS int32_t tomato_int_cmp_c(int64_t x, int64_t y, int32_t m) {
 }
 ALWAYS int32_t tomato_int_cmp(int64_t x, int64_t y) { return tomato_int_cmp_c(x, y, 0); }
 
+
+/* The pending list contains one-shot Events, never foreign task frames. It
+ * is an ordinary heap edge so the collector can trace a reachable semaphore
+ * through a signal to a parked task (including a detached private island).
+ * The list and every published signal are promoted before another island can
+ * access them. Only the reactor traverses this shared graph, between turns. */
+typedef struct {
+    Hdr h;
+    int64_t limit, held, reserved;
+    List *pending;
+} NativeSemaphore;
+
+#ifdef THREADED_NATIVE
+static pthread_mutex_t semaphore_lock = PTHREAD_MUTEX_INITIALIZER;
+#define SEM_LOCK() pthread_mutex_lock(&semaphore_lock)
+#define SEM_UNLOCK() pthread_mutex_unlock(&semaphore_lock)
+#else
+#define SEM_LOCK() ((void)0)
+#define SEM_UNLOCK() ((void)0)
+#endif
+
+void tomato_sem_limit(NativeSemaphore *s, int64_t limit) {
+    int64_t copy = tomato_int_dup(limit);
+    SEM_LOCK();
+    tomato_int_free(s->limit);
+    s->limit = copy;
+    SEM_UNLOCK();
+}
+
+static int sem_full(NativeSemaphore *s) {
+    int64_t used = tomato_int_add(s->held, s->reserved);
+    return tomato_int_cmp_c(used, s->limit, 1) >= 0;
+}
+
+int32_t tomato_sem_locked(NativeSemaphore *s) {
+    SEM_LOCK();
+    int full = sem_full(s);
+    SEM_UNLOCK();
+    return full;
+}
+
+/* The std method has already consulted its virtual locked() method. An
+ * unshared instance preserves that verdict. For a shared instance, validate
+ * capacity under the mutex in the same operation that consumes the permit. */
+static int sem_take(NativeSemaphore *s) {
+    if (is_shared(&s->h) && sem_full(s)) return 0;
+    s->held = tomato_int_add_c(s->held, int_mk_small(1), 1);
+    return 1;
+}
+
+int32_t tomato_sem_try(NativeSemaphore *s) {
+    SEM_LOCK();
+    int taken = sem_take(s);
+    SEM_UNLOCK();
+    return taken;
+}
+
+static void sem_enqueue(NativeSemaphore *s, NativeEvent *signal) {
+    tomato_retain(signal);
+    *(NativeEvent **)tomato_list_push(s->pending, 8) = signal;
+}
+
+int32_t tomato_sem_join(NativeSemaphore *s, NativeEvent *signal) {
+#ifdef THREADED_NATIVE
+    if (is_shared(&s->h)) tomato_promote(signal);
+#endif
+    SEM_LOCK();
+    /* A local failed try_acquire (including an override) joins the queue.
+     * Only a published semaphore could have gained capacity in between. */
+    int taken = is_shared(&s->h) && sem_take(s);
+    if (!taken) sem_enqueue(s, signal);
+    SEM_UNLOCK();
+    return taken;
+}
+
+int32_t tomato_permit_wait(void *frame, NativeEvent *signal) {
+#ifdef THREADED_NATIVE
+    if (worker_limit) {
+        task_set(frame, F_PERMIT_WAIT);
+        if (task_has(frame, F_CANCEL)) permit_cancel_pending(signal);
+    }
+#endif
+    /* Joining the FIFO committed this acquire to a suspension. A grant
+     * between join and registration still resumes at the cancellation check. */
+    if (!tomato_event_wait(frame, signal)) tomato_q_push(frame);
+    return 1;
+}
+
+static NativeEvent *sem_remove(List *q, int64_t index) {
+    NativeEvent *signal = LIST_SLOT(q, index, NativeEvent *);
+    q->len--;
+    memmove(q->data + index * 8, q->data + (index + 1) * 8, (size_t)(q->len - index) * 8);
+    return signal;
+}
+
+static int sem_grant(NativeEvent *signal) {
+#ifdef THREADED_NATIVE
+    if (worker_limit) {
+        uint64_t pending = 0;
+        if (!__atomic_compare_exchange_n(&signal->generation, &pending, 1, 0,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+        event_notify();
+        return 1;
+    }
+#endif
+    List *waiters = signal->waiters;
+    if (waiters->len && !task_has(LIST_SLOT(waiters, 0, void *), F_PARKED)) return 0;
+    event_set_local(signal, 1);
+    return 1;
+}
+
+static void sem_handoff(NativeSemaphore *s) {
+    while (s->pending->len) {
+        NativeEvent *signal = sem_remove(s->pending, 0);
+        int granted = sem_grant(signal);
+        tomato_release(signal);
+        if (granted) {
+            s->reserved = tomato_int_add_c(s->reserved, int_mk_small(1), 1);
+            break;
+        }
+    }
+}
+
+int32_t tomato_sem_release(NativeSemaphore *s) {
+    SEM_LOCK();
+    int held = tomato_int_sign(s->held) > 0;
+    if (held) {
+        s->held = tomato_int_sub_c(s->held, int_mk_small(1), 1);
+        sem_handoff(s);
+    }
+    SEM_UNLOCK();
+    return held;
+}
+
+void tomato_sem_claim(NativeSemaphore *s) {
+    SEM_LOCK();
+    s->reserved = tomato_int_sub_c(s->reserved, int_mk_small(1), 1);
+    s->held = tomato_int_add_c(s->held, int_mk_small(1), 1);
+    SEM_UNLOCK();
+}
+
+void tomato_sem_cancel(NativeSemaphore *s, NativeEvent *signal) {
+    SEM_LOCK();
+    if (tomato_event_is_set(signal)) {
+        s->reserved = tomato_int_sub_c(s->reserved, int_mk_small(1), 1);
+        sem_handoff(s);
+    } else {
+        for (int64_t i = 0; i < s->pending->len; i++) {
+            if (LIST_SLOT(s->pending, i, NativeEvent *) == signal) {
+                tomato_release(sem_remove(s->pending, i));
+                break;
+            }
+        }
+    }
+    SEM_UNLOCK();
+}
+
+/* A Lock is a bounded single-permit semaphore plus a collector-visible
+ * diagnostic cell. Acquire/claim and the holder's source line change in the
+ * same critical section, including when a different island releases it. */
+typedef struct {
+    Hdr h;
+    NativeSemaphore *permits;
+    List *taken_at;
+} NativeLock;
+
+int32_t tomato_lock_exact(NativeLock *lock, int64_t code) { return tcode(&lock->h) == code; }
+
+static int lock_take(NativeLock *lock, int64_t site) {
+    NativeSemaphore *s = lock->permits;
+    if (s->held == int_mk_small(1) || s->reserved == int_mk_small(1)) return 0;
+    s->held = int_mk_small(1);
+    LIST_SLOT(lock->taken_at, 0, int64_t) = site;
+    return 1;
+}
+
+int32_t tomato_lock_try(NativeLock *lock, int64_t site) {
+    SEM_LOCK();
+    int taken = lock_take(lock, site);
+    SEM_UNLOCK();
+    return taken;
+}
+
+void tomato_lock_site(NativeLock *lock, int64_t site) {
+    /* Only used after an unshared, possibly overridden acquire. */
+    LIST_SLOT(lock->taken_at, 0, int64_t) = site;
+}
+
+int64_t tomato_int_from_i64(int64_t value);
+
+int64_t tomato_lock_waiting(NativeLock *lock) {
+    SEM_LOCK();
+    int64_t count = lock->permits->pending->len;
+    SEM_UNLOCK();
+    return tomato_int_from_i64(count);
+}
+
+int32_t tomato_lock_join(NativeLock *lock, NativeEvent *signal, int64_t site) {
+#ifdef THREADED_NATIVE
+    if (is_shared(&lock->h)) tomato_promote(signal);
+#endif
+    SEM_LOCK();
+    int taken = is_shared(&lock->h) && lock_take(lock, site);
+    if (!taken) sem_enqueue(lock->permits, signal);
+    SEM_UNLOCK();
+    return taken;
+}
+
+int32_t tomato_lock_signal_wait(void *frame, NativeEvent *signal, void *cell, int64_t site) {
+    lock_wait_add(frame, cell, int_small_val(site));
+    return tomato_permit_wait(frame, signal);
+}
+
+void tomato_lock_claim(NativeLock *lock, int64_t site) {
+    SEM_LOCK();
+    lock->permits->reserved = int_mk_small(0);
+    lock->permits->held = int_mk_small(1);
+    LIST_SLOT(lock->taken_at, 0, int64_t) = site;
+    SEM_UNLOCK();
+}
+
+int64_t tomato_lock_release(NativeLock *lock) {
+    NativeSemaphore *s = lock->permits;
+    SEM_LOCK();
+    int result = 0;
+    if (s->reserved == int_mk_small(1)) result = 2;
+    else if (s->held == int_mk_small(0)) result = 1;
+    else {
+        s->held = int_mk_small(0);
+        LIST_SLOT(lock->taken_at, 0, int64_t) = int_mk_small(0);
+        sem_handoff(s);
+    }
+    SEM_UNLOCK();
+    return int_mk_small(result);
+}
+
+/* Claims are ordinary traced edges. The position of a getter in get_claims
+ * identifies its item even when another worker resumes first. Put claims
+ * reserve capacity until the caller inserts its value or forwards the slot. */
+typedef struct {
+    Hdr h;
+    List *front, *back;
+    int64_t maxsize;
+    List *getters, *putters, *get_claims, *put_claims;
+} NativeQueue;
+
+static int64_t queue_size(NativeQueue *q) { return q->front->len + q->back->len; }
+
+int64_t tomato_queue_size(NativeQueue *q) {
+    SEM_LOCK();
+    int64_t count = queue_size(q);
+    SEM_UNLOCK();
+    return tomato_int_from_i64(count);
+}
+
+int64_t tomato_queue_limit(NativeQueue *q) {
+    SEM_LOCK();
+    int64_t value = tomato_int_dup(q->maxsize);
+    SEM_UNLOCK();
+    return value;
+}
+
+int32_t tomato_queue_full(NativeQueue *q) {
+    SEM_LOCK();
+    int64_t size = tomato_int_from_i64(queue_size(q));
+    int full = q->maxsize != int_mk_small(0) && tomato_int_cmp(size, q->maxsize) >= 0;
+    tomato_int_free(size);
+    SEM_UNLOCK();
+    return full;
+}
+
+/* Cancelling a getter can leave a hole between two claims. Keep the later
+ * getter paired with its original item when another caller fills the hole. */
+static int64_t queue_free_item(NativeQueue *q) {
+    for (int64_t i = 0; i < q->get_claims->len; i++)
+        if (!LIST_SLOT(q->get_claims, i, NativeEvent *)) return i;
+    return q->get_claims->len;
+}
+
+static void queue_reserve(NativeQueue *q, int put, NativeEvent *signal) {
+    List *claims = put ? q->put_claims : q->get_claims;
+    int64_t index = put ? claims->len : queue_free_item(q);
+    if (index == claims->len) tomato_list_push(claims, 8);
+    LIST_SLOT(claims, index, NativeEvent *) = signal;
+}
+
+static int queue_available(NativeQueue *q, int put) {
+    if (!put) return queue_size(q) > queue_free_item(q);
+    if (q->maxsize == int_mk_small(0)) return 1;
+    int64_t used = tomato_int_from_i64(queue_size(q) + q->put_claims->len);
+    return tomato_int_cmp_c(used, q->maxsize, 1) < 0;
+}
+
+static void queue_handoff(NativeQueue *q, int put) {
+    List *waiting = put ? q->putters : q->getters;
+    while (waiting->len && queue_available(q, put)) {
+        NativeEvent *signal = sem_remove(waiting, 0);
+        if (sem_grant(signal)) queue_reserve(q, put, signal);
+        else tomato_release(signal);
+    }
+}
+
+void tomato_queue_set_limit(NativeQueue *q, int64_t limit) {
+    int64_t copy = tomato_int_dup(limit);
+    SEM_LOCK();
+#ifdef THREADED_NATIVE
+    if (!is_shared(&q->h) && (tomato_kinds[tcode(&q->back->h)] & 256)) {
+        q->front->h.type |= F_QUEUE_BUFFER;
+        q->back->h.type |= F_QUEUE_BUFFER;
+    }
+#endif
+    tomato_int_free(q->maxsize);
+    q->maxsize = copy;
+    queue_handoff(q, 1);
+    SEM_UNLOCK();
+}
+
+int32_t tomato_queue_join(NativeQueue *q, NativeEvent *signal, int64_t put) {
+#ifdef THREADED_NATIVE
+    if (is_shared(&q->h)) tomato_promote(signal);
+#endif
+    SEM_LOCK();
+    int ready = queue_available(q, put);
+    tomato_retain(signal);
+    if (ready) queue_reserve(q, put, signal);
+    else *(NativeEvent **)tomato_list_push(put ? q->putters : q->getters, 8) = signal;
+    SEM_UNLOCK();
+    return ready;
+}
+
+static int64_t queue_unlink(List *line, NativeEvent *signal, int leave_hole) {
+    for (int64_t i = 0; i < line->len; i++) {
+        if (LIST_SLOT(line, i, NativeEvent *) == signal) {
+            if (leave_hole) {
+                LIST_SLOT(line, i, NativeEvent *) = NULL;
+                while (line->len && !LIST_SLOT(line, line->len - 1, NativeEvent *)) line->len--;
+                tomato_release(signal);
+            } else tomato_release(sem_remove(line, i));
+            return i;
+        }
+    }
+    return -1;
+}
+
+void tomato_queue_cancel(NativeQueue *q, NativeEvent *signal, int64_t put) {
+    SEM_LOCK();
+    if (queue_unlink(put ? q->put_claims : q->get_claims, signal, !put) >= 0) queue_handoff(q, put);
+    else queue_unlink(put ? q->putters : q->getters, signal, 0);
+    SEM_UNLOCK();
+}
+
+/* The caller supplies an owned list-item representation. Publish on its own
+ * island before locking: exporting a finished task can itself run collection. */
+void tomato_queue_put(NativeQueue *q, NativeEvent *signal, void *item, int64_t width, int32_t ref) {
+#ifdef THREADED_NATIVE
+    if (ref && is_shared(&q->h))
+        *(void **)item = publish_owned(*(void **)item);
+#endif
+    SEM_LOCK();
+    queue_unlink(q->put_claims, signal, 0);
+    memcpy(tomato_list_push(q->back, width), item, (size_t)width);
+    queue_handoff(q, 0);
+    SEM_UNLOCK();
+}
+
+void tomato_queue_get(NativeQueue *q, NativeEvent *signal, void *item, int64_t width) {
+    SEM_LOCK();
+    int64_t index = queue_unlink(q->get_claims, signal, 0);
+    if (!q->front->len) {
+        tomato_list_reverse(q->back, width);
+        List *old = q->front;
+        q->front = q->back;
+        q->back = old;
+    }
+    List *buffer = index < q->front->len ? q->front : q->back;
+    index = buffer == q->front ? q->front->len - 1 - index : index - q->front->len;
+    memcpy(item, buffer->data + index * width, (size_t)width);
+    tomato_list_remove_at(buffer, index, width);
+    queue_handoff(q, 1);
+    SEM_UNLOCK();
+}
 
 /* ---- sorted(): a new list with the items of a list[int], list[float] or list[str] in order ----
  * An introsort per item kind (no callback): median-of-three quicksort, insertion sort for runs of up to SORT_RUN items,

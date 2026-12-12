@@ -56,12 +56,19 @@ export def split_ir(ir: str, parts: int) -> list[str]:
         if line.startswith('define '):
             f += 1
             inside = True
-            decl = 'declare ' + line[7:]
+            # A function and its callers may end up in different parts, as can
+            # a named function's wrapper and the global that holds its address.
+            signature = line[7:]
+            if signature.startswith('private ') and ' @tomato.fvw.' in signature:
+                signature = signature[8:]
+            elif signature.startswith('private ') or signature.startswith('internal '):
+                return []    # an arbitrary local symbol may collide with an external one
+            decl = 'declare ' + signature
             if decl.endswith(' {'):
                 decl = decl[:len(decl) - 2]
             for j in range(n):
                 if j == owner[f]:
-                    out[j].append(line)
+                    out[j].append('define ' + signature)
                 else:
                     out[j].append(decl)
             continue
@@ -94,6 +101,8 @@ export def external_of(line: str) -> str:
     kind = ''
     if rest.startswith('global '):
         kind = 'global'
+    elif rest.startswith('thread_local global '):
+        kind = 'thread_local global'
     elif rest.startswith('constant '):
         kind = 'constant'
     else:

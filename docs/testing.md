@@ -31,6 +31,12 @@ Because each file is its own process, a `sys.exit`, a crash or a hang in one tes
 
 **The sleep clock in tests.** `tomato test` starts every test program with `TOMATO_CLOCK=logical` (D160a), the deterministic clock: `await sleep` and the `asyncio` timeouts move only when every task is waiting, so the order of what async tests print does not depend on how fast or busy the machine is. A program run by `tomato run` has real time instead. To test against the real clock, set `TOMATO_CLOCK=real` in the environment of `tomato test`. The switch is unstable (U6).
 
+**Async tasks in tests.** `tomato test` passes `--test-seeds` for every file, including programs run through
+`@main` or a named entry. This option includes the dependencies in `[test-seeds]` and compiles for a single
+worker, even if you set `TOMATO_THREADS=2`. It has the same effect with `tomato run`, `build` and `compile`.
+To check which tasks can use other workers, try `tomato compile --explain-islands FILE.tom` on a program
+with an async `main` and an eligible `start`.
+
 ## The command
 
 ```
