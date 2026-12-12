@@ -85,7 +85,7 @@ describe('the settings of the poller', () => {
 
   it('the defaults of the new settings', () => {
     const s = Settings.defaults();
-    expect([s.get('host_wait_s'), s.get('host_backoff_default_s'), s.get('host_incident_window_s'), s.get('queue_retry_base_s'), s.get('view_mark_gap_s'), s.get('storage.measure_max_pages')]).toEqual([60, 600, 3600, 30, 3600, 100]);
+    expect([s.get('host_wait_s'), s.get('host_backoff_default_s'), s.get('host_incident_window_s'), s.get('queue_retry_base_s'), s.get('view_mark_gap_s'), s.get('storage.measure_max_pages')]).toEqual([60, 600, 86_400, 30, 3600, 100]);
   }, 120_000);
 });
 

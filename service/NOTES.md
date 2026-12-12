@@ -503,7 +503,7 @@ Also open: question 26 (registering the mail domain with Apple's private relay),
 7. **Notices are given before the write that would stop them being given again** (the stored hash, the health row) and the Notifier is idempotent by state, so a crash sends a notice late, never twice or never. The production Notifier writes stage 5's rows in its own batch, not in the poller's: the poller's change is already safe to repeat. A missing `SEAL_KEY` drops the notice with a log line rather than stopping the poller.
 8. **State keys**: a warning is `FIRST_FAILURE:KIND` (27.5: another kind after a warning is a new notice), unreachable and recovered are `FIRST_FAILURE` (the episode: a problem that comes back months later is new), a moved tag is the new commit, a rejected tag its reason.
 9. **Which rejections are told** (4.4 says `not_a_seed` is "not shown unless the owner looks"; 27.3 says it is told "for a tag the owner just pushed"): every rejection of a tag first seen **after** the seed's first read (`first_read_at`, new column); none of the old tags of the first listing. **The first read is the first one that made every listed tag a row**: a read refused for too many tags, or whose new tags were all deferred (read-only), is not it, so the next read is still a first listing with its backfill cap (a review finding, fixed with a test for each case).
-10. **The host-incident rule as worded rarely fires** (see "Needs Davis"); "failed" means the seed's latest read failed inside `host_incident_window_s` (default one hour, the document's), counting the seed being polled; at least `host_incident_min_seeds` failed.
+10. **Host outages use a 24-hour window** (27.2): Davis chose `host_incident_window_s` = 86,400 to cover staggered daily polls. Connectivity failures can count as a host incident once the quorum is met. Repository-specific failures still count toward that seed's health.
 11. **Too many tags** (`too_many_tags`, `response_too_large`) is a flag in `seeds.flags`, cleared by the next good read; the repository answered, so it is not a failure of health. A 429 or `Retry-After` backs off the whole host (`host_wait:HOST` row; at most `poll_floor_s`) and counts against no one.
 12. **A due seed whose host has no token left** is pushed `host_wait_s` forward so it cannot starve the other hosts behind it in the tick's order. So "poll lag" (stage 8) is `now - last_poll_at - poll_interval_s > poll_overdue_s`, not `now - next_poll_at`. The architecture says so now (8.3).
 13. **View refresh**: the per-IP and global counts are taken after the lease (so 100 concurrent views of one seed cost one count, and "they count polls queued"); a refusal gives the lease and the counts back. The per-seed gap doubles with `view_refresh_failures`, which every failed read increments (the gap protects a dead repository from every visitor, whatever found it dead). The IP arrives as a keyed HMAC from the caller; this module never sees an address. A view records `last_viewed_at` (a time only) at most once per `view_mark_gap_s`, for the warm tier.
@@ -512,7 +512,7 @@ Also open: question 26 (registering the mail domain with Apple's private relay),
 16. **The `verify` job is not under the host's bucket** (a read queues at most `verify_per_poll` of them); **`poll_seeds_per_message` stays 1** (one seed a message; the setting exists, more per message is section 18's later saving if Queue operations ever matter).
 17. **Housekeeping is shared with stage 5**: its run deletes the account side's rows and `rate_counters`; the poller's adds `pow_used`, retries, the health sweep, the pending TTL, the generate net and the storage measure (R2 sizes by listing, at most `storage.measure_max_pages` pages a bucket).
 18. **A fix in stage 2's `verify.ts`**: two runs of one verify job at once could make the loser an "alias of itself"; `settleExisting` now returns `recorded` when the version is the tag's own. And `HttpFailure` keeps the status of a `not_found`, so the tag reader tells `private` (401/403) from `gone` (404/410), which the health mail names (27.2).
-19. **New settings** (section 17 and 29.3 rows added): `host_wait_s` 60, `host_backoff_default_s` 600, `host_incident_window_s` 3,600, `view_mark_gap_s` 3,600, `queue_retry_base_s` 30, `storage.measure_max_pages` 100, and the per-host key `host_reads_per_minute.HOST`.
+19. **New settings** (section 17 and 29.3 rows added): `host_wait_s` 60, `host_backoff_default_s` 600, `host_incident_window_s` 86,400, `view_mark_gap_s` 3,600, `queue_retry_base_s` 30, `storage.measure_max_pages` 100, and the per-host key `host_reads_per_minute.HOST`.
 
 ### Cloudflare facts relied on, re-read on 2026-11-30
 
@@ -575,11 +575,10 @@ Not run in a network namespace this time (stage 0 to 2 showed the harness offlin
 
 ### Needs Davis
 
-1. **The host-incident rule as worded rarely fires** (27.2, decision 10): with the daily floor and the spread, each seed reads about once a day, so "more than half of a host's seeds failed in the last hour" almost never holds during a long outage. The default stays the document's hour; `host_incident_window_s` = 86,400 (a poll interval) makes it work as intended (tested). Choose.
-2. **Which rejections are mailed** (decision 9): every rejection of a tag pushed after the first read, not only the three manifest reasons of 27.3. Say if it should be the three only.
-3. **`index_state.last_generate_queued_at` now holds the due time** of the queued generate (decision 14): stage 4 should read it so.
-4. **The defaults of the new settings** (decision 19) are proposals, like section 17's.
-5. **Nothing blocks stage 4 or 7.** Stage 7 calls `requestPoll`, `ask` and `viewTrigger`; stage 8 reads poll lag as decision 12 says.
+1. **Which rejections are mailed** (decision 9): every rejection of a tag pushed after the first read, not only the three manifest reasons of 27.3. Say if it should be the three only.
+2. **`index_state.last_generate_queued_at` now holds the due time** of the queued generate (decision 14): stage 4 should read it so.
+3. **The defaults of the new settings** (decision 19) are proposals except for the confirmed host-incident window.
+4. **Nothing blocks stage 4 or 7.** Stage 7 calls `requestPoll`, `ask` and `viewTrigger`; stage 8 reads poll lag as decision 12 says.
 
 ## Stage 4: Registry generator and transparency log (2026-11-30)
 

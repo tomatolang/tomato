@@ -197,25 +197,61 @@ describe('(16) the state machine on a fake clock, through the poller', () => {
     expect(await health(s.seedId)).toMatchObject({ health: 'ok', poll_failures: 0 });
   }, 120_000);
 
-  it('a host incident counts for nobody: a host whose seeds fail together is not the owners\' fault', async () => {
-    const w = world({ host_incident_window_s: DAY });
+  it('the default window recognizes staggered daily timeouts and still warns for a private repository', async () => {
+    const w = world({ poll_jitter_pct: 0 });
+    const host = 'bigforge.test';
     const owner = await addOwner();
-    const ids: number[] = [];
-    await run("INSERT INTO settings (key, value, updated_at) VALUES ('package_cap', '100000', 1) ON CONFLICT (key) DO NOTHING");
-    for (let i = 0; i < 30; i++) ids.push((await addSeed({ status: 'active', host: 'bigforge.test', owner })).seedId);
-    w.fail('bigforge.test');
-    // the whole host fails within the hour: the first 19 are ordinary failures (fewer than 20 have failed), the rest are the incident
-    for (const id of ids) await w.poll(id);
-    const rows = await all<{ poll_failures: number; last_failure_kind: string }>('SELECT poll_failures, last_failure_kind FROM seeds WHERE host = ? ORDER BY id', 'bigforge.test');
-    expect(rows.filter((r) => r.last_failure_kind === 'host_incident')).toHaveLength(11); // the 20th failing seed is the first of the incident (20 of 30)
-    expect(rows.filter((r) => r.poll_failures === 1)).toHaveLength(19);
-    // four more days of the same outage, polled twice a day inside a window of a day: nobody is ever warned
     const t0 = w.f.clock.nowSeconds();
-    for (let h = 12; h <= 4 * DAY; h += 12 * HOUR) {
-      w.f.clock.setSeconds(t0 + h);
-      for (const id of ids) await w.poll(id);
+    const spacing = DAY / 30;
+    const affected = [];
+    await run("INSERT INTO settings (key, value, updated_at) VALUES ('package_cap', '100000', 1) ON CONFLICT (key) DO NOTHING");
+    for (let i = 0; i < 28; i++) {
+      affected.push(await addSeed({ status: 'active', host, owner, nextPollAt: t0 + i * spacing }));
     }
-    expect(w.f.notifier.events).toHaveLength(0);
+    const isolated = await addSeed({ status: 'active', host, owner, nextPollAt: t0 + 28 * spacing });
+    const privateRepo = await addSeed({ status: 'active', host, owner, nextPollAt: t0 + 29 * spacing });
+    let outage = true;
+    w.f.deps.tagSource = {
+      listTags: async (url) => {
+        if (url === privateRepo.url && outage) return { ok: false, error: 'private' };
+        if (outage || url === isolated.url) return { ok: false, error: 'timeout' };
+        return { ok: true, tags: [] };
+      },
+    };
+    const schedule = [...affected, isolated, privateRepo];
+    for (let day = 0; day < 7; day++) {
+      outage = day < 6;
+      for (const [i, seed] of schedule.entries()) {
+        const at = t0 + day * DAY + i * spacing;
+        expect(await one('SELECT next_poll_at FROM seeds WHERE id = ?', seed.seedId)).toEqual({ next_poll_at: at });
+        w.f.clock.setSeconds(at);
+        const result = await w.poll(seed.seedId);
+        if (outage) {
+          // The first 19 timeouts count before quorum. After that, only the private repository accrues failures.
+          expect(result).toMatchObject({ status: 'failed', hostIncident: seed !== privateRepo && (day > 0 || i >= 19) });
+        } else if (seed === isolated) {
+          // Even while yesterday's failures are inside the window, successful reads remove them from quorum.
+          expect(result).toMatchObject({ status: 'failed', hostIncident: false });
+        }
+      }
+    }
+    expect(await health(isolated.seedId)).toMatchObject({ health: 'failing', poll_failures: 1, last_failure_kind: 'unreachable' });
+    expect(await health(privateRepo.seedId)).toMatchObject({ health: 'ok', poll_failures: 0 });
+    expect(w.f.notifier.mails.map(({ event }) => [event.kind, event.subjectKey])).toEqual([
+      ['seed_health_warning', privateRepo.full],
+      ['seed_recovered', privateRepo.full],
+    ]);
+  }, 120_000);
+
+  it('a missing repository does not count toward the host outage threshold', async () => {
+    const w = world({ host_incident_min_seeds: 2 });
+    const host = 'mixed-failures.test';
+    const missing = await addSeed({ status: 'active', host });
+    const timingOut = await addSeed({ status: 'active', host });
+    w.fail(host, 'not_found');
+    await w.poll(missing.seedId);
+    w.fail(host, 'timeout');
+    expect(await w.poll(timingOut.seedId)).toMatchObject({ status: 'failed', hostIncident: false });
   }, 120_000);
 });
 

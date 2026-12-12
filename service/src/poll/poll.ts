@@ -365,12 +365,13 @@ async function backoff(deps: Deps, db: D1Database, seed: SeedRow, host: string, 
 /** A failed read: counted toward the seed's health unless the host's trouble is widespread (host_incident); the seed backs off. */
 async function failed(deps: Deps, db: D1Database, seed: SeedRow, host: string, failure: FailureKind, _job: PollJob, settings: Settings, now: number, myLease: number): Promise<PollOutcome> {
   let incident = false;
-  if (host !== '') {
+  if (host !== '' && failure === 'unreachable') {
     const window = now - settings.get('host_incident_window_s');
     const counts = await db
       .prepare(
         `SELECT COUNT(*) AS total,
-           COALESCE(SUM(CASE WHEN last_failure_at >= ?1 AND (last_ok_poll_at IS NULL OR last_ok_poll_at < last_failure_at) THEN 1 ELSE 0 END), 0) AS failed
+           COALESCE(SUM(CASE WHEN last_failure_kind IN ('unreachable', 'host_incident') AND last_failure_at >= ?1
+             AND (last_ok_poll_at IS NULL OR last_ok_poll_at < last_failure_at) THEN 1 ELSE 0 END), 0) AS failed
          FROM seeds WHERE host = ?2 AND status IN ('pending', 'active') AND id <> ?3`,
       )
       .bind(window, host, seed.id)

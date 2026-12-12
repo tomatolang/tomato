@@ -5,7 +5,7 @@
 //   anything --a successful check--> ok (counters cleared; mail 3 "working again" only if mail 1 or 2 was sent)
 //
 // A failure caused by the host's own trouble (`host_incident`: more than `host_incident_ratio` of the host's seeds, and at least
-// `host_incident_min_seeds` of them, failed in the last hour) counts toward nothing; a 429 or a `Retry-After` is a back-off and never a failure
+// `host_incident_min_seeds` of them, had a connectivity failure within `host_incident_window_s`) counts toward nothing; a 429 or a `Retry-After` is a back-off
 // (src/poll/poll.ts). The notices go to the owner through the `Notifier`; this file only says which, and in which state (27.5 rule 1: one notice
 // per problem and state: the state key holds the EPISODE, the time the failures began, so a problem that comes back months later is a new notice).
 import type { NoticeKind } from '../notices/kinds';
@@ -121,7 +121,7 @@ export function onTime(row: HealthRow, lastFailure: FailureKind, now: number, s:
 }
 
 /** The host-incident rule (27.2): this failure counts against nobody when the host's trouble is this widespread. */
-export function isHostIncident(failedLastHour: number, seedsOnHost: number, s: Settings): boolean {
-  if (seedsOnHost <= 0 || failedLastHour < s.get('host_incident_min_seeds')) return false;
-  return failedLastHour / seedsOnHost > s.get('host_incident_ratio');
+export function isHostIncident(failedInWindow: number, seedsOnHost: number, s: Settings): boolean {
+  if (seedsOnHost <= 0 || failedInWindow < s.get('host_incident_min_seeds')) return false;
+  return failedInWindow / seedsOnHost > s.get('host_incident_ratio');
 }

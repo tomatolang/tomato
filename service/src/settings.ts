@@ -81,7 +81,7 @@ export const SETTING_DEFS = {
   host_reads_per_minute: int(30, 1, 100_000, 'the per-host politeness bucket (`host_reads_per_minute.HOST` sets it for one host)'),
   host_wait_s: int(60, 1, DAY, 'a due seed whose host has no token left waits this long before the tick looks at it again (8.3)'),
   host_backoff_default_s: int(600, 1, DAY, 'how long every seed of a host waits after a 429 that names no Retry-After (never longer than poll_floor_s)'),
-  host_incident_window_s: int(3_600, 60, DAY, 'the window in which a host\'s failing seeds are counted for the incident rule (27.2: the last hour)'),
+  host_incident_window_s: int(DAY, 60, DAY, 'the lookback for host outage failures (27.2; defaults to one daily poll interval)'),
   refresh_cooldown_s: int(60, 0, DAY, 'floor between two reads of one seed from refresh, ask or publish'),
   tags_max: int(2_000, 1, 1_000_000, 'most tags read from one repository'),
   ls_refs_max_bytes: int(2_000_000, 1_000, 1_000_000_000, 'largest ls-refs answer accepted'),
