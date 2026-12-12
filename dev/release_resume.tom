@@ -21,7 +21,7 @@ import ospath
 import re
 import rtool as rt
 
-const EXPECTED = 152
+const EXPECTED = 180
 
 class Rig:
     root: str = ''
@@ -125,7 +125,7 @@ class Rig:
         rt.rm(f'{self.sb}/fake/inject/{name}')
 
     # a run of the release program in the sandbox; the output is in self.output and in SB/out, the status is self.rc
-    def rel(self, args: list[str]):
+    def rel(self, args: list[str], busy: bool = False):
         self.run_n += 1
         rt.mkdirs(self.sb + '/tmp')
         sb = self.sb
@@ -146,7 +146,9 @@ class Rig:
         env['GIT_CONFIG_COUNT'] = '1'
         env['GIT_CONFIG_KEY_0'] = f'url.{sb}/bare.git.insteadOf'
         env['GIT_CONFIG_VALUE_0'] = 'git@github.com:sirbuffalo/tomato.git'
-        argv = self.script_argv() + ['--work-dir', sb + '/work', '--wasi-sdk', sb + '/wasi', '--no-load-check', '--skip-bench', '--no-linux'] + args
+        # A negative limit makes any host busy, even at zero load. Refuse immediately instead of sleeping.
+        load_flags = ['--max-load', '-1', '--wait-quiet', '0'] if busy else ['--no-load-check', '--skip-bench']
+        argv = self.script_argv() + ['--work-dir', sb + '/work', '--wasi-sdk', sb + '/wasi', '--no-linux'] + load_flags + args
         r = rt.run(argv, sb, env)
         self.output = r.stdout + r.stderr
         os.write_text(f'{sb}/out.{self.run_n}', self.output)
@@ -252,6 +254,9 @@ class Rig:
         for n in ['uname', 'sw_vers', 'clang', 'lipo', 'productbuild', 'hdiutil', 'codesign-unused', 'security', 'codesign', 'productsign', 'pkgbuild',
                   'xcrun', 'spctl', 'ssh', 'pkgutil', 'file', 'curl', 'gh', 'tomato']:
             self.link(n)
+        # The busy fixture reaches the benchmark tool checks but must stop before taking measurements.
+        for name in ['go', 'rustc', 'cargo', 'python3']:
+            rt.symlink('/usr/bin/true', self.bin + '/' + name)
 
     # the repository that is "released": a template, copied to each sandbox
     def make_template(self) -> bool:
@@ -301,7 +306,56 @@ class Rig:
         return True
     # ---- the checks ----------------------------------------------------------------------------------------------------------------
 
+def check_deferred_load(r: Rig):
+    r.sandbox('busy')
+    deferred = ['--dry-run', '--defer-load-check']
+    r.rel(['--defer-load-check'], busy=True)
+    r.eqi('load: refuse deferral outside a dry run', 2, r.rc)
+    r.has_check('only allowed with --dry-run', 'load: explain the dry-run restriction', r.output)
+    for flag in ['--skip-bench', '--no-load-check']:
+        r.rel(deferred + [flag], busy=True)
+        r.eqi('load: refuse deferral with ' + flag, 2, r.rc)
+    r.eq('load: option errors leave no state', '', r.stget('mode'))
+    r.inject('gh-logged-out')
+    r.rel(deferred, busy=True)
+    r.eq('load: deferred preflight still checks access', 'preflight', r.stget('failed_step'))
+    r.eq('load: missing access stops before clone sync', '', r.stget('base_sha'))
+    r.clear_inject('gh-logged-out')
+    r.sandbox('busy_resume')
+    r.rel(['--dry-run'], busy=True)
+    r.eq('load: a dry run normally stops in preflight', 'preflight', r.stget('failed_step'))
+    r.eqi('load: no tests before ordinary preflight succeeds', 0, r.calls('^tests '))
+    r.rel(deferred + ['--resume'], busy=True)
+    r.nei('load: a busy Mac still refuses to benchmark', 0, r.rc)
+    r.has_check('test signatures with both identities worked', 'load: deferral keeps signing checks', r.output)
+    r.has_check('tomato run dev/release.tom .*--defer-load-check.*--resume', 'load: resume command repeats the option', r.output)
+    r.has_check('the machine is busy', 'load: the benchmark load check refused', r.output)
+    r.eq('load: the first unfinished step is bench', 'bench', r.stget('failed_step'))
+    r.eq('load: tests, bump and Linux precede the wait', 'preflight version test bump linux', r.done_steps())
+    r.eq('load: the bumped version is kept', '1.0.1', r.stget('version'))
+    r.rel(['--dry-run', '--resume'], busy=True)
+    r.eq('load: deferral must be explicit again on resume', 'preflight', r.stget('failed_step'))
+    r.rel(deferred + ['--resume'], busy=True)
+    r.eq('load: resume checks benchmark load again', 'bench', r.stget('failed_step'))
+    r.eqi('load: resume keeps the passing tests', 1, r.calls('^tests '))
+    r.eqi('load: packaging waits for benchmarks', 0, r.calls('^build$'))
+
+    r.sandbox('busy_after_skip')
+    r.inject('fail-build')
+    r.rel(['--dry-run'])
+    r.eq('load: the earlier run skipped benchmarks', 'skipped', r.stget('bench'))
+    r.eq('load: the earlier run stopped at build', 'build', r.stget('failed_step'))
+    r.clear_inject('fail-build')
+    for retry in [['--resume'], ['--from', 'build']]:
+        r.rel(deferred + retry, busy=True)
+        r.eq('load: ' + retry[0] + ' after bench still checks preflight', 'preflight', r.stget('failed_step'))
+        r.has_check('the machine is busy', 'load: ' + retry[0] + ' refuses a busy host after bench', r.output)
+    r.eqi('load: neither retry ran the build again', 1, r.calls('^build$'))
+    r.rel(deferred + ['--from', 'bench'], busy=True)
+    r.eq('load: rewinding to bench restores the benchmark gate', 'bench', r.stget('failed_step'))
+
 def check_all(r: Rig):
+    check_deferred_load(r)
     # ---------------------------------------------------------------- 1. a dry run publishes and pushes nothing
     r.sandbox('dry')
     r.rel(['--dry-run'])

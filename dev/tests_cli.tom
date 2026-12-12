@@ -92,6 +92,7 @@ export async def run(r: Run, t: Test, rt_o: str) -> bool:
         if await cli_setup(r, t):
             res = await tom(r, t, ['compile', 'examples/shapes.tom'], None, '', '', False)
             t.check('compile writes IR', 'yes', 'yes' if host.file_has(res.out, 'define i32 @main') else '')
+            await process_ir_100(r, t)
     else:
         return False
     return True
@@ -167,6 +168,24 @@ export async def tom(r: Run, t: Test, args: list[str], env: dict[str, str] | Non
     if not joined:
         t.text += host.read_text_lossy(errfile)
     return Said(out, host.read_text_lossy(out), rc)
+
+# Recreate both calls as emitted in 1.0.0, without checking in the whole program's IR.
+# A changed signature can still link and then write the result through the wrong pointer.
+async def process_ir_100(r: Run, t: Test):
+    src = 'import sys\n!old_poll(pid: int, info: list[int]) -> int\n!old_reap(pid: int, info: list[int]) -> int\n'
+    src += '@main\nasync def main():\n'
+    src += '    p = sys.spawn(["/bin/sh", "-c", "exit 7"], capture=False)\n    info: list[int] = []\n'
+    src += '    while !old_poll(p.pid, info) == 0:\n        await sleep(0.001)\n    print(info[0], info[1], len(info))\n'
+    src += '    q = sys.spawn(["/bin/sh", "-c", "exit 9"], capture=False)\n    out: list[int] = []\n'
+    src += '    print(!old_reap(q.pid, out), out[0], out[1], len(out))\n'
+    os.write_text(t.work + '/process.tom', src)
+    ir = await tom(r, t, ['compile', 'process.tom'], None, '', t.work, False)
+    if ir.status != 0:
+        t.bad('compile 1.0.0 process calls', ir.text)
+        return
+    os.write_text(t.work + '/process.ll', ir.text.replace('@old_poll(', '@tomato_proc_poll(').replace('@old_reap(', '@tomato_proc_reap('))
+    got = await tom(r, t, ['run', 'process.ll'], None, '', t.work)
+    t.check('run 1.0.0 IR: poll and reap fill the status list', '0 7 0 3\n1 9 0 3', str(got.status) + ' ' + got.text)
 
 # the output of the command, standard error joined: $($t ... 2>&1)
 async def out2(r: Run, t: Test, args: list[str]) -> str:

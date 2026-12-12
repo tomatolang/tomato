@@ -13811,8 +13811,10 @@ int64_t tomato_pstream_fd(int64_t h) { (void)h; return -1; }
 int64_t tomato_pstream_fill(int64_t h) { (void)h; return 2; }
 int64_t tomato_pstream_line(int64_t h, void *out) { (void)h; (void)out; return 2; }
 int64_t tomato_pstream_take(int64_t h, void *out) { (void)h; (void)out; return 0; }
-int64_t tomato_proc_poll(int64_t pid, int64_t report, void *info) { (void)pid; (void)report; (void)info; return -1; }
-int64_t tomato_proc_reap(int64_t pid, int64_t report, void *info) { (void)pid; (void)report; (void)info; return -1; }
+int64_t tomato_proc_poll(int64_t pid, void *info) { (void)pid; (void)info; return -1; }
+int64_t tomato_proc_reap(int64_t pid, void *info) { (void)pid; (void)info; return -1; }
+int64_t tomato_proc_poll_report(int64_t pid, int64_t report, void *info) { (void)pid; (void)report; (void)info; return -1; }
+int64_t tomato_proc_reap_report(int64_t pid, int64_t report, void *info) { (void)pid; (void)report; (void)info; return -1; }
 int64_t tomato_proc_kill(int64_t pid, int64_t sig) { (void)pid; (void)sig; return -1; }
 #else
 #include <fcntl.h>
@@ -14295,8 +14297,8 @@ done:
 
 /* ---- a program that runs while this one goes on (std/sys.tom spawn(), run_async(), D98b). tomato_proc_spawn starts it as tomato_run does
  * (the same arguments, then flags: 1 a pipe for its standard input, 2 for its output, 4 for its error, 8 its input from /dev/null) and
- * puts [pid, the write end of its input (or -1), a handle for its output (or 0), a handle for its error (or 0)] in info. An output
- * handle is a PStream: the read end (not blocking) and what has been read from it and not yet given out. The library waits for a
+ * puts [pid, the write end of its input (or -1), a handle for its output (or 0), a handle for its error (or 0),
+ * the REPL report descriptor (or -1)] in info. An output handle is a PStream: the read end (not blocking) and what has been read from it and not yet given out. The library waits for a
  * descriptor with _fd_wait and calls tomato_pstream_fill when it can be read; nothing here ever blocks. On failure it is the kind of
  * tomato_os_error, as for tomato_run (info[0] is 1 when it was the directory). */
 typedef struct { int fd; RunBuf b; size_t off; int eof; } PStream;
@@ -14440,9 +14442,12 @@ static int64_t proc_result(int64_t pid, int64_t report, int blocking, void *info
     push_int(info, result.cpu_us);
     return 1;
 }
-int64_t tomato_proc_poll(int64_t pid, int64_t report, void *info) { return proc_result(pid, report, 0, info); }
+/* LLVM files from 1.0.0 pass info as the second argument. Only the new calls take a REPL report descriptor. */
+int64_t tomato_proc_poll(int64_t pid, void *info) { return proc_result(pid, -1, 0, info); }
+int64_t tomato_proc_reap(int64_t pid, void *info) { return proc_result(pid, -1, 1, info); }
+int64_t tomato_proc_poll_report(int64_t pid, int64_t report, void *info) { return proc_result(pid, report, 0, info); }
 /* waits for the program to end (after it was killed, in clean-up code that cannot wait in a task) */
-int64_t tomato_proc_reap(int64_t pid, int64_t report, void *info) { return proc_result(pid, report, 1, info); }
+int64_t tomato_proc_reap_report(int64_t pid, int64_t report, void *info) { return proc_result(pid, report, 1, info); }
 int64_t tomato_proc_kill(int64_t pid, int64_t sig) { return kill((pid_t)pid, (int)sig) == 0 ? 0 : -1; }
 #endif
 

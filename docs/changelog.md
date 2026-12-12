@@ -12,6 +12,61 @@ adds. A minor version's section lists each change that can break a program under
 none (`docs/releasing.md`, Compatibility). When the Unicode version behind the text functions changes, the changelog names it
 (it is not part of the promise). `tomato update` installs patch releases at once and a new minor version only with `tomato update --minor`.
 
+## 1.1.0 (draft)
+
+From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays on the 1.0 line.
+
+### Highlights
+
+- Use `with open(path) as f:` to close a file on exit, or `async with lock:` to acquire and release an
+  `asyncio.Lock`. A class can provide `@open` and synchronous `@close` methods. Resources open left to right
+  and close in reverse order, including on an error or early return.
+- Native programs can use [async SQLite](database-design.md) through `sqlite3.connect` and
+  `sqlite3.connect_pool`. Queries run on a separate pool of threads so other tasks can keep running.
+  Use `?` parameters for values and an explicit transaction for a batch that must succeed or fail together.
+  The driver and blocking-call pool are provisional (U9). If your project has its own `sqlite3.tom`,
+  it still takes precedence. Rename it to use the standard module.
+- The CLI and browser REPLs keep values, aliases and closures between successful cells. After an uncaught
+  error or interrupt, the next cell starts from the last successful in-memory state. External effects such
+  as a flushed write or committed SQL can survive a failed cell.
+- Native builds automatically include worker support when the compiler finds an eligible task launch.
+  One worker remains the default. Try `TOMATO_THREADS=2 ./app` to request two workers and
+  `tomato compile --explain-islands app.tom` to see which tasks can run independently.
+  `tomato test`, `--test-seeds`, the REPL, the browser and programs with only pinned tasks use one worker.
+  The provisional `@frozen` marker (U10) allows classes with sendable, `const` fields to cross between workers.
+  Construction seals the instance, and subclasses must also be frozen.
+
+### Breaking changes
+
+- A REPL cell that relied on earlier statements running again must repeat those statements explicitly.
+  Replacing a definition or redeclaring a CLI variable can still replay earlier cells and repeat their effects.
+  The CLI warns when it has to fall back to replaying the session on every entry.
+- Check any existing `TOMATO_THREADS` setting. A worker-capable async program rejects an invalid nonempty
+  count at startup (E725). Unset it or use `1` for one worker. With extra workers, tasks can run concurrently
+  and print in a different order. Scheduling remains provisional (U6). The unstable warning now covers
+  implicit task launches by async iterators as well as explicit `start`.
+- When a task error crosses between independently scheduled groups of tasks (islands), the receiver gets
+  a read-only snapshot. Reading an omitted field, even an optional one, raises E716. Writing a snapshot
+  field raises E717. Local delivery keeps identity and aliases, including when the first extra worker
+  cannot start. Set `TOMATO_WARN_WORKER_FALLBACK=1` to warn on the first such fallback.
+  See [errors from async tasks](errors.md). Existing error IDs are unchanged.
+
+### Builds and performance
+
+- LLVM files emitted by 1.0.0 for `sys.spawn` still use the original process status calls. If you generated
+  LLVM files with a development build that used three arguments for `tomato_proc_poll` or
+  `tomato_proc_reap`, regenerate them from source before linking with 1.1.0.
+- `compile`, `build` and `run` reuse whole-program LLVM IR on disk. Native builds can also reuse program
+  objects and release bitcode. Changing an import recompiles the program. Supplied `.ll` files always
+  recompile because inline assembly can read other files. The runtime cache still applies.
+  Use `TOMATO_CACHE=off` for a compiler wrapper with extra inputs or `TOMATO_CACHE_DIR` to choose a
+  [cache directory](../README.md#build-speed-and-caching).
+- Debug builds with at least 4 MiB of generated IR can compile up to four parts in parallel at `-O1`.
+  This can use more memory and produce larger executables. Use `tomato build --jobs 1` for a single module.
+  Default release builds keep link-time optimization. Linking can still dominate repeat builds, and
+  checking cache inputs adds work to cold builds. Worker support can also cost CPU time on one worker.
+  See the [focused measurements](performance.md#single-worker-cost-of-the-native-worker-abi).
+
 ## 1.0.0 (2026-12-10)
 
 Everything since v0.51 (2026-11-23). From this release on, versions are MAJOR.MINOR.PATCH (the releases before were

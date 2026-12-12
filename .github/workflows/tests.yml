@@ -13,8 +13,10 @@ jobs:
   test:
     # macOS has jsc (JavaScriptCore), which dev/test.tom uses to check the WebAssembly path the website and repl run (Linux uses node and native/jsc-on-node.js)
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 80
     env:
+      # On the three-core Mac the suite defaults to one worker. Two let independent CLI tests overlap.
+      TOMATO_TEST_JOBS: "2"
       # the wasm checks run each program with a 5 s limit by default; a hosted runner can be much slower than a Mac
       # (dev/test.tom passes this to jsc as an argument, because jsc has no environment)
       TOMATO_WASM_TIMEOUT_MS: "30000"

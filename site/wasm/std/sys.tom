@@ -15,8 +15,8 @@
 !tomato_proc_text_size(text: str) -> int
 !tomato_proc_write(fd: int, text: str, off: int) -> int
 !tomato_proc_close(fd: int)
-!tomato_proc_poll(pid: int, report: int, info: list[int]) -> int
-!tomato_proc_reap(pid: int, report: int, info: list[int]) -> int
+!tomato_proc_poll_report(pid: int, report: int, info: list[int]) -> int
+!tomato_proc_reap_report(pid: int, report: int, info: list[int]) -> int
 !tomato_proc_kill(pid: int, sig: int) -> int
 !tomato_pstream_close(h: int)
 !tomato_pstream_fd(h: int) -> int
@@ -483,7 +483,7 @@ export class Process:
             self.stdout.pull()         # full pipe while wait() or done() is waiting for it to end
             self.stderr.pull()
         info: list[int] = []
-        r = !tomato_proc_poll(self.pid, self.report, info)
+        r = !tomato_proc_poll_report(self.pid, self.report, info)
         if r == 1:
             self.status = info[0]
             self.signal = info[1]
@@ -530,7 +530,7 @@ export class Process:
         if not self.reap():
             _r = !tomato_proc_kill(self.pid, 9)
             info: list[int] = []
-            if !tomato_proc_reap(self.pid, self.report, info) == 1:
+            if !tomato_proc_reap_report(self.pid, self.report, info) == 1:
                 self.status = info[0]
                 self.signal = info[1]
                 self.cpu = float(info[2]) / 1000000.0

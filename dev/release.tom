@@ -15,7 +15,7 @@ def usage() -> str:
         '',
         'Steps (in order, stopping at the first failure):',
         '  preflight  a private clone of the repository (clean, on main, equal to origin), signing identities and a test signature,',
-        '             the notary profile, WASI SDK and toolchains, GitHub CLI login and push rights, a quiet machine',
+        '             the notary profile, WASI SDK and toolchains, GitHub CLI login and push rights, a quiet machine by default',
         '  version    the next version number, MAJOR.MINOR.PATCH or a SemVer pre-release such as 1.1.0-rc.1 (--version X, or --bump',
         '             major|minor|patch from VERSION; patch by default); refuses a version that already has a tag or a GitHub release, or',
         '             is not newer than VERSION by SemVer precedence. A pre-release is published as a GitHub pre-release and in',
@@ -63,6 +63,7 @@ def usage() -> str:
         '  --seed N, --runs N   benchmark shuffle seed (default 1) and runs per program (default 10)',
         '  --max-load N         refuse to start (and to benchmark) while the 1- or 5-minute load average is above N (default 2.0);',
         '  --wait-quiet SEC     wait up to SEC seconds (default 900) for the load to drop first; --no-load-check turns it off',
+        '  --defer-load-check   dry runs only: defer the preflight load check while bench is still ahead. Repeat on --resume.',
         '  --branch NAME        the branch to release from (default main)',
         '  --origin URL         the repository to clone (default git@github.com:sirbuffalo/tomato.git)',
         '  --work-dir DIR       on the signing Mac: clone, state and logs (default ~/.tomato-release)',
@@ -196,6 +197,7 @@ class Rel:
     max_load: str = '2.0'
     wait_quiet: int = 900
     load_check: bool = True
+    defer_load_check: bool = False
     branch: str = ''
     origin: str = ''
     work_dir: str = ''
@@ -489,7 +491,11 @@ class Rel:
         else:
             self.verify_state_tree()
             self.note(f'resuming in {self.clone} at {self.short()}')
-        await self.wait_quiet_machine('preflight')
+        # A completed bench can have been skipped. Only defer to a step this invocation will run.
+        if self.defer_load_check and not self.is_done('bench'):
+            self.note('dry run: deferring the Mac load check to the benchmark step (--defer-load-check)')
+        else:
+            await self.wait_quiet_machine('preflight')
 
     # 0: yes, no: False; stops on any other gh failure (network, auth) instead of reading it as "no"
     def release_exists(self, tag: str) -> bool:
@@ -1590,6 +1596,8 @@ def parse(args: list[str]) -> Rel:
             step = 2
         elif a == '--no-load-check':
             r.load_check = False
+        elif a == '--defer-load-check':
+            r.defer_load_check = True
         elif a == '--branch':
             r.branch = value_of(args, i)
             step = 2
@@ -1652,6 +1660,13 @@ def parse(args: list[str]) -> Rel:
     if r.version != '' and r.bump != '':
         sys.write_stderr('error: use only one of --version and --bump\n')
         sys.exit(2)
+    if r.defer_load_check:
+        if not r.dry:
+            sys.write_stderr('error: --defer-load-check is only allowed with --dry-run\n')
+            sys.exit(2)
+        if not r.load_check or r.skip_bench:
+            sys.write_stderr('error: --defer-load-check requires benchmarks and load checks (omit --skip-bench and --no-load-check)\n')
+            sys.exit(2)
     if r.next_from != '':
         out = sv.pick_version(r.next_from, False, r.version, r.bump)
         print(out)
