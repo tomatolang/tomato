@@ -7,6 +7,3 @@
 
 - Recheck sixth-audit bootstrap and install on macOS
   Build and install in a scratch HOME on arm64, including TOMATO_BIN="$TOMATO_HOME/native/bin". Check doctor with dyld libcurl and without Command Line Tools. Repeat the fifth-audit os.exchange case on throwaway APFS and FAT images and confirm both files survive the swap. See docs/sixth-audit.md.
-
-- Decide the registry's email-link lock-out: a known address can be locked out of email sign-in for a day
-  Someone who knows an address can use up its link allowance (`rate.link_per_mailbox_per_hour` 3, `rate.link_per_mailbox_per_day` 10; each request needs only a human check) and so lock its owner out of email-link sign-in until passkeys exist (stage 6); a provider sign-in is not affected. Options: re-send a still-valid unused link instead of counting a new one, or give a separate bucket to an IP that already completed a link for that mailbox. Found by the independent review of stage 5 (`service/NOTES.md`, Stage 5).

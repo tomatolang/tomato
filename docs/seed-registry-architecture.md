@@ -197,7 +197,8 @@ are random strings, never row numbers. Foreign keys are on.
 | --- | --- |
 | `accounts` | `username` **UNIQUE** (the shape of design 1.2), `skeleton` (lookalike key, indexed), `email` (as given, private: needed to send mail, and **never in a log, the index, an audit `detail` or an error message**), `email_hash` **UNIQUE** (**HMAC-SHA-256 of the lowercased address with `+tag` removed, under the Worker secret `EMAIL_HMAC_KEY`**: one account per mailbox, and **every lookup by address uses this column**; the `+tag` rule is a setting), `email_verified_at`, `bounced_at` (a hard bounce or complaint, 10.5), `notify_off` (JSON list of the ordinary notice kinds the owner turned off: section 27), `status` (`active`, `suspended`, `deleted`), `created_at`, `pin` (opaque, changes only by a reviewer's act), `similar_to`, `recovered_at`, `package_cap_override` (NULL = the setting), `verified_at`, `verified_by` (reviewer id), `verified_how` (`profile`, `domain`, `email`, `call`, `id_seen`, `other`), `verified_note` (short, at most 500 characters: never an ID number) |
 | `usernames_reserved` | `skeleton` **UNIQUE**, `reason` (`word`, `tombstone`, `reserved_for`), `holder_note`. A deleted or banned account's name becomes a row here: never reissued |
-| `login_links` | `token_hash` **UNIQUE** (SHA-256 of a 256-bit random token), `email_hash`, `purpose` (`signup`, `login`, `email_change`), `username` (for sign-up), `expires_at` (15 minutes), `used_at`, `ip_hmac` |
+| `login_links` | `token_hash` **UNIQUE** (SHA-256 of a 256-bit random token), `email_hash`, `purpose` (`signup`, `login`, `email_change`), `username` (for sign-up), `expires_at` (15 minutes), `used_at`, `ip_hmac`, `browser_reserve` (email sign-in only) |
+| `link_browser_proofs` | `account_id`, `browser_hash` (SHA-256 of a random browser ID), `expires_at`. One record per account and browser ID. |
 | `passkeys` | `account_id`, `credential_id` **UNIQUE**, `public_key`, `sign_count`, `transports`, `label`, `created_at`, `last_used_at` |
 | `recovery_codes` | `account_id`, `code_hash`, `used_at` (ten per account, shown once) |
 | `webauthn_challenges` | one-use challenge hash and expiry, with account and session for registration; `accounts.webauthn_handle` is a random user handle |
@@ -697,6 +698,8 @@ IP addresses are stored only as a keyed HMAC, section 16). Defaults are proposal
 | *(stage 6)* passkey challenges asked for, passkey sign-in attempts, recovery-code sign-in attempts | 60 per IP per hour (`rate.passkey_options_per_ip_per_hour`); 60 per IP per hour (`rate.passkey_signin_per_ip_per_hour`); 20 per IP per hour (`rate.recovery_code_per_ip_per_hour`) |
 | *(stage 5)* changes to an account (a token made or revoked, a method unlinked, preferences, sign-out, deletion) | 60 per account per hour (`rate.account_change_per_account_per_hour`) |
 
+When an ordinary mailbox limit blocks email sign-in, a browser that confirmed a link for the mailbox in the past 30 days can request one extra link per mailbox per rolling 24 hours. Successful confirmation records a separate proof for that account and the browser ID. Each request still needs the human check and per-IP admission. The reserve writes its timestamp, a fresh single-use link and its outbox entry in one transaction. The outbound mail budget applies to the new message.
+
 ### 11.5 The cap of 25 seeds, and manual verification
 
 - **The cap:** an account may hold at most `package_cap` (default **25**; **a server setting, not a promise**) seeds in the states `pending`, `active` or `suspended`
@@ -748,7 +751,7 @@ D1's **Time Travel** restores the database to a point in the last **7 days on th
 first line and costs nothing to run. It is not enough alone: it is inside the same account, it expires, and an account problem takes it with the database. So:
 
 1. **A nightly backup job** (the daily Cron Trigger) dumps every table to **NDJSON, one file per table**, paged, and writes them to a **separate R2 bucket** (`seeds-backups`, not
-   the index's bucket, with a lifecycle rule that keeps 90 days). Tables that hold secrets-by-nature (`sessions`, `login_links`, `device_codes`, `pow_used`, `oauth_used`, `rate_counters`) are
+   the index's bucket, with a lifecycle rule that keeps 90 days). Tables that hold secrets-by-nature (`sessions`, `login_links`, `link_browser_proofs`, `device_codes`, `pow_used`, `oauth_used`, `rate_counters`) are
    **not** dumped: they are rebuilt by use. **The dump is encrypted before it leaves the Worker** to a **public key whose private half Davis keeps off the service** (the
    Worker holds only the public key, so a stolen Worker secret cannot read the backups; the scheme is a sealed box or `age` written with WebCrypto, chosen in the stage).
 2. **An off-account copy:** a script `service/tools/pull-backup` (run on Davis's machine) downloads the newest encrypted dump and keeps it where he keeps his own backups.
@@ -826,7 +829,8 @@ or **see any ID** (there is none in the registry). Two-person approval for chang
 | **Not stored from git**: commit messages, **author, committer and tagger names and emails**, file contents **other than the page text above** | | | never |
 | **Tokens**: last-used time (no IP, no user agent) | `api_tokens` | to show which token is idle | with the token |
 
-- **No third-party tracking, no cookies except the session, the CSRF value and the short-lived sign-in provider cookies of 10.3, no analytics on reads, no download counts** (design 18.4: downloads and installs are not collected; the index is cached static files).
+- The registry uses first-party cookies for sessions, CSRF, sign-in providers (10.3) and the email-link reserve (11.4). A `__Host-linkbrowser-` cookie holds a random browser ID. The database stores the ID's hash, account ID and proof expiry separately for each account. Proofs expire 30 days after link confirmation and are deleted by housekeeping or when the verified mailbox changes or is removed. Clearing site data removes the browser's ability to use its proofs. The database retains a reserve use as a keyed mailbox hash and timestamp until housekeeping after the later of 24 hours and `rate_counter_keep_s`.
+- **No third-party tracking, analytics on reads or download counts** (design 18.4). The index is cached static files.
 - **Who else sees data:** Cloudflare (as the host: request logs and IPs, under its own policy), Cloudflare Email Service as the mail provider (the address and the message), the sign-in provider a person chooses (it learns the sign-in; the registry learns only the stable id and the verified email), Turnstile (the widget sees the visitor; see
   Cloudflare's terms). A privacy notice on the site says so.
 - **Deletion and export:** an account with no listed seed can delete itself (design 1.6): the email and credentials go, the username becomes a tombstone, the audit rows keep a number. A person may
@@ -1683,6 +1687,8 @@ Stage 7's random request IDs and domain challenges are 22-character base64url st
 | `device_codes_per_account_max`, `device_code_ttl_s`, `rate.device_per_ip_per_hour` | 5, 600, 10 | pending or approved device-login codes of one account; their life; starts per IP | `device_code_limit_reached` | trigger; route |
 | `device_codes_open_max` | 20,000 | device-login codes open in all (a start needs no sign-in, so the total is bounded as well as the starts per IP; an IPv6 address counts as its /64) | `device_codes_full` | trigger |
 | `link_ttl_s`, `rate.link_per_mailbox_per_day` | 900, 10 | an email link's life; links per mailbox per day | `rate_limited` | trigger `login_links_per_mailbox` |
+| Verified-browser reserve | 1 per rolling 24 hours | Extra sign-in link per mailbox after ordinary limits are reached | `rate_limited` | trigger `login_links_browser_reserve` |
+| Browser proof retention | 30 days | One proof per verified account and browser ID in `link_browser_proofs`, renewed by successful link redemption | | unique pair and housekeeping |
 | `outbox_per_account_max`, `outbox_retention_days` | 50, 7 | mails waiting for one account; a mail is erased after this even if unsent | `outbox_full` | trigger; housekeeping |
 | `notices_per_account_max`, `notice_account_per_hour`, `notice_account_per_day`, `notice_global_per_day`, `notice_safety_global_per_day` | 500, 6, 24, 300, 2,000 | notice rows of an account; notices an hour and a day per account (the rest are folded into a digest or suppressed as `throttled`); in all a day (ordinary ones wait, safety ones alarm) | `notice_limit_reached` | trigger; `decideNotice()` |
 | `audit_per_actor_per_day` | 2,000 | audit rows one account, token or reviewer writes in a day (see 29.4) | `audit_rate` | **trigger `audit_log_per_actor_per_day`** (a counter row) |

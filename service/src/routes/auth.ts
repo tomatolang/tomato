@@ -6,6 +6,7 @@ import { accountByEmailHash, checkSignupUsername, deleteAccountStatements, metho
 import { isoDate } from '../auth/dates';
 import { decideDevice, previewDevice } from '../auth/device';
 import { emailHash, isDisposable, normalizeEmail } from '../auth/email';
+import { readLinkBrowsers } from '../auth/link-browser';
 import { consumeLink, previewLink, requestLink, usernameMessage } from '../auth/links';
 import { mayRemove } from '../auth/methods';
 import { setNotifyOff, turnOffableKinds } from '../auth/preferences';
@@ -109,7 +110,7 @@ const signinPost: RouteSpec = {
   rate: [{ setting: 'rate.signin_link_per_ip_per_hour', per: 'ip', windowS: HOUR, bucket: 'link' }], bodyMax: 'body_max.verification',
   handler: async (r) => {
     await human(r, 'login_link');
-    await requestLink(r.svc, { rawEmail: str(r.body.email, 300), ipKey: r.ipKey });
+    await requestLink(r.svc, { rawEmail: str(r.body.email, 300), ipKey: r.ipKey, browserProof: readLinkBrowsers(r.request) });
     r.executionContext.waitUntil(kickMail(r.svc));
     return checkYourMail(r);
   },
@@ -140,7 +141,7 @@ const linkPost: RouteSpec = {
   method: 'POST', pattern: '/auth/link', kind: 'page', auth: 'none', stateChanging: true, csrf: 'anon',
   rate: [{ setting: 'rate.link_confirm_per_ip_per_hour', per: 'ip', windowS: HOUR }], bodyMax: 'body_max.verification',
   handler: async (r) => {
-    const res = await consumeLink(r.svc, str(r.body.t, 64), str(r.body.p, 4000), await readPending(r.svc, r.request));
+    const res = await consumeLink(r.svc, str(r.body.t, 64), str(r.body.p, 4000), await readPending(r.svc, r.request), readLinkBrowsers(r.request));
     if (!res.ok) {
       const msg =
         res.reason === 'username_unavailable'

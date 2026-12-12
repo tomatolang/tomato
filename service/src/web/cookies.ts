@@ -1,6 +1,6 @@
 // Cookies (architecture 25.2 rule 7, 16): every cookie is `__Host-` prefixed (so it is Secure, has Path=/ and no Domain: a sibling subdomain
 // cannot set it), `Secure`, `HttpOnly`, and `SameSite=Lax`; the single reasoned exception is Apple's `__Host-oauth`, whose callback is a
-// cross-site POST (10.3). Only the cookies named here are ever read; a cookie without the prefix is not looked at (a test says so).
+// cross-site POST (10.3). Only the cookie names and the browser proof prefix defined here are read.
 
 export const COOKIE = {
   session: '__Host-session',
@@ -9,7 +9,8 @@ export const COOKIE = {
   oauthResult: '__Host-oauthres',
   pending: '__Host-pending',
 } as const;
-export type CookieName = (typeof COOKIE)[keyof typeof COOKIE];
+export const LINK_BROWSER_COOKIE_PREFIX = '__Host-linkbrowser-';
+export type CookieName = (typeof COOKIE)[keyof typeof COOKIE] | `${typeof LINK_BROWSER_COOKIE_PREFIX}${string}`;
 
 /** The value of one cookie of a request, or null. Reads only the exact name; a value longer than `maxChars` counts as absent. */
 export function readCookie(request: Request, name: CookieName, maxChars = 4096): string | null {

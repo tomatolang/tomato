@@ -9,10 +9,12 @@
 import { credentialHash, randomCredential } from './credentials';
 import { constantTimeEqual } from '../crypto/hash';
 import { limitOrThrow } from '../abuse/rate';
+import { limitCodeFromError } from '../error-codes';
 import { ApiError } from '../errors';
 import { outboxStatement } from '../mail/outbox';
 import { accountByEmailHash, checkSignupUsername, createAccountStatements } from './accounts';
 import { emailHash, isDisposable, normalizeEmail, type NormalizedEmail } from './email';
+import { browserMailbox, linkBrowserProof, type LinkBrowserCookies } from './link-browser';
 import type { ProviderId } from './providers/types';
 import { firstCodesAudit, newRecoveryCodeStatements } from './recovery-codes';
 import { sessionStatements } from './session';
@@ -42,6 +44,8 @@ export type LinkRequestInput = {
   username?: string;
   pending?: PendingIdentity;
   ipKey: string | null;
+  /** Only the email sign-in route can present a previously verified browser. */
+  browserProof?: LinkBrowserCookies;
 };
 
 export async function prepare(svc: Svc, rawEmail: string): Promise<{ n: NormalizedEmail; hash: string }> {
@@ -79,7 +83,19 @@ export async function requestLink(svc: Svc, input: LinkRequestInput): Promise<vo
     if (!verdict.ok) throw new ApiError(400, 'invalid_name', usernameMessage(verdict.reason), { reason: verdict.reason });
     username = input.username;
   }
-  await mailboxLimits(svc, hash);
+  const browserCookies = username === null && input.pending === undefined && input.browserProof?.size
+    && svc.settings.get('rate.link_per_mailbox_per_hour') > 0 && svc.settings.get('rate.link_per_mailbox_per_day') > 0
+    ? input.browserProof : undefined;
+  let ordinaryFailure: unknown;
+  let proof: Awaited<ReturnType<typeof browserMailbox>>;
+  try {
+    await mailboxLimits(svc, hash);
+  } catch (e) {
+    if (browserCookies === undefined || !(e instanceof ApiError && e.code === 'rate_limited')) throw e;
+    proof = await browserMailbox(svc, browserCookies, hash);
+    if (proof === undefined) throw e;
+    ordinaryFailure = e;
+  }
 
   const existing = await accountByEmailHash(svc.db, hash);
   const active = existing !== null && existing.status === 'active';
@@ -93,23 +109,38 @@ export async function requestLink(svc: Svc, input: LinkRequestInput): Promise<vo
   if (purpose === 'login' && input.pending !== undefined) payload.hint = input.pending.provider;
   const sealed = await sealer.seal('link_payload', payload, tokenHash);
   const dummy = purpose === 'login' && !active;
-  const statements = [
-    svc.db
-      .prepare('INSERT INTO login_links (token_hash, email_hash, purpose, username, expires_at, ip_hmac, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .bind(tokenHash, hash, purpose, purpose === 'signup' ? username : null, now + ttl, input.ipKey, now),
-    await outboxStatement(svc, {
-      accountId: active ? existing.id : null,
-      // a sign-in link goes to the address STORED on the account (the key of a mailbox ignores `+tag`; the mail must not follow a variant)
-      to: active && purpose === 'login' && existing.email !== null ? existing.email : n.address,
-      template: dummy ? 'link_no_account' : purpose === 'signup' ? (input.pending === undefined ? 'signup_link' : 'signup_link_provider') : 'login_link',
-      data: dummy
-        ? { signup_url: `${svc.settings.get('site_origin')}/signup` }
-        : purpose === 'signup'
-          ? { username: username as string, ...(input.pending === undefined ? {} : { provider: input.pending.provider }), link: linkUrl(svc, token, sealed), minutes: String(Math.ceil(ttl / 60)) }
-          : { link: linkUrl(svc, token, sealed), minutes: String(Math.ceil(ttl / 60)) },
-    }),
-  ];
-  await svc.db.batch(statements);
+  const linkStatement = (reserve: boolean) => svc.db.prepare(`INSERT INTO login_links
+    (token_hash, email_hash, purpose, username, expires_at, ip_hmac, created_at, browser_reserve) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+    .bind(tokenHash, hash, purpose, purpose === 'signup' ? username : null, now + ttl, input.ipKey, now, reserve ? 1 : 0);
+  const mail = await outboxStatement(svc, {
+    accountId: active ? existing.id : null,
+    // a sign-in link goes to the address STORED on the account (the key of a mailbox ignores `+tag`; the mail must not follow a variant)
+    to: active && purpose === 'login' && existing.email !== null ? existing.email : n.address,
+    template: dummy ? 'link_no_account' : purpose === 'signup' ? (input.pending === undefined ? 'signup_link' : 'signup_link_provider') : 'login_link',
+    data: dummy
+      ? { signup_url: `${svc.settings.get('site_origin')}/signup` }
+      : purpose === 'signup'
+        ? { username: username as string, ...(input.pending === undefined ? {} : { provider: input.pending.provider }), link: linkUrl(svc, token, sealed), minutes: String(Math.ceil(ttl / 60)) }
+        : { link: linkUrl(svc, token, sealed), minutes: String(Math.ceil(ttl / 60)) },
+  });
+  if (ordinaryFailure === undefined) {
+    try {
+      await svc.db.batch([linkStatement(false), mail]);
+      return;
+    } catch (e) {
+      if (browserCookies === undefined || limitCodeFromError(e) !== 'rate_limited') throw e;
+      ordinaryFailure = e;
+      proof = await browserMailbox(svc, browserCookies, hash);
+    }
+  }
+
+  if (proof === undefined || !active || existing.email === null || existing.id !== proof.accountId || existing.email_verified_at !== proof.verifiedAt) throw ordinaryFailure;
+  try {
+    await svc.db.batch([accountHasEmail(svc.db, proof.accountId, hash, proof.verifiedAt), linkStatement(true), mail]);
+  } catch (e) {
+    if (guardFailure(e) === 'credential' || limitCodeFromError(e) === 'rate_limited') throw ordinaryFailure;
+    throw e;
+  }
 }
 
 export function usernameMessage(reason: string): string {
@@ -140,7 +171,7 @@ async function verifiedLinkEmail(svc: Svc, payload: LinkPayload | null, expected
 }
 
 /** Uses a link: claims it with one conditional UPDATE (a second click finds it used), then creates the account or signs in. */
-export async function consumeLink(svc: Svc, token: string, sealedPayload: string, browserPending: PendingIdentity | null = null): Promise<ConsumeResult> {
+export async function consumeLink(svc: Svc, token: string, sealedPayload: string, browserPending: PendingIdentity | null, browserCookies: LinkBrowserCookies): Promise<ConsumeResult> {
   const sealer = requireSealer(svc);
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return { ok: false, reason: 'invalid_link' };
   const tokenHash = await credentialHash(token);
@@ -164,6 +195,7 @@ export async function consumeLink(svc: Svc, token: string, sealedPayload: string
     const linkedPending = payload.p !== undefined && browserPending !== null && browserPending.provider === payload.p.provider && browserPending.subject === payload.p.subject ? payload.p : null;
     const session = await sessionStatements(svc, { username: row.username });
     const codes = await newRecoveryCodeStatements(svc, { username: row.username });
+    const browser = await linkBrowserProof(svc, browserCookies, { username: row.username });
     const statements = [
       ...createAccountStatements(svc, {
         username: row.username,
@@ -177,6 +209,7 @@ export async function consumeLink(svc: Svc, token: string, sealedPayload: string
       ...codes.statements,
       firstCodesAudit(svc, row.username),
       ...session.statements,
+      browser.statement,
       auditStatementForUsername(svc.db, { at: now, action: 'signin.link', target: `account:${row.username}`, detail: { how: 'signup' } }, row.username),
     ];
     try {
@@ -185,20 +218,21 @@ export async function consumeLink(svc: Svc, token: string, sealedPayload: string
       // the one race that can happen: another sign-up took the username or the mailbox between the check and the insert
       return { ok: false, reason: 'username_unavailable' };
     }
-    const acct = await accountByEmailHash(svc.db, hash);
-    return { ok: true, kind: 'created', username: row.username, accountId: (acct as { id: number }).id, cookies: [...session.cookies, clearCookie(COOKIE.pending)], hint: null, recoveryCodes: codes.codes, csrf: session.csrf };
+    const acct = (await accountByEmailHash(svc.db, hash))!;
+    return { ok: true, kind: 'created', username: row.username, accountId: acct.id, cookies: [...session.cookies, clearCookie(COOKIE.pending), browser.cookie], hint: null, recoveryCodes: codes.codes, csrf: session.csrf };
   }
   // a sign-in (or a sign-up for a mailbox that already has an account: the link signs into that account)
   if (existing === null || existing.status !== 'active') return { ok: false, reason: 'account_unavailable' };
   const session = await sessionStatements(svc, existing.id);
+  const browser = await linkBrowserProof(svc, browserCookies, existing);
   try {
     // the session is made only if the account still has this address (a recovery may have replaced it at this moment)
-    await svc.db.batch([accountHasEmail(svc.db, existing.id, hash), ...session.statements, auditStatement(svc.db, { at: now, actorKind: 'account', actorId: existing.id, action: 'signin.link', target: `account:${existing.id}`, detail: { how: 'login' } })]);
+    await svc.db.batch([accountHasEmail(svc.db, existing.id, hash), ...session.statements, browser.statement, auditStatement(svc.db, { at: now, actorKind: 'account', actorId: existing.id, action: 'signin.link', target: `account:${existing.id}`, detail: { how: 'login' } })]);
   } catch (e) {
     if (guardFailure(e) === 'credential') return { ok: false, reason: 'account_unavailable' };
     throw e;
   }
-  return { ok: true, kind: 'signed_in', username: existing.username, accountId: existing.id, cookies: session.cookies, hint: payload.hint ?? null };
+  return { ok: true, kind: 'signed_in', username: existing.username, accountId: existing.id, cookies: [...session.cookies, browser.cookie], hint: payload.hint ?? null };
 }
 
 /** What a link would do, for the page before the button: who it signs up or signs in. Reads, never uses the link. Null when it is not usable. */

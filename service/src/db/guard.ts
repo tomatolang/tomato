@@ -43,8 +43,10 @@ export function changeIsDue(db: D1Database, changeId: number, now: number): D1Pr
 }
 
 /** The account still has this address (a recovery or a change of address did not replace it since the link was read). */
-export function accountHasEmail(db: D1Database, accountId: number, emailHash: string): D1PreparedStatement {
-  return db.prepare("INSERT INTO guards (name) SELECT 'credential' WHERE NOT EXISTS (SELECT 1 FROM accounts WHERE id = ? AND email_hash = ? AND status = 'active')").bind(accountId, emailHash);
+export function accountHasEmail(db: D1Database, accountId: number, emailHash: string, verifiedAt: number | null = null): D1PreparedStatement {
+  return db.prepare(`INSERT INTO guards (name) SELECT 'credential' WHERE NOT EXISTS (
+    SELECT 1 FROM accounts WHERE id = ? AND email_hash = ? AND status = 'active' AND (? IS NULL OR email_verified_at = ?)
+  )`).bind(accountId, emailHash, verifiedAt, verifiedAt);
 }
 
 /** The provider identity is still linked to this account (a recovery deletes identities). */

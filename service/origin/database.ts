@@ -26,13 +26,16 @@ export function openDatabase(path: string): DatabaseSync {
 interface Migration { name: string; sql: string; digest: string }
 
 function migrations(root: URL): Migration[] {
-  return ['migrations/', 'origin/migrations/'].flatMap((dir) => {
+  // Biggie already applied the first 14 shared migrations, then the first two origin migrations.
+  // Later migrations share one sequence across directories and append to that recorded prefix.
+  return ['migrations/', 'origin/migrations/'].flatMap((dir, index) => {
     const folder = new URL(dir, root);
-    return readdirSync(folder).filter((file) => /^\d{4}_[a-z0-9_]+\.sql$/.test(file)).sort().map((file) => {
+    const firstAfterLaunch = index === 0 ? '0015_' : '0003_';
+    return readdirSync(folder).filter((file) => /^\d{4}_[a-z0-9_]+\.sql$/.test(file)).map((file) => {
       const sql = readFileSync(new URL(file, folder), 'utf8');
-      return { name: dir + file, sql, digest: createHash('sha256').update(sql).digest('hex') };
+      return { name: dir + file, sql, digest: createHash('sha256').update(sql).digest('hex'), file, phase: file < firstAfterLaunch ? index : 2 };
     });
-  });
+  }).sort((a, b) => a.phase - b.phase || a.file.localeCompare(b.file));
 }
 
 /** Check the full applied prefix before admitting traffic or adding a migration. */

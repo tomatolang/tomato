@@ -1,8 +1,9 @@
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { expect, it } from 'vitest';
 import { copyVerified } from '../../../origin/backup';
 import { checkSchema, openDatabase } from '../../../origin/database';
@@ -59,6 +60,31 @@ function field(html: string, name: string): string {
   if (!value) throw new Error('Expected a hidden field in the account form.');
   return value.replaceAll('&amp;', '&');
 }
+
+it('appends the browser reserve migration to the launched origin schema without changing existing links', () => {
+  const scratch = mkdtempSync(join(tmpdir(), 'seeds-origin-upgrade-'));
+  const previousRoot = pathToFileURL(scratch + '/');
+  const db = openDatabase(':memory:');
+  try {
+    for (const dir of ['migrations/', 'origin/migrations/']) {
+      cpSync(new URL(dir, root), new URL(dir, previousRoot), { recursive: true, filter: path => !path.endsWith('0015_browser_link_reserve.sql') });
+    }
+    checkSchema(db, previousRoot, true);
+    const applied = db.prepare('SELECT * FROM origin_migrations ORDER BY position');
+    const previous = applied.all();
+    expect(previous.slice(-2).map(row => row.name)).toEqual(['origin/migrations/0001_storage.sql', 'origin/migrations/0002_review.sql']);
+    db.exec("INSERT INTO login_links (token_hash, email_hash, purpose, expires_at, created_at) VALUES ('fixture-link', 'fixture-mailbox', 'login', 910, 10)");
+    expect(() => checkSchema(db, root)).toThrow('Run the origin migration command before starting.');
+    checkSchema(db, root, true);
+    checkSchema(db, root);
+    expect(applied.all().slice(0, -1)).toEqual(previous);
+    expect(applied.all().at(-1)?.name).toBe('migrations/0015_browser_link_reserve.sql');
+    expect(db.prepare("SELECT expires_at, browser_reserve FROM login_links WHERE token_hash = 'fixture-link'").get()).toEqual({ expires_at: 910, browser_reserve: 0 });
+  } finally {
+    db.close();
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
 
 it('uses the visitor scheme from Cloudflare and redirects plain HTTP before routing', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'seeds-origin-scheme-'));
@@ -201,7 +227,23 @@ it('serves a real account and Git submission, recovers claimed work, and restore
     const complete = await browser('/auth/link', { form: Object.fromEntries(['csrf', 't', 'p'].map(name => [name, field(preview.body, name)])) });
     expect(complete.status).toBe(200);
     expect(complete.body.includes('These codes are shown only now.')).toBe(true);
-    expect((await browser('/account')).status).toBe(200);
+    const account = await browser('/account');
+    expect(account.status).toBe(200);
+    expect((await browser('/signout', { form: { csrf: field(account.body, 'csrf') } })).status).toBe(303);
+
+    // The signup link has already filled this fixture's ordinary mailbox allowance.
+    set.run('rate.link_per_mailbox_per_day', '1');
+    const signin = await browser('/signin');
+    const firstLink = link!.href;
+    expect((await browser('/signin', { form: { email: 'fixture@example.invalid',
+      csrf: field(signin.body, 'csrf'), 'cf-turnstile-response': 'login_link' } })).status).toBe(200);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM login_links WHERE browser_reserve = 1').get()).toMatchObject({ count: 1 });
+    await app.jobs.runOne(app.env, app.deps);
+    expect(link!.href).not.toBe(firstLink);
+    const signinPreview = await browser(link!.pathname + link!.search);
+    expect(signinPreview.body).toContain('Sign in to the existing account <strong>marigold</strong>');
+    const confirmSignin = Object.fromEntries(['csrf', 't', 'p'].map(name => [name, field(signinPreview.body, name)]));
+    expect((await browser('/auth/link', { form: confirmSignin })).status).toBe(303);
 
     const repo = buildRepo(host.root, 'plant', { tags: [{ name: 'v1.0.0', annotated: true }], files: [
       { path: 'tomato.toml', content: '[seed]\nname = "marigold/plant"\nversion = "1.0.0"\ntomato = "0.51"\nmodules = ["plant"]\n' },

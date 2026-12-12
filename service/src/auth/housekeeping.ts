@@ -12,6 +12,7 @@ export async function housekeepAccounts(svc: Svc): Promise<void> {
   const batch = svc.settings.get('housekeeping_delete_batch');
   const steps: Array<[string, () => Promise<unknown>]> = [
     ['login_links', () => svc.db.prepare('DELETE FROM login_links WHERE id IN (SELECT id FROM login_links WHERE expires_at < ? LIMIT ?)').bind(now, batch).run()],
+    ['link_browser_proofs', () => svc.db.prepare('DELETE FROM link_browser_proofs WHERE id IN (SELECT id FROM link_browser_proofs WHERE expires_at <= ? LIMIT ?)').bind(now, batch).run()],
     ['oauth_used', () => svc.db.prepare('DELETE FROM oauth_used WHERE id IN (SELECT id FROM oauth_used WHERE expires_at < ? LIMIT ?)').bind(now, batch).run()],
     ['device_codes', () => svc.db.prepare('DELETE FROM device_codes WHERE id IN (SELECT id FROM device_codes WHERE expires_at < ? LIMIT ?)').bind(now, batch).run()],
     ['webauthn_challenges', () => svc.db.prepare('DELETE FROM webauthn_challenges WHERE id IN (SELECT id FROM webauthn_challenges WHERE expires_at <= ? LIMIT ?)').bind(now, batch).run()],
@@ -24,7 +25,10 @@ export async function housekeepAccounts(svc: Svc): Promise<void> {
           .bind(now - svc.settings.get('token_expired_keep_days') * 86_400, batch)
           .run(),
     ],
-    ['rate_counters', () => svc.db.prepare('DELETE FROM rate_counters WHERE id IN (SELECT id FROM rate_counters WHERE window_start < ? LIMIT ?)').bind(now - svc.settings.get('rate_counter_keep_s'), batch).run()],
+    ['rate_counters', () => svc.db.prepare(`DELETE FROM rate_counters WHERE id IN (
+      SELECT id FROM rate_counters WHERE window_start < ?
+        AND (window_start <= ? OR key NOT GLOB 'browser-link-reserve:*') LIMIT ?
+    )`).bind(now - svc.settings.get('rate_counter_keep_s'), now - 86_400, batch).run()],
     ['email_changes', () => applyDueEmailChanges(svc)],
     ['recoveries', () => expireRecoveryClaims(svc)],
     ['outbox_retention', () => housekeepOutbox(svc)],

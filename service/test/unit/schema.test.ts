@@ -9,7 +9,7 @@ describe('what the schema can hold (S2, S3)', () => {
   it('has every table of section 5', async () => {
     const want = [
       'accounts', 'api_tokens', 'audit_log', 'dependencies', 'device_codes', 'disposable_domains', 'index_pieces', 'index_state', 'log_entries', 'log_heads',
-      'login_links', 'notices', 'oauth_used', 'outbox_mail', 'passkeys', 'pow_used', 'provider_identities', 'rate_counters', 'recovery_codes', 'reports',
+      'link_browser_proofs', 'login_links', 'notices', 'oauth_used', 'outbox_mail', 'passkeys', 'pow_used', 'provider_identities', 'rate_counters', 'recovery_codes', 'reports',
       'reserved_words', 'seeds', 'sessions', 'settings', 'short_name_requests', 'short_names', 'tag_events', 'tags', 'usernames_reserved', 'verification_requests',
       'verifications', 'version_docs', 'versions', 'yanks',
     ];

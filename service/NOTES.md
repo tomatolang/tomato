@@ -448,7 +448,7 @@ Smaller items also done: the Apple hand-over cookie is single-use on the server 
 **Nothing blocks stage 6 or 7.** To decide or confirm:
 
 1. **Decision 1** (the address sealed inside the link: ~400-character URLs) and **decision 3** (the CSRF cookie design). Cheap to change.
-2. **Open item 4 above**: the link lock-out of a known address until passkeys exist.
+2. **Link lock-out (item 4 above)**. The later [verified-browser reserve](../docs/seed-registry-architecture.md#114-rate-limits) gives a browser that recently confirmed a link one extra request per mailbox per rolling day when the usual limits are reached.
 3. **Stage 7's `requireHuman` must read the Turnstile response from the request it is given**, whose body is put back (the form field `cf-turnstile-response`). Until it exists the production seam refuses, so sign-up is 503 on a deployment of stage 5 alone.
 4. **The sealed `__Host-pending` cookie keeps the provider's verified address** for 15 minutes in the person's own browser (encrypted). It is not in D1 or a log.
 5. **Section 17's and 11.4's new rows** are the designer's proposals like all the others.
