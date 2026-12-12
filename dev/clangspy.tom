@@ -10,7 +10,7 @@
 #       ltolog      write a line "link" to $CLANGSPY_DIR/lto-links for each link given -flto
 #       inline      copy the *.inl.ll argument to $CLANGSPY_DIR/merged.ll (and fail when FAIL_INLINE is set); log the arguments to args
 #       nolink      a clang that compiles but cannot link: anything but --version and a -c compile prints "ld: cannot find -lc" and fails
-#       compiles    write the arguments of each -c compile to $CLANGSPY_DIR/compiles; with FAKE_CLANG_VERSION set, answer --version
+#       compiles    log runtime compiles to compiles and program compiles to objects; with FAKE_CLANG_VERSION set, answer --version
 import sys
 import os
 
@@ -58,8 +58,9 @@ def main(*args: tuple[str]):
                         sys.exit(1)
             os.write_text(where + '/args', joined + '\n', True)
         elif item == 'compiles':
-            if compiling:
-                os.write_text(where + '/compiles', joined + '\n', True)
+            if compiling and not has(joined, '-###'):
+                log = '/compiles' if '/tomato_rt.c' in joined else '/objects'
+                os.write_text(where + log, joined + '\n', True)
             version = os.getenv('FAKE_CLANG_VERSION')
             if version is not None and version != '' and len(given) > 0 and given[0] == '--version':
                 print(version)

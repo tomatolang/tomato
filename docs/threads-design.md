@@ -2,9 +2,23 @@
 
 D182a records the decisions behind this design. Stage 1 implements the blocking-call pool and its first user, std `sqlite3`. This document was originally written against `main` at `a7ef1b3c`.
 
-Evidence marks: **[V]** checked in the source or docs at that commit (file and line given); **[M]** measured for this document, on scratch copies of the runtime that are not part of the repository (section 7.1); **[I]** my inference; **[?]** I could not verify it (section 11 lists them).
+Evidence marks in the original design: **[V]** checked in the source or docs at that commit (file and line given), **[M]** measured on scratch copies of the runtime (section 7.1), **[I]** inferred, **[?]** unverified (listed in section 11).
 
 Davis's design principle is "I prefer to freeze less than more" (D126a). Where a choice is not forced by 1.0, this document recommends leaving it unfrozen.
+
+## Native worker builds and launches
+
+Davis confirmed on 2026-12-12 that native builds select the worker ABI automatically and users opt in to extra workers at launch. One scheduling worker remains the default. An explicit ordinary-build override is deferred.
+
+| Decision | What determines it |
+| --- | --- |
+| Build ABI | A native source build uses the worker ABI when the compiler finds an eligible launch in the bodies it compiles. An eligible launch in an unused helper or an implicit launch from an async iterator can be enough. Native builds with only pinned launches, single-worker test builds, the REPL and WebAssembly use the ordinary ABI. When linking supplied LLVM IR, the CLI selects the runtime from the worker ABI marker in the IR. |
+| Requested worker count | A worker-capable async executable reads `TOMATO_THREADS` at launch. Unset, empty and `1` all use just the scheduling thread. `TOMATO_THREADS=2 ./app` allows one additional worker. The range is 1 through 2,147,483,647, including the scheduling thread. An invalid nonempty count raises E725. An ordinary executable ignores the variable, including invalid values. |
+| Actual placement | Pinned tasks stay with their starter. Eligible tasks can run in an independent island when the runtime dispatches them. An eligible task can still run locally, for example if the runtime cannot start its first extra worker. `tomato compile --explain-islands FILE.tom` reports the compiler's eligibility decision. Worker count and placement are provisional under U6. |
+
+Changing the launch count reuses the same executable and ABI. The IR cache keys compilation inputs and options. Native artifacts key the selected IR or object inputs, and the runtime cache includes `-DTOMATO_THREADED` for the worker ABI. The `--jobs` build option controls compilation splitting independently of worker count.
+
+A worker-capable executable can still use more CPU with one worker. See [the single-worker measurements](performance.md#single-worker-cost-of-the-native-worker-abi).
 
 ---
 
@@ -16,10 +30,10 @@ Davis's design principle is "I prefer to freeze less than more" (D126a). Where a
 
 1. The runtime owns N worker threads. A task is an ordinary heap frame, so any worker can resume it [V, D51b: "each async function becomes a frame ... and a resume function written as a state machine"].
 2. Every task belongs to an **island**. **An island never runs two of its tasks at the same moment.** Inside an island, scheduling is exactly today's: a task runs until it awaits something that is not ready or yields; nothing preempts it; an await-free stretch of code is atomic. Programs, `std/cache.tom` and the approved `asyncio.Lock` semantics (D76e, `docs/locks-design.md`) keep working unchanged.
-3. `start f(args)` puts the new task in **its own island** (a *free* task, which runs on any core at the same time as its starter) when every argument (counting the object of a method call: in `start obj.run()`, `obj` is an argument), and the task's result and status types, are **sendable**: deeply immutable values (numbers, text, bytes, tuples of those, non-capturing function values, `frozen` classes) or std classes that are internally synchronized (*shared* classes: `Queue[T]` of sendable `T`, `Lock`, `Socket`, a database pool). Otherwise the new task **joins its starter's island**, as every task does today. The compiler decides placement from sendability, including the closure rule in section 3.1.
+3. `start f(args)` can give the new task **its own island** so it can run at the same time as its starter. The compiler marks a task *free* when it can establish that its inputs, results and statuses are sendable. Sendable values include deeply immutable values and synchronized std classes such as `Queue[T]`, `Lock` and `Socket`. See [§3.1](#31-the-rules) for the eligibility and runtime fallback rules.
 4. Because Tomato has no top-level code and no mutable module variables (D16a, D181a), the only way a mutable object can get from one task to another is through captures (D180a), `start` arguments (the object of `start obj.method(...)` included), `await` results, task statuses, queues and the std's shared classes. That is the whole boundary, and the compiler can guard it. This is what makes the model cheap here; most languages cannot do it.
 5. Reference counts stay **plain, non-atomic** for every object that belongs to one island (nearly all of them). An object gets a `shared` bit at the moment it first crosses an island boundary and is counted atomically from then on. The cycle collector works on one island's objects and never looks inside shared ones (sections 4.1 and 4.2).
-6. A program that never starts a free task links the **single-thread runtime flavour**, which is today's runtime code unchanged: **zero cost** for programs that do not use threads. WebAssembly always uses it (section 4.8).
+6. The build links the ordinary runtime when the compiler finds no eligible launch. A worker-capable build can run on one worker and still pay for its worker ABI. WebAssembly uses the ordinary runtime (section 4.8).
 
 **Stage 0 changes for 1.0 (section 5).**
 
@@ -117,7 +131,9 @@ Go gets away with data races because its memory is garbage collected: a race giv
 
 1. **Island.** Every task belongs to exactly one island. At most one task of an island runs at any moment, on whichever worker thread picks the island up. Inside an island the scheduling rules are D51b/D51c/D58d/D76b as they are today.
 2. **`await f(...)`** runs `f` as a task of the caller's island. (The caller waits, so nothing runs in parallel with it.)
-3. **`start f(args)`** creates a task. It is **free** (its own island) when the static type of every argument, of the result, and of the status type (`task[T, S]`) is *sendable*. **The object of a method call is an argument**: `start counter.run()` with a mutable `counter` joins the starter's island, while `start conn.recv(100)` and `start lock.acquire()` can be free because `Socket` and `Lock` are shared classes; otherwise it **joins the island of the starting task**. The compiler decides from types and the eligibility of any closure involved, so the answer does not depend on timing.
+3. **`start f(args)`** creates a task. The compiler can mark it **free** (eligible for its own island) when the static type of every argument, of the result, and of the status type (`task[T, S]`) is *sendable* and it can establish closure sendability. The receiver of a method call counts as an argument. `start counter.run()` with a mutable `counter` joins the starter's island, while `start conn.recv(100)` and `start lock.acquire()` can be free because `Socket` and `Lock` are shared classes. The same eligibility rules apply to an `async for` that launches a class iterator.
+
+   With one worker, tasks run on the starter's island. With more workers requested, an eligible launch stays on the starter's island if the runtime cannot start its first background worker. If a worker already exists, the runtime can still dispatch work into its own island when the pool cannot grow.
 4. **Sendable types:**
    - `int`, `float`, `bool`, `None`, `str`, `bytes`, big numbers, fixed-width integers;
    - tuples and unions of sendable types, and `T | None`;
@@ -127,13 +143,13 @@ Go gets away with data races because its memory is garbage collected: a race giv
    - a **shared class** (a std class that is internally synchronized): `asyncio.Queue[T]`, `Lock`, `Semaphore`, `Event` with sendable `T`, `Socket`, `Server`, `DatagramSocket`, and the planned database pool and connection.
    Lists, dicts, sets, `bytearray`, `bitarray`, classes with a mutable field, interface-typed values and generic parameters not known to be sendable are **not** sendable.
 5. **Boundary.** Sendable values cross an island boundary (a `start` argument, an `await` result, a status, a queue item, a shared class's fields) as they are: no copy. The first time an object crosses, the runtime marks it and everything reachable from it `shared` (section 4.1). Immortal literals need no mark.
-6. **Errors** that escape a free task are delivered to its awaiters. The error object is reduced at the boundary to a **frozen snapshot**: its class, message, id and trace, and its fields that are sendable (others are dropped). This is the one place where the model loses information, and only for user error classes that carry mutable fields (D182a).
+6. **Errors** delivered within the same island keep their identity, fields and aliases. The receiving island gets a **frozen snapshot** when an error crosses an island boundary. The snapshot retains the class, message, id, trace and sendable fields. Reading an omitted field raises E716, even for an optional field. See [Error classes and ids](errors.md#error-classes-and-ids).
 7. **Where a task runs is not promised** (U6, widened). A program must not depend on it. `tomato test`, the REPL and the browser use one worker and the logical clock, so tests stay deterministic.
-8. **An unsendable `start` is not an error and not slower than today**: the task simply joins its starter's island. A flag shows why (`tomato run --explain-islands`, section 6, stage 3), so the programmer learns that `start handle(c, cache)` is serial because `cache` is a mutable object.
+8. **Placement diagnostics.** `tomato run --explain-islands` reports compile-time eligibility. For example, `start handle(c, cache)` stays in the starter's island when `cache` is a mutable object. `TOMATO_WARN_WORKER_FALLBACK=1` reports the first eligible launch that stays local because the runtime cannot start its first background worker.
 
 ### 3.2 What programs look like
 
-A frozen class uses the marker on the line above its declaration. A concrete generic class such as `Box[str]` checks the field types after substituting its type arguments. The check includes fields declared by ancestors. Frozen classes can refer to one another through fields.
+Frozen classes are provisional in 1.x (U10). The compiler warns at the first unsuppressed class marker in a build. Write `@frozen` on the line above the declaration, or `export @frozen` for an exported class. Place `# allow: unstable` on the marker line to suppress that use. A concrete generic class such as `Box[str]` checks the field types after substituting its type arguments. The check includes fields declared by ancestors. Frozen classes can refer to one another through fields.
 
 ```tomato
 @frozen
@@ -148,7 +164,7 @@ class Label:
         return self.text
 ```
 
-The synchronous constructor seals the instance when initialization ends. A later attempt to write a field from an initializer raises a catchable `RuntimeError` naming the field, including a write through an alias typed as a parent. On the native opt-in branch, a direct `start label.read()` can run on a worker when the receiver type and method body qualify. A call that requires a virtual lookup stays on the starter’s island.
+The synchronous constructor seals the instance when initialization ends. A later attempt to write a field from an initializer raises a catchable `RuntimeError` naming the field, including a write through an alias typed as a parent. Field reads follow ordinary class visibility rules. An eligible instance can cross an island boundary by reference. In a worker-capable native build launched with additional workers, a direct `start label.read()` can run on a worker when the receiver type and method body qualify. A call that requires a virtual lookup stays on the starter’s island.
 
 A function argument can carry a placement proof through a local alias. Here both starts call the same async function.
 
@@ -249,7 +265,7 @@ Largely mechanical, and the reason for stage 2 (section 6):
 
 ### 4.4 The scheduler
 
-- **Workers** (default = number of cores; `TOMATO_THREADS`, unstable) each run the generated scheduler loop against an island run queue, with work stealing between workers at island granularity. The runtime needs a way to call the generated resume function from a native thread; the loop is generated "because the browser runs generated code in an interpreter and a native function pointer could not reach it" [V, comment at `tomato_rt.c:2913-2915`], which is a browser limit, not a native one [?, the exact call path from a runtime thread was not read].
+- **Workers.** The original scheduler design proposed an island run queue with work stealing at island granularity. The implemented launch policy starts with one scheduling worker and reads `TOMATO_THREADS` to allow more (see [native worker builds and launches](#native-worker-builds-and-launches)).
 - **A reactor thread** owns `epoll`/`kqueue`/`poll`, the sleeper heap, the libcurl multi handle and the input queue. Readiness and timer expiry make a task ready by posting it to its island. Blocking C calls run on a separate **blocking pool** (stage 1) that grows on demand up to a cap.
 - **Quiescence**: "the program ends when `main` is done and no task is ready", and "every task is waiting for something that can no longer happen" (D51b) need a global count of runnable, running and in-flight (timers, descriptor waits, blocking jobs) tasks, with the deadlock report produced when it reaches zero with `main` unfinished. That is standard but subtle (a wake-up racing with the last worker going idle is the classic bug).
 - **Fairness and starvation**: the `_turns = 16` rule in `socket.tom` stays; an island is requeued after each task step so one island cannot monopolize a worker.
@@ -295,13 +311,13 @@ Largely mechanical, and the reason for stage 2 (section 6):
 ### 4.8 WebAssembly and the playground
 
 - The site is served by GitHub Pages (`docs/decisions.md:1230`) [V], which cannot set the `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` headers that `SharedArrayBuffer` needs; the usual workaround is a service-worker shim [?, not tried]. More decisively, a program in the browser is **interpreted** by `site/wasm/llvm.js` on top of `runtime.wasm` in a Web Worker (`docs/decisions.md:1229`) [V]; a multi-threaded interpreter over a shared heap is a project of its own, for a playground that already has a 5-second limit and no sockets, files or SQLite.
-- **Recommendation: the browser and `tomato test` keep one thread forever** (or until a separate decision). It needs no work: an island's guarantee holds trivially when only one task runs. The runtime flavour is chosen at build time (`-DTOMATO_THREADS` for native programs that use free tasks), `runtime.wasm` is built without it, and the file that decides which `start`s are free simply runs them in turn. Behaviour difference users could see: none, except timing.
+- **Recommendation: the browser and `tomato test` keep one worker** (or until a separate decision). Their tasks stay on the starter's island and errors keep their local identity and fields. The threaded runtime flavour is selected at build time (`-DTOMATO_THREADED` for native programs that use free tasks).
 - The playground's Run page can later show a note when a program has free tasks ("runs on one thread here"). Not required.
 - A Web Worker per island with copy semantics (option (a)) is possible later and fits without SharedArrayBuffer, but it would run a second copy of the interpreter per worker. Not recommended now.
 
 ### 4.9 Performance
 
-Section 7 has the numbers. In short: a program that starts no free task uses the single-thread flavour and is unchanged. A program that does pays a shared-bit test on every retain and release (inside the measurement noise on every benchmark tried) and gets N cores for its free tasks. Atomic counts everywhere (option (b)) would cost about 1.5x on the most object-heavy benchmarks and is not needed.
+Section 7 records the original design experiments. The later [single-worker measurements](performance.md#single-worker-cost-of-the-native-worker-abi) report the traversal cost with safe threaded inline retain in split builds and with the C runtime under full LTO.
 
 ### 4.10 How hard, and what can be staged
 
@@ -336,15 +352,15 @@ Section 6 (stages) and section 8 (risks). The honest size: stages 1 and 2 are we
 
 ## 6. The staged plan, in the order I would do it
 
-Each stage ships by itself and none needs the next.
+This table records the original staged plan. See [native worker builds and launches](#native-worker-builds-and-launches) for the confirmed policy.
 
 | Stage | What | Needs from 1.0 | Behaviour change for programs | Before 1.0? |
 | --- | --- | --- | --- | --- |
 | **0. Decisions** | Section 5's B1 to B5 as documentation and the reserved names; decide the questions in section 10 | itself | none | **yes** |
 | **1. Blocking pool** | A runtime thread pool for C calls that block, run under the single-threaded scheduler, completing through a thread-safe queue that `tomato_sched_idle` drains (the DNS resolver's pattern). Std `sqlite3` is its first user. The pool can also support async file calls, process waits and DNS. Cancel releases the task at once; the job finishes later; `sqlite3_interrupt` for statements | none | none (it removes blocking; U7 covers `sys`) | **yes (the first step)** |
 | **2. Thread-ready runtime** | No behaviour change, one worker: `@tomato_exc` and the "last result" accessors `thread_local`; runtime globals gathered into a `Sched` struct; atomic task-state word with the cancel flag moved out of the type word; a `shared` header bit with the two-branch `retain`/`release`, **off in the single-thread flavour**; thread-local allocator caches; per-thread stack guard; ThreadSanitizer and stress targets in the test suite | none | none; the single-thread flavour keeps today's code paths | optional; it is invisible and unpromised, and it is the risky part to start early |
-| **3. Free tasks, opt-in** | Compiler: a `sendable` property of types (like `Mod.flat_type`), free-or-pinned decision per `start`, `@frozen` and `@shared` (std only), `--explain-islands`. Runtime: islands, N workers, reactor thread, cross-island wake and cancel, deadlock detection, shared `Socket`, `Queue`, `Lock`, `Semaphore`, `Event`. Off by default (`TOMATO_THREADS=1`); on with `TOMATO_THREADS=N` | B1-B4 done | none while off; with it on, only output order and timing (U6) | **no** (after 1.0, behind an unstable switch) |
-| **4. On by default** | Default `N = cores` for programs that contain free tasks, after a bake-in release with the switch available. `tomato test`, the repl and the browser stay at one worker | stage 3 shipped and used | output order of independent tasks (U6, listed in the changelog) | after 1.0, a minor release |
+| **3. Free tasks, opt-in** | Compiler: a `sendable` property of types (like `Mod.flat_type`), free-or-pinned decision per `start`, `@frozen` and `@shared` (std only), `--explain-islands`. Runtime: islands, N workers, reactor thread, cross-island wake and cancel, deadlock detection, shared `Socket`, `Queue`, `Lock`, `Semaphore`, `Event`. Off by default (`TOMATO_THREADS=1`); on with `TOMATO_THREADS=N` | B1-B4 done | With workers enabled, order and timing can vary (U6). Actual island crossings also deliver frozen error snapshots, which can change field reads and writes. | **no** (after 1.0, behind an unstable switch) |
+| **4. On by default** | Default `N = cores` for programs that contain free tasks, after a bake-in release with the switch available. `tomato test`, the repl and the browser stay at one worker | stage 3 shipped and used | Stage 3 scheduling and cross-island error delivery apply with the new default. | after 1.0, a minor release |
 | **5. Optional extras** | Mutable results by move (a result moved when the awaited handle is unique, copied otherwise); explicit `move` or "last use" analysis for arguments; a shared concurrent map and cache; user-defined `@shared` classes; `threading.Mutex[T]`; a worker-process helper in std (option (c) as a library) | stage 4 | additive | after 1.0, each on demand |
 
 ### The first thing to build before 1.0

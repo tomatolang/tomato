@@ -7,6 +7,7 @@ import os
 import ospath
 import hashlib
 import signal
+import time
 
 # How many cores.
 export def cpu_count() -> int:
@@ -189,48 +190,162 @@ export def find_named(roots: list[str], name: str) -> list[str]:
                     out.append(entry[0] + '/' + f)
     return out
 
-# The compiled runtime for a source file and flags, from the cache that `tomato run` uses (compiler/src/cli_rtcache.tom: the same folder,
-# and the same key, a hash of the flags, clang's version and the source, so the objects made here are the ones the command links), or ''
-# when it cannot be made. `fallback` is where it is built when the cache is off or unusable.
-export async def rtcache_object(root: str, fallback: str, ext: str, source: str, flags: list[str]) -> str:
-    h = hashlib.sha256(f'tomato runtime cache 1\n{" ".join(flags)}\n'.encode())
+# The runner shares the CLI's cache folder and settings. Its objects have their own keys.
+export def rtcache_dir() -> str:
+    off = os.getenv('TOMATO_CACHE')
+    if off is not None and off == 'off':
+        return ''
+    given = os.getenv('TOMATO_CACHE_DIR')
+    if given is not None and given != '':
+        return given
     try:
-        v = await sys.run_async(['clang', '--version'])
-        h.update((v.stdout + v.stderr).encode())
-        h.update(os.read_bytes(source))
+        return os.cache_dir() + '/tomato'  # allow: unstable
     catch IOError:
         return ''
-    name = 'rt-' + h.hexdigest()[:32] + '.' + ext
-    given = os.getenv('TOMATO_CACHE_DIR')
-    folder = given if given is not None else ''
-    if folder == '':
+
+# The runner starts before the CLI is built. Use the same entry layout and
+# runtime budget as cli_artifacts.tom, with a separate versioned key.
+const RUNNER_MAX = 64 * 1024 * 1024
+
+def discard_file(path: str):
+    if path != '':
         try:
-            folder = os.cache_dir() + '/tomato'        # allow: unstable
-        catch IOError:
-            folder = ''
-    off = os.getenv('TOMATO_CACHE')
-    if folder != '' and (off is None or off != 'off'):
-        try:
-            os.makedirs(folder, True)
-            stored = folder + '/' + name
-            if ospath.isfile(stored) and ospath.getsize(stored) > 0:
-                return stored
-            part = os.mkstemp('.tmp.', '', folder)       # allow: unstable
-            c = await sys.run_async(['clang'] + flags + ['-c', '-o', part, source])
-            if c.status == 0 and ospath.getsize(part) > 0:
-                os.chmod(part, 420)                     # allow: unstable
-                os.rename(part, stored)
-                return stored
-            os.remove(part)
+            os.remove(path)
         catch IOError:
             pass
-    if fallback == '' or not ospath.isdir(fallback):
+
+# Use the real frontend command and preprocessed source, including resolved
+# headers. Skip reuse for wrappers and inputs that the probes cannot describe.
+async def runner_key(work: str, source: str, flags: list[str]) -> str:
+    tmp = ''
+    try:
+        driver = which('clang')
+        if driver is None:
+            return ''
+        probe = await sys.run_async(['clang'] + flags + ['-###', '-c', source, '-o', '/dev/null'])
+        if probe.status != 0:
+            return ''
+        said = probe.stdout + probe.stderr
+        for option in ['"-load"', '-fpass-plugin', '-fprofile', '-fthinlto-index', '-mlink-bitcode', '-fsanitize-ignorelist', '-fbasic-block-sections=list', '-Xclangas', '"-mllvm"', '-include-pch', '-fmodules', '-ivfsoverlay']:
+            if option in said:
+                return ''
+        frontends: list[str] = []
+        for line in said.split('\n'):
+            line = line.strip()
+            end = line.find('" "-cc1"')
+            if line.startswith('"') and end > 1:
+                frontends.append(line[1:end])
+        if len(frontends) != 1 or os.realpath(driver) != os.realpath(frontends[0]):  # allow: unstable
+            return ''
+        # Clang can add a system ignore list implicitly for AddressSanitizer.
+        # Hash the actual file and skip unrecognized or escaped spellings.
+        extra: list[str] = []
+        prefix = '"-fsanitize-system-ignorelist='
+        for arg in said.split(prefix)[1:]:
+            path, sep, _rest = arg.partition('"')
+            if sep == '' or '\\' in path:
+                return ''
+            extra.append(path)
+        if len(said.split('-fsanitize-system-ignorelist')) - 1 != len(extra):
+            return ''
+        tmp = os.mkstemp('runner-', '.i', work)  # allow: unstable
+        pp = await sys.run_async(['clang'] + flags + ['-E', '-o', tmp, source])
+        if pp.status != 0 or ospath.getsize(tmp) == 0:
+            return ''
+        fields = ['tomato runner 2', sys.platform(), os.getcwd(), driver, said, str(len(flags))] + flags
+        fields.extend(sha256_files([driver, source, tmp] + extra))
+        env = os.environ()
+        for name in sorted(list(env.keys())):
+            if name not in ['TMPDIR', '_', 'SHLVL', 'TOMATO_CACHE_DIR', 'TOMATO_EXE']:
+                fields.extend([name, env[name]])
+        return hashlib.sha256_hex(''.join([str(len(f)) + ':' + f for f in fields]).encode())
+    catch IOError:
         return ''
-    here = fallback + '/' + name
-    c = await sys.run_async(['clang'] + flags + ['-c', '-o', here, source])
-    if c.status == 0 and ospath.isfile(here) and ospath.getsize(here) > 0:
+    catch ValueError:
+        return ''
+    finally:
+        discard_file(tmp)
+
+def runner_hit(stored: str, name: str, here: str) -> bool:
+    try:
+        label = (name + '\n').encode()
+        header = len(label) + 65
+        if not ospath.isfile(stored) or ospath.islink(stored) or ospath.getsize(stored) > RUNNER_MAX + header:
+            return False
+        data = os.read_bytes(stored)
+        if len(data) <= header or len(data) > RUNNER_MAX + header or data[:len(label)] != label or data[header - 1:header] != b'\n':
+            return False
+        os.write_bytes(here, data[header:])
+        if sha256_files([here])[0].encode() != data[len(label):header - 1]:
+            return False
+        try:
+            os.utime(stored)  # allow: unstable
+        catch IOError:
+            pass
+        return True
+    catch IOError:
+        return False
+
+def sweep_runtime(folder: str):
+    now = time.time()
+    entries: list[tuple[float, str, int]] = []
+    for name in os.listdir(folder):
+        if not name.startswith('rt-') and not name.startswith('.tmp-build-'):
+            continue
+        path = folder + '/' + name
+        try:
+            st = os.stat(path)
+            if st.is_file and not st.is_symlink:
+                if name.startswith('rt-'):
+                    entries.append((st.mtime, path, st.size))
+                elif now - st.mtime > 2.0 * 86400.0:
+                    discard_file(path)
+        catch IOError:
+            pass
+    used = 0
+    kept = 0
+    for row in sorted(entries, key=item -> -item[0]):
+        if now - row[0] > 31.0 * 86400.0 or used + row[2] > 512 * 1024 * 1024 or kept >= 128:
+            discard_file(row[1])
+        else:
+            used += row[2]
+            kept += 1
+
+def runner_publish(folder: str, name: str, here: str):
+    part = ''
+    try:
+        os.makedirs(folder, True)
+        part = os.mkstemp('.tmp-build-', dir=folder)  # allow: unstable
+        os.write_bytes(part, (name + '\n' + sha256_files([here])[0] + '\n').encode() + os.read_bytes(here))
+        os.rename(part, folder + '/' + name)
+        part = ''
+        sweep_runtime(folder)
+    catch IOError:
+        pass
+    finally:
+        discard_file(part)
+
+# Keep both hits and fresh compiles private throughout the run. Never pass a
+# shared path to a later link, even if another build sweeps the cache.
+export async def rtcache_object(folder: str, work: str, source: str, flags: list[str]) -> str:
+    if work == '' or not ospath.isdir(work):
+        return ''
+    key = ''
+    if folder != '':
+        key = await runner_key(work, source, flags)
+    name = 'rt-runner-' + key + '.o'
+    here = os.mkstemp('rt-', '.o', work)  # allow: unstable
+    if key != '' and runner_hit(folder + '/' + name, name, here):
         return here
-    return ''
+    discard_file(here)
+    c = await sys.run_async(['clang'] + flags + ['-c', '-o', here, source])
+    if c.status != 0 or not ospath.isfile(here) or ospath.getsize(here) == 0:
+        discard_file(here)
+        return ''
+    if key != '' and ospath.getsize(here) <= RUNNER_MAX:
+        if await runner_key(work, source, flags) == key:
+            runner_publish(folder, name, here)
+    return here
 
 # The sha256 of the files one after the other, as one text (cat A B | sha256).
 export def sha256_concat(paths: list[str]) -> str:

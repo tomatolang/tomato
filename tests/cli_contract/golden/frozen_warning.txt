@@ -1,0 +1,7 @@
+warning: '@frozen' is an unstable feature (U10, frozen classes)
+ --> classes.tom:4:9
+  |
+4 | export  @frozen
+  |         ^^^^^^^
+  = help: it may change in any release, a patch release included: the class marker and its rules for construction, sealing, field access and transfer may change
+  = help: see docs/provisional.md; to use it anyway and hide this, write '# allow: unstable' on this line

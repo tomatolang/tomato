@@ -334,7 +334,7 @@ async def native_sort_fallback(r: Run, t: Test):
     res = await compile_ir(r, t, ['tests/programs/native_sort.tom', 'main', 'std/'], ll)
     got = ''
     if res.status == 0:
-        obj = await host.rtcache_object(r.root, t.work, 'o', r.root + '/runtime/tomato_rt.c', ['-O1', '-pthread', '-w', '-DSORT_DEPTH_MUL=0'])
+        obj = await host.rtcache_object(host.rtcache_dir(), t.work, r.root + '/runtime/tomato_rt.c', ['-O1', '-pthread', '-w', '-DSORT_DEPTH_MUL=0'])
         c = await host.run(['clang', '-O1', '-w', '-o', t.work + '/p', ll, obj, '-pthread', '-lm'], r.root, None, r.cpu_of(t))
         if c.status == 0:
             _rc = await host.redirect([t.work + '/p'], t.work + '/out', r.root, None, r.cpu_of(t))
@@ -424,7 +424,7 @@ async def native_release_leak(r: Run, t: Test):
         else:
             kept.append(line)
     os.write_text(t.work + '/leaky.c', '\n'.join(kept))
-    obj = await host.rtcache_object(r.root, t.work, 'o', t.work + '/leaky.c', ['-O1', '-pthread', '-w'])   # (kept in the cache by what the file holds)
+    obj = await host.rtcache_object(host.rtcache_dir(), t.work, t.work + '/leaky.c', ['-O1', '-pthread', '-w'])
     c = await host.run(['clang', '-O1', '-w', '-o', t.work + '/leaky', ll, obj, '-pthread', '-lm'], r.root, None, r.cpu_of(t))
     seen = ''
     if c.status == 0:
@@ -555,7 +555,7 @@ async def native_no_entropy(r: Run, t: Test):
     n = t.args[0]
     ll = t.work + '/r.ll'
     res = await compile_ir(r, t, ['tests/runtime/' + n + '.tom', 'main', 'std/'], ll)
-    obj = await host.rtcache_object(r.root, t.work, 'o', r.root + '/runtime/tomato_rt.c', ['-O1', '-pthread', '-w', '-DTOMATO_TEST_NO_ENTROPY'])
+    obj = await host.rtcache_object(host.rtcache_dir(), t.work, r.root + '/runtime/tomato_rt.c', ['-O1', '-pthread', '-w', '-DTOMATO_TEST_NO_ENTROPY'])
     built = False
     if res.status == 0 and obj != '':
         c = await host.run(['clang', '-O1', '-w', '-o', t.work + '/r', ll, obj, '-pthread', '-lm'], r.root, None, r.cpu_of(t))

@@ -1,0 +1,106 @@
+@frozen
+class Stream:
+    const status: int = 7
+
+    @iter
+    async def each(self) yields int:
+        yield self.status
+        raise RuntimeError('iterator stopped')
+
+class Detailed(Error):
+    items: list[int] = [3]
+    extra: list[int] | None = None
+    note: str | None = None
+
+async def fail():
+    err = Detailed()
+    err.message = 'failed'
+    err.id = 'fixture'
+    raise err
+
+def inspect_error(err: Detailed) -> str:
+    alias = err
+    assert alias.id == 'fixture' and alias.note is None
+    try:
+        assert alias.items == [3]
+    catch RuntimeError as omitted:
+        assert omitted.id == 'E716' and omitted.message == "cross-island error snapshot omits field 'items'"
+        try:
+            assert alias.extra is None
+            assert False
+        catch RuntimeError as optional:
+            assert optional.id == 'E716' and optional.message == "cross-island error snapshot omits field 'extra'"
+        try:
+            alias.message = 'changed'
+            assert False
+        catch RuntimeError as frozen:
+            assert frozen.id == 'E717' and frozen.message == "cannot change field 'message' of a frozen error snapshot"
+        return 'snapshot'
+    assert alias.extra is None
+    alias.items.append(5)
+    alias.message = 'changed'
+    assert err.items == [3, 5] and err.message == 'changed'
+    return 'local'
+
+async def statuses() -> str yields int:
+    try:
+        yield 9
+        await sleep(3600)
+    catch CancelledError:
+        return 'cancelled'
+    return 'finished'
+
+@main
+async def main():
+    for _ in range(2):
+        try:
+            async for status in Stream():
+                print(status)
+            await sleep(0)
+            assert False
+        catch RuntimeError as err:
+            assert err.message == 'iterator stopped'
+            try:
+                err.message = 'handled'
+                print('local')
+            catch RuntimeError as frozen:
+                assert frozen.id == 'E717'
+                print('snapshot')
+
+    job = start fail()
+    placement = ''
+    try:
+        try:
+            await job
+            assert False
+        catch Detailed as err:
+            assert err.message == 'failed'
+            placement = inspect_error(err)
+            raise
+    catch Detailed as rethrown:
+        # Local changes are visible through the bare rethrow.
+        assert rethrown.message == ('changed' if placement == 'local' else 'failed')
+        if placement == 'snapshot':
+            assert inspect_error(rethrown) == 'snapshot'
+        else:
+            assert rethrown.items == [3, 5]
+    assert job.done()
+    try:
+        await job
+        assert False
+    catch Detailed as again:
+        assert again.message == ('changed' if placement == 'local' else 'failed')
+        if placement == 'local':
+            assert again.items == [3, 5]
+        else:
+            assert inspect_error(again) == 'snapshot'
+    print(placement, 'error')
+
+    task = start statuses()
+    alias = task
+    async for status in alias:
+        assert status == 9
+        task.cancel()
+    assert await task == 'cancelled'
+    assert await alias == 'cancelled'
+    print('cancelled')

@@ -1,9 +1,35 @@
 # Performance notes
 
 What the benchmarks (`benchmarks/`, results on the website's Benchmarks page) say about the compiler and runtime, and
-what has been done about it. Every change below was measured with `benchmarks/run.sh` (wall-clock seconds, release mode,
-median) or `benchmarks/count.sh` (instructions executed), mostly on the same Apple M1 (the Linux checks say so; the newest Mac numbers, on an M3 Pro, are in the first snapshot below), and kept
-only when it helped.
+what has been done about it. The suite snapshots use `benchmarks/run.sh` (median wall-clock seconds in release mode)
+or `benchmarks/count.sh` (instructions executed). The notes also include focused experiments with their own controls.
+
+## Single-worker cost of the native worker ABI
+
+A December 2026 Linux prototype added the threaded inline retain helper and its selector to the previously
+reviewed combined tree `f34fb7b560d4b625e65c47116a5f3e2c8c9d08e3`. The `refs` traversal ran on one pinned CPU
+at nice 19 on a busy host (load averages about 73–78), with `TOMATO_THREADS` unset. Each binary had a warmup,
+then ran in nine rotations of the three variants. Split release used `--jobs 2` and the harness verified two IR
+parts and a link without LTO. Default release used full LTO. The ordinary control used `--test-seeds`.
+
+| Traversal build | Ordinary ABI median CPU (s) | Worker ABI with older inline file median CPU (s) | Worker ABI with threaded inline file median CPU (s) |
+| --- | ---: | ---: | ---: |
+| Split release, 16 million iterations | 0.05671 | 0.08261 | 0.06961 |
+| Split release, 160 million iterations | 0.53425 | 0.79786 | 0.67004 |
+| Default release with full LTO, 160 million iterations | 0.40642 | 0.46553 | 0.46574 |
+
+In split release, the inline helper lowered median traversal CPU time by about 16% at both sizes compared with
+the worker build's old C retain path. At 160 million iterations, the worker build still used about 25% more CPU
+than the ordinary control when split and about 15% more under full LTO. Both LTO worker binaries used C retain
+and were byte-identical. The measurement establishes a residual for this traversal experiment. The causes of
+that residual and their shares remain unmeasured, and performance of the integrated build needs its own timing.
+
+The verified two-part split applies to this experiment. The older standalone traversal's runtime cache keys
+establish a non-LTO split build, and the exact number of parts in that build is unknown.
+
+The source record is `retain-runner-8009e4172` in the qualification archive (`README.md`,
+`harness/perf-build.py`, `harness/perf-run.py` and `results/perf-run.log`). The independent review of
+`5e957c718194eaa1657a06b646d60044672539f3` verified the integrated helper and its selection separately.
 
 ## Mac (Apple M3 Pro) snapshot (2026-11-25)
 

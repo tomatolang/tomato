@@ -1,0 +1,144 @@
+# Whole-program IR and native objects survive across CLI processes; inputs and diagnostics are checked on each build.
+import os
+import sys
+import time
+import ospath
+from contract import Case
+
+def entries(folder: str, prefix: str) -> list[str]:
+    paths: list[str] = []
+    if ospath.isdir(folder):
+        for name in sorted(os.listdir(folder)):
+            if name.startswith(prefix):
+                paths.append(folder + '/' + name)
+    return paths
+
+def inodes(c: Case, files: list[str]) -> str:
+    return c.run(['ls', '-i'] + files).stdout if len(files) > 0 else ''
+
+def program(c: Case, env: dict[str, str], message: str, want: str):
+    built = c.run_check(message, '0', 'wrote app', '-', ['build', 'main.tom', '-o', 'app'], env=env)
+    if built:
+        ran = c.run([c.path('app')])
+        c.verdict(ran.status == 0 and ran.stdout == want + '\n', message + ' produces ' + want, ran.stdout + ran.stderr)
+
+def supplied_llvm(c: Case, env: dict[str, str], folder: str):
+    # Keep the compiler's runtime tables and replace the entry point. The included byte
+    # sets the exit status without depending on a particular CPU's instructions.
+    ir = c.out(['compile', 'main.tom'], env=env)
+    objects = inodes(c, entries(folder, 'obj-'))
+    c.write('plain.ll', ir)
+    c.run_check('supplied compiler output runs', '0', '6', '-', ['run', 'plain.ll'], env=env)
+    c.check('plain supplied LLVM adds no program object', objects, inodes(c, entries(folder, 'obj-')))
+    body = '@status = external global i8\ndefine i32 @main() {\n'
+    body += '  %pair = call { i32, i32 }asm sideeffect ".include \\22status.inc\\22", "=r,=r"()\n'
+    body += '  %byte = load volatile i8, ptr @status\n  %result = zext i8 %byte to i32\n  ret i32 %result\n}\n'
+    c.write('supplied.ll', ir.replace('@main(', '@original_main(') + '\n' + body)
+    symbol = '_status' if sys.platform() == 'darwin' else 'status'
+    for step in ['first', 'edited', 'repeat', 'disabled']:
+        want = '1' if step == 'first' else '2'
+        if step in ['first', 'edited']:
+            c.write('status.inc', f'.data\n.globl {symbol}\n{symbol}: .byte {want}\n.text\n')
+        settings = {'TOMATO_CACHE': 'off'} if step == 'disabled' else env
+        if c.run_check(step + ' assembler include build', '0', 'wrote app', '-', ['build', 'supplied.ll', '-o', 'app'], env=settings):
+            c.check(step + ' assembler include exit status', want, str(c.run([c.path('app')]).status))
+    c.check('supplied assembly adds no program object', objects, inodes(c, entries(folder, 'obj-')))
+
+@main
+async def main():
+    c = Case('build_cache')
+    env = {'TOMATO_CACHE_DIR': c.path('cache')}
+    folder = c.path('cache/build-v1')
+    c.write('main.tom', 'from middle import answer\n@main\ndef main():\n    print(answer())\n')
+    c.write('middle.tom', 'from leaf import number\nexport def answer() -> int:\n    return number()\n')
+    c.write('leaf.tom', 'from math import gcd\nexport def number() -> int:\n    return gcd(12, 18)\n')
+    program(c, env, 'cold build', '6')
+    ir = entries(folder, 'ir-')
+    objects = entries(folder, 'obj-')
+    c.check('cold build creates one IR and one native entry', '1 1', f'{len(ir)} {len(objects)}')
+    if len(ir) != 1 or len(objects) != 1:
+        return
+    first = inodes(c, ir + objects)
+    program(c, env, 'repeat build', '6')
+    c.check('repeat build reuses both entries', first, inodes(c, ir + objects))
+
+    c.run_check('explicit --jobs 1 reuses the whole program', '0', 'wrote app', '-', ['build', 'main.tom', '--jobs', '1', '-o', 'app'], env=env)
+    c.check('single-module build keeps the same object', first, inodes(c, ir + entries(folder, 'obj-')))
+    c.run_check('split build creates separate objects', '0', 'wrote app', '-', ['build', 'main.tom', '--jobs', '2', '-o', 'app'], env=env)
+    parts = entries(folder, 'obj-')
+    c.check('one whole program and two parts', '3', str(len(parts)))
+    before = inodes(c, parts)
+    c.run_check('repeat split build', '0', 'wrote app', '-', ['build', 'main.tom', '--jobs', '2', '-o', 'app'], env=env)
+    c.check('split build reuses both objects', before, inodes(c, entries(folder, 'obj-')))
+    c.check('split executable output', '6', c.run([c.path('app')]).stdout.strip())
+
+    supplied_llvm(c, {'TOMATO_CACHE_DIR': c.path('supplied')}, c.path('supplied/build-v1'))
+
+    for file in ir + objects:
+        c.write(file, 'truncated cache file')
+    program(c, env, 'damaged artifacts rebuild', '6')
+    c.verdict(os.stat(ir[0]).size > 65 and os.stat(objects[0]).size > 65, 'rebuilt artifacts replace both damaged entries')
+
+    os.copy(ir[0], objects[0])  # allow: unstable
+    program(c, env, 'a complete entry copied under the wrong key rebuilds', '6')
+
+    c.write('math.tom', 'export def gcd(a: int, b: int) -> int:\n    return a + b\n')
+    program(c, env, 'a new local module shadows the standard library', '30')
+    c.run_check('cached IR repeats the shadow warning', '0', 'wrote app', '~shadows the standard module', ['build', 'main.tom', '-o', 'app'], env=env)
+    os.remove(c.path('math.tom'))
+    program(c, env, 'deleting the shadow resolves the standard library again', '6')
+
+    c.write('leaf.tom', 'export def number() -> int:\n    return 42\n')
+    program(c, env, 'transitive import edit', '42')
+    os.remove(c.path('leaf.tom'))
+    c.run_check('removed dependency still fails', '1', '', "~cannot find the module 'leaf'", ['build', 'main.tom', '-o', 'app'], env=env)
+    c.verdict(not c.exists('app'), 'failure removes the old executable')
+    c.write('leaf.tom', 'export def number() -> int:\n    return 43\n')
+
+    c.run_check('compiling a single entry creates its own IR', '0', '~define ', '-',
+                ['compile', 'main.tom', '--mode', 'debug'], env=env)
+    c.check('single-entry and all-entry builds have separate IR keys', '2', str(len(entries(folder, 'ir-'))))
+    c.run_check('changing only the mode compiles different IR', '0', '~define ', '-',
+                ['compile', 'main.tom', '--mode', 'release'], env=env)
+    c.check('changing only the mode creates another IR entry', '3', str(len(entries(folder, 'ir-'))))
+
+    for i in range(130):
+        c.write(folder + '/obj-old-' + str(i), 'unused')
+    abandoned = folder + '/.tmp-abandoned'
+    c.write(abandoned, 'partial')
+    os.utime(abandoned, time.time() - 3.0 * 86400.0)  # allow: unstable
+    c.write('leaf.tom', 'export def number() -> int:\n    return 44\n')
+    program(c, env, 'build with an interrupted write in the cache', '44')
+    c.verdict(not c.exists(abandoned), 'an old interrupted write is removed')
+    c.verdict(len(entries(folder, 'obj-')) + len(entries(folder, 'ir-')) <= 128, 'the cache evicts excess entries')
+    c.write('leaf.tom', 'export def number() -> int:\n    return 43\n')
+
+    # Concurrent commands share a cold cache and use separate outputs.
+    concurrent = {'TOMATO_CACHE_DIR': c.path('concurrent'), 'TOMATO_CACHE': 'on'}
+    a = start sys.run_async([c.tomato, 'build', 'main.tom', '-o', 'one'], cwd=c.w, env=concurrent)  # allow: unstable
+    b = start sys.run_async([c.tomato, 'build', 'main.tom', '-o', 'two'], cwd=c.w, env=concurrent)  # allow: unstable
+    ra = await a
+    rb = await b
+    c.verdict(ra.status == 0 and rb.status == 0, 'concurrent builds both succeed', ra.stderr + rb.stderr)
+    for name in ['one', 'two']:
+        got = c.run([c.path(name)])
+        c.verdict(got.status == 0 and got.stdout == '43\n', 'concurrent output ' + name + ' runs correctly', got.stderr)
+    program(c, concurrent, 'follow-up uses the shared cache', '43')
+    program(c, {'TOMATO_CACHE_DIR': c.path('off'), 'TOMATO_CACHE': 'off'}, 'cache disabled', '43')
+    c.verdict(not c.exists('off'), 'cache off writes nothing')
+
+    # Cached IR must omit reference-count operations on direct immortal values, but still
+    # manage dynamically allocated objects, including when passed to the same function.
+    c.write('lifetime.tom', 'def twice(n: int) -> int:\n    return 2 * n\n\ndef apply(f: fn(int) -> int) -> int:\n    return f(21)\n\ndef show(text: str, data: bytes, label: str | None):\n    print(text, len(data), label is None)\n\n@main\ndef main():\n    show("first", b"abc", None)\n    built = "value" + str(apply(twice))\n    show(built, built.encode(), built)\n    print(built)\n')
+    for mode in ['debug', 'release']:
+        args = ['lifetime.tom', '--mode', mode]
+        emitted = c.out(['compile'] + args, env=env)
+        c.verdict('call void @tomato_release' in emitted and 'call void @tomato_retain' in emitted, mode + ' keeps dynamic reference counting')
+        bad: list[str] = []
+        for line in emitted.split('\n'):
+            if 'call void @tomato_release' in line or 'call void @tomato_retain' in line:
+                if '(ptr null)' in line or '(ptr @.str.' in line or '(ptr @.bytes.' in line or '(ptr @tomato.fv.' in line:
+                    bad.append(line)
+        c.verdict(len(bad) == 0, mode + ' omits reference counting for direct immortal values', '\n'.join(bad[:3]))
+        c.verdict(emitted == c.out(['compile'] + args, env=env), mode + ' cached IR is identical')
+        c.run_check(mode + ' literal and dynamic arguments', '0', 'first 3 True\nvalue42 7 False\nvalue42', '-', ['run'] + args, env=env)

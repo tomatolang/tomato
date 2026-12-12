@@ -1,0 +1,38 @@
+# tier: full
+from contract import Case
+import os
+import sys
+
+@main
+def main():
+    c = Case('worker_fallback')
+    if sys.platform() != 'linux':
+        c.skip('file descriptor limit check needs Linux')
+        return
+
+    c.write('fallback.tom', os.read_text(c.dir + '/fixtures/worker_fallback.tom'))
+    build = c.run([c.tomato, 'build', '--entry', 'main', '--no-warnings', '--explain-islands', 'fallback.tom', '-o', 'fallback'])
+    built = build.status == 0 and build.stdout == 'wrote fallback\n' and build.stderr.count(' free (') == 3
+    c.verdict(built, 'build one worker-capable executable and report static eligibility', build.stderr)
+    if not built:
+        return
+
+    warning = "warning: could not start a Tomato worker; running this task on the starter's island\n"
+    for count in ['1', '2']:
+        for limit in ['4', '5']:
+            for opt_in in [False, True]:
+                # The child starts with three standard descriptors. A worker pipe needs two more.
+                argv = ['/bin/sh', '-c', 'ulimit -n "$1" && exec "$0"', './fallback', limit]
+                env = {'TOMATO_THREADS': count}
+                if opt_in:
+                    env['TOMATO_WARN_WORKER_FALLBACK'] = '1'
+                else:
+                    argv = ['env', '-u', 'TOMATO_WARN_WORKER_FALLBACK'] + argv
+                ran = c.run(argv, env=env)
+                crossed = count == '2' and limit == '5'
+                stderr = warning if opt_in and count == '2' and limit == '4' else ''
+                placement = 'snapshot' if crossed else 'local'
+                stdout = f'7\n{placement}\n7\n{placement}\n{placement} error\ncancelled\n'
+                c.verdict(ran.status == 0 and ran.stdout == stdout and ran.stderr == stderr,
+                          f'fd limit {limit}, workers {count}, warning requested {opt_in}',
+                          f'exit {ran.status}\nstdout: {ran.stdout}\nstderr: {ran.stderr}')

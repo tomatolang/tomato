@@ -1,0 +1,29 @@
+# Reads that influenced module resolution, including failed opens ahead of a selected module.
+export class SourceReads:
+    files: dict[str, str | None] = {}
+    stable: bool = True
+
+    def remember(self, path: str, text: str | None):
+        if path in self.files:
+            before = self.files[path]
+            if before is None or text is None:
+                if (before is None) != (text is None):
+                    self.stable = False
+            elif before != text:
+                self.stable = False
+        self.files[path] = text
+
+export def read_source(path: str, reads: SourceReads | None = None) -> str:
+    try:
+        f = open(path)
+        try:
+            text = f.read()
+        finally:
+            f.close()
+    catch IOError:
+        if reads is not None:
+            reads.remember(path, None)
+        raise
+    if reads is not None:
+        reads.remember(path, text)
+    return text

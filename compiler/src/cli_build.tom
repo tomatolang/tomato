@@ -17,11 +17,13 @@ from compiler import WORKER_ABI
 from manifest import entry_markers_of
 from cli_term import Settings, CliExit, check_color, die, die_usage, die_id, show_error
 from cli_help import help_text
-from cli_sys import std_arg, mkdtemp, rmtree, physical_dir, watch_signals, check_signals, interrupt_notice, run_in_foreground, run_all, exe_path, cache_dir
+from cli_sys import std_arg, mkdtemp, rmtree, physical_dir, watch_signals, check_signals, interrupt_notice, run_in_foreground, run_all, exe_path, copy_file
 from cli_config import find_config, Found
 from cli_rtcache import runtime_object, runtime_sources
 from cli_toolchain import require_clang, system_libs, explain_link_failure, lto_line
 from cli_parts import split_ir
+from cli_objcache import object_prefix
+from cli_artifacts import artifact_get, artifact_put, artifact_sweep, artifact_folder
 
 export def file_word(w: str) -> bool:
     return w.endswith('.tom') or '/' in w
@@ -50,7 +52,7 @@ export class Request:
     inputs: list[str] = []          # run: the words after the FILE (and the options), given to the program as they are
     inputs_after_dashes: bool = False   # run: the inputs start after `--`, so none of them is read as the old entry word
     runtime_flags: list[str] = []    # selected from the generated IR, including an input .ll file
-    jobs: int = 1                   # build: the number of parts the IR is compiled in at the same time
+    jobs: int = 0                   # zero selects automatically, --jobs 1 always requests a single module
 
 # the value of an option that needs one (words[i] is the option), or the usage error
 def value_of(s: Settings, words: list[str], i: int) -> str:
@@ -387,7 +389,7 @@ async def compile_and_link(s: Settings, r: Request, flags: str, home: str, versi
     else:
         interrupt_notice('\ntomato: stopping when the compile is done (press Ctrl-C again to stop at once)\n')
         try:
-            ir = compile_ir(r.file, r.entry, std_arg(home), r.mode, found.project, found.user, flags, version)
+            ir = compile_ir(r.file, r.entry, std_arg(home), r.mode, found.project, found.user, flags, version, tmp)
         catch Diagnostic as d:
             interrupt_notice('')
             show_error(s, d.message)       # the compiler's own error text: what is wrong, where, and the source line (docs/errors.md)
@@ -436,7 +438,11 @@ async def compile_and_link(s: Settings, r: Request, flags: str, home: str, versi
         made.existed = exists(exe) or islink(exe)
     if WORKER_ABI in lines:
         r.runtime_flags = ['-DTOMATO_THREADED']
-    if r.jobs < 2 or not await link_parts(s, r, mode, text, exe, home, tmp):
+    automatic = r.jobs == 0
+    # Only split our own debug IR. Supplied LLVM may refer to private symbols, and a release link needs the whole program for LTO.
+    if automatic and mode == 'debug' and not r.file.endswith('.ll') and len(r.llvm) == 0 and len(text) >= 4 * 1024 * 1024:
+        r.jobs = debug_jobs()
+    if r.jobs < 2 or not await link_parts(s, r, mode, text, program, exe, home, tmp, automatic):
         link(s, r, mode, program, exe, home, tmp)
     if r.cmd == 'build':
         made.done = True
@@ -469,35 +475,18 @@ def link(s: Settings, r: Request, mode: str, program: str, exe: str, home: str, 
     flags += r.runtime_flags
     ext = 'bc' if release else 'o'
     rtobj = runtime_object(tmp, ext, sources[0], flags)
-    # a cached runtime object that is damaged (a crash or a full disk while it was written, a bad copy) fails every link that uses it: when the
-    # linker names it, it is taken out of the cache, built again and the link is tried once more
-    if link_with(s, r, mode, program, exe, sources, rtobj, tmp, in_cache(rtobj)):
-        return
-    drop_cached(rtobj)
-    sys.write_stderr(f'note: the cached runtime {rtobj} could not be linked (damaged?); it was removed and is built again\n')
-    link_with(s, r, mode, program, exe, sources, runtime_object(tmp, ext, sources[0], flags), tmp, False)
-
-# Is the object a file of the runtime cache (and not one built in the command's temporary folder)?
-def in_cache(rtobj: str) -> bool:
-    return rtobj != '' and rtobj.startswith(cache_dir() + '/')
-
-def drop_cached(rtobj: str):
-    try:
-        os.remove(rtobj)
-    catch IOError:
-        pass
-
-# One try at the link. Gives False, with nothing said, when it failed and the linker's text names the cached runtime object (and `retry` allows
-# a second try); otherwise it ends the command (CliExit) on a failure and gives True.
-def link_with(s: Settings, r: Request, mode: str, program: str, exe: str, sources: list[str], rtobj: str, tmp: str, retry: bool) -> bool:
     runtime = sources[0]
-    release = mode == 'release'
-    opt = '-O2' if release else '-O1'
     lto = ['-flto', '-DTOMATO_RELEASE'] if release else ['-flto']
     nolto = ['-DTOMATO_RELEASE'] if release else []
     rt = rtobj if rtobj != '' else runtime
     if not release:
         inline = sources[1]
+        if len(r.llvm) == 0 and cacheable_ir(r):
+            snapshot = snapshot_file(inline, tmp + '/inline.ll')
+            if snapshot != '':
+                key = object_prefix(program, [runtime, snapshot], opt, 1, tmp)
+                if key != '' and debug_object(program, snapshot, exe, rt, opt, tmp, key, r.runtime_flags):
+                    return
         why = ''
         if not isfile(inline):
             why = f'missing: {inline}\n'
@@ -507,85 +496,195 @@ def link_with(s: Settings, r: Request, mode: str, program: str, exe: str, source
                 os.write_text(merged, inline_merge(os.read_text(inline), os.read_text(program)))
                 got = clang(s, opt, r.runtime_flags, merged, exe, r.llvm, rt, True, tmp)
                 if got.status == 0:
-                    return True
+                    return
                 why = got.stderr
             catch IOError as e:
                 why = e.message + '\n'
-        if retry and rtobj != '' and rtobj in why:
-            return False
         plain = clang(s, opt, r.runtime_flags, program, exe, r.llvm, rt, True, tmp)
         if plain.status != 0:
-            if retry and rtobj != '' and rtobj in plain.stderr:
-                return False
             sys.write_stderr(plain.stderr)
             link_failed(s, plain.stderr)
         sys.write_stderr('warning: the inline fast paths could not be used; linked without them (slower)\n')
         for line in first_lines(why, 5):
             sys.write_stderr('  ' + line + '\n')
-        return True
-    first = clang(s, opt, lto + r.runtime_flags, program, exe, r.llvm, rt, True, tmp)
+        return
+    first = None if len(r.llvm) > 0 or not cacheable_ir(r) else lto_object(program, exe, sources, rt, opt, lto + r.runtime_flags, tmp)
+    if first is None:
+        first = clang(s, opt, lto + r.runtime_flags, program, exe, r.llvm, rt, True, tmp)
     if first.status == 0:
-        return True
-    said = first.stderr
-    if retry and rtobj != '' and rtobj in said:
-        return False
+        return
     if len(r.llvm) == 0 and rtobj != '':
         # no LTO in the linker: the runtime as LLVM bitcode, merged into the program by clang (not with extra .ll files: each would get a copy)
+        if cacheable_ir(r) and merged_object(program, exe, sources, rtobj, opt, tmp):
+            lto_warn('using clang bitcode merge instead')
+            return
         bitmerge = run_quiet(['clang', opt, '-Xclang', '-mlink-bitcode-file', '-Xclang', rtobj, '-Wno-override-module', '-o', exe, program, '-pthread', '-lm'] + system_libs(), tmp)
         if bitmerge.status == 0:
             lto_warn('using clang bitcode merge instead')
-            return True
-        said += bitmerge.stderr
-        if retry and rtobj in bitmerge.stderr:
-            return False
+            return
     last = clang(s, opt, nolto + r.runtime_flags, program, exe, r.llvm, runtime, True, tmp)
     if last.status != 0:
         sys.write_stderr(last.stderr)
         link_failed(s, last.stderr)
     lto_warn('linking without cross-module optimization')
+
+# Compile only our IR, then pass the result through the usual native link. On failure the combined clang command in link
+# reports the original diagnostics and handles inline and runtime fallbacks. Publish only after the link succeeds.
+def debug_object(program: str, inline: str, exe: str, rt: str, opt: str, tmp: str, key: str, runtime_flags: list[str]) -> bool:
+    obj = tmp + '/program.o'
+    hit = artifact_get(key, obj)
+    if not hit:
+        merged = tmp + '/program.inl.ll'
+        try:
+            os.write_text(merged, inline_merge(os.read_text(inline), os.read_text(program)))
+        catch IOError:
+            return False
+        built = run_quiet(['clang', opt, '-Wno-override-module', '-pthread', '-c', '-o', obj, merged], tmp)
+        if built.status != 0 or not isfile(obj):
+            return False
+    return link_object(opt, obj, exe, runtime_flags + [rt], tmp, hit, key)
+
+def merged_object(program: str, exe: str, sources: list[str], rtobj: str, opt: str, tmp: str) -> bool:
+    bitcode = snapshot_file(rtobj, tmp + '/runtime-merge.bc')
+    if bitcode == '':
+        return False
+    key = object_prefix(program, sources, opt, 1, tmp, 'merged', bitcode)
+    if key == '':
+        return False
+    obj = tmp + '/program.o'
+    hit = artifact_get(key, obj)
+    if not hit:
+        built = run_quiet(['clang', opt, '-Xclang', '-mlink-bitcode-file', '-Xclang', bitcode, '-Wno-override-module', '-pthread', '-c', '-o', obj, program], tmp)
+        if built.status != 0 or not isfile(obj):
+            return False
+    return link_object(opt, obj, exe, [], tmp, hit, key)
+
+def link_object(opt: str, obj: str, exe: str, args: list[str], tmp: str, hit: bool, key: str) -> bool:
+    linked = run_quiet(['clang', opt, '-Wno-override-module', '-o', exe, obj] + args + ['-pthread', '-lm'] + system_libs(), tmp)
+    if linked.status != 0:
+        return False
+    check_signals()
+    if not hit and artifact_put(key, obj):
+        artifact_sweep(artifact_folder())
     return True
+
+# Keep the bitcode made before full LTO. The full LTO link still runs, so the current linker, plugin, and libraries decide the result.
+def lto_object(program: str, exe: str, sources: list[str], rt: str, opt: str, flags: list[str], tmp: str) -> sys.RunResult | None:
+    key = object_prefix(program, sources, opt, 1, tmp, 'lto')
+    if key == '':
+        return None
+    # Clang treats a .bc argument as IR to compile again. Pass a bitcode object to the linker as the original combined command did.
+    obj = tmp + '/program-lto.o'
+    hit = artifact_get(key, obj)
+    options = ['clang', opt] + flags + ['-Wno-override-module']
+    if not hit:
+        compiled = run_quiet(options + ['-pthread', '-c', '-o', obj, program], tmp)
+        if compiled.status != 0:
+            return compiled
+        if not isfile(obj):
+            return None
+    linked = run_quiet(options + ['-o', exe, obj, rt, '-pthread', '-lm'] + system_libs(), tmp)
+    if linked.status == 0:
+        check_signals()
+        if not hit and artifact_put(key, obj):
+            artifact_sweep(artifact_folder())
+    return linked
+
+# Only Tomato-generated IR has known inputs. Supplied .ll can read untracked files through
+# assembler .include or .incbin directives, even when its own bytes have not changed.
+def cacheable_ir(r: Request) -> bool:
+    return not r.file.endswith('.ll') and artifact_folder() != ''
+
+def snapshot_file(source: str, target: str) -> str:
+    try:
+        copy_file(source, target)
+        return target
+    catch IOError:
+        return ''
+
+# Keep large source builds bounded even on very large machines. Linux's online CPU count can exceed
+# the CPUs available to this process, in particular under taskset and in containers.
+def debug_jobs() -> int:
+    limit = min(4, os.cpu_count())  # allow: unstable
+    if sys.platform() == 'linux':
+        try:
+            for line in os.read_text('/proc/self/status').split('\n'):
+                if line.startswith('Cpus_allowed_list:'):
+                    count = 0
+                    for group in line.split(':')[1].strip().split(','):
+                        lo, sep, hi = group.partition('-')
+                        count += 1 if sep == '' else int(hi) - int(lo) + 1
+                    return min(limit, count)
+        catch IOError:
+            pass
+        catch ValueError:
+            pass
+    return limit
 
 # The build in parts (--jobs N): the IR cut into N modules (cli_parts.tom), each compiled by its own clang at the same time, then linked with the
 # runtime. Debug mode puts the inline fast paths into every part (as `link` does into the whole program); release mode compiles the parts at
 # -O2 with them too, and links without link-time optimization (one LTO link would compile the whole program in one process again, which is
 # what the parts are for). Gives False, after saying why, when the parts could not be made or compiled: the caller then builds it whole, so a
 # split that fails costs time and never the program.
-async def link_parts(s: Settings, r: Request, mode: str, text: str, exe: str, home: str, tmp: str) -> bool:
+async def link_parts(s: Settings, r: Request, mode: str, text: str, program: str, exe: str, home: str, tmp: str, automatic: bool) -> bool:
     parts = split_ir(text, r.jobs)
     if len(parts) < 2:
-        if len(parts) == 0:
+        if len(parts) == 0 and not automatic:
             sys.write_stderr('warning: the IR could not be cut into parts; building it as one module\n')
         return False
     sources = runtime_sources(home, tmp)
+    if automatic and not isfile(sources[1]):
+        return False   # the one-module path reports the missing inline fast paths
     release = mode == 'release'
     opt = '-O2' if release else '-O1'
-    rtobj = runtime_object(tmp, 'o', sources[0], [opt] + (['-DTOMATO_RELEASE'] if release else []) + ['-pthread', '-w'] + r.runtime_flags)
+    flags = [opt] + (['-DTOMATO_RELEASE'] if release else []) + ['-pthread', '-w'] + r.runtime_flags
+    rtobj = runtime_object(tmp, 'o', sources[0], flags)
     inline = ''
-    if isfile(sources[1]):
-        inline = os.read_text(sources[1])
+    snapshot = snapshot_file(sources[1], tmp + '/inline.ll') if cacheable_ir(r) else ''
+    inline_path = snapshot if snapshot != '' else sources[1]
+    if isfile(inline_path):
+        inline = os.read_text(inline_path)
     jobs: list[list[str]] = []
     objects: list[str] = []
+    missing: list[int] = []
+    prefix = object_prefix(program, [sources[0], snapshot], opt, len(parts), tmp) if snapshot != '' else ''
     for i in range(len(parts)):
+        obj = f'{tmp}/part{i}.o'
+        objects.append(obj)
+        if prefix != '' and artifact_get(f'{prefix}-{i}', obj):
+            continue
         ll = f'{tmp}/part{i}.ll'
         os.write_text(ll, inline_merge(inline, parts[i]) if inline != '' else parts[i])
-        objects.append(f'{tmp}/part{i}.o')
-        jobs.append(['clang', opt, '-w', '-Wno-override-module', '-c', '-o', objects[i], ll])
-    results = await run_all(jobs, {'TMPDIR': tmp})
+        jobs.append(['clang', opt, '-w', '-Wno-override-module', '-c', '-o', obj, ll])
+        missing.append(i)
+    results: list[sys.RunResult] = []
+    if len(jobs) > 0:
+        results = await run_all(jobs, {'TMPDIR': tmp})
     for got in results:
         if got.status != 0:
+            if automatic:
+                return False
             sys.write_stderr('warning: the parts of the program did not compile; building it as one module\n')
             for line in first_lines(got.stderr, 5):
                 sys.write_stderr('  ' + line + '\n')
             return False
     check_signals()
-    argv = ['clang', opt] + r.runtime_flags + (['-DTOMATO_RELEASE'] if release and rtobj == '' else []) + ['-Wno-override-module', '-o', exe] + objects + r.llvm + [rtobj if rtobj != '' else sources[0], '-pthread', '-lm'] + system_libs()
-    linked = sys.RunResult(127, 0, '', '')
-    try:
-        linked = sys.run(argv, capture=False, env={'TMPDIR': tmp})
-    catch IOError as e:
-        show_error(s, 'error: ' + e.message)
+    argv = ['clang', opt] + r.runtime_flags + ['-Wno-override-module', '-o', exe] + objects + r.llvm
+    libs = ['-pthread', '-lm'] + system_libs()
+    if release and rtobj == '':
+        argv.append('-DTOMATO_RELEASE')
+    linked = run_quiet(argv + [rtobj if rtobj != '' else sources[0]] + libs, tmp)
+    if automatic and linked.status != 0:
+        return False
+    sys.write_stdout(linked.stdout)
+    sys.write_stderr(linked.stderr)
     if linked.status != 0:
         link_failed(s, '')
+    check_signals()
+    if prefix != '' and len(missing) > 0:
+        for i in missing:
+            artifact_put(f'{prefix}-{i}', objects[i])
+        artifact_sweep(artifact_folder())
     return True
 
 # The link failed, and clang has said why. When even a one-line C program does not link here, the machine is the cause: say what to install.
@@ -643,10 +742,12 @@ export def inline_merge(inline: str, program: str) -> str:
     for line in pre:
         if line.startswith('define '):
             n = symbol_of(line)
-            # The plain inline retain reads the count directly. Shared objects
-            # require the threaded runtime's atomic path, in split builds too.
+            # A worker module must never use the plain count update. With older
+            # inline files leave calls to the threaded C runtime intact.
             if threaded and n == '@tomato_inl_retain':
                 continue
+            if threaded and n == '@tomato_worker_retain':
+                real['@tomato_retain'] = n
             if n.startswith('@tomato_inl_'):
                 real['@tomato_' + n[12:]] = n
     seen: dict[str, bool] = {}

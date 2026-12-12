@@ -1,6 +1,6 @@
 # The fix lines of compiler/src/cli_toolchain.tom: for macOS and each distribution named in docs/shell-to-tomato-plan.md (section 4), what to
-# type to install clang, what clang links with, and the LLVM linker support for link-time optimisation. cli_toolchain.tom imports cli_sys.tom
-# and cli_term.tom from beside it, so tests/run.sh copies the three files with this one into a folder and runs `tomato test` there.
+# type to install clang, what clang links with, and the LLVM linker support for link-time optimisation.
+# dev/tests_more.tom copies the toolchain module and its local dependencies beside this file before running `tomato test`.
 from cli_toolchain import install_line_for, link_line_for, lto_line_for
 from testing import assert_equal
 

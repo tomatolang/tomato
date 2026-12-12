@@ -12,6 +12,12 @@ from regquery import tree, why, outdated, search, info
 from seeds import module_map, install, check_seed, seed_hash, add, remove, vendor, update, verify, opts_from, AddSpec, add_spec_from_word, header_seeds, lone_module_map, install_program, check_header, build_table_warnings
 from ospath import isdir
 from sys import platform
+import os
+import json
+from value import Value, List, Str
+from source_reads import SourceReads, read_source
+from cli_artifacts import artifact_folder, artifact_get, artifact_put, artifact_sweep, digest_text, frame
+from cli_sys import exe_path, sha256_file
 
 # `tomato seed ...`: the subcommand (install, check, hash, add, remove, vendor, update or verify), `arg` the word it takes (the folder to hash,
 # a seed's name, the --path folder or the --git URL, or the names of `update`, separated by spaces, or the word of `add` with `word` among the
@@ -120,7 +126,7 @@ export def config_report(project: str, user: str) -> list[str]:
 # project's name) and, when a [build] table gives one, `;% output PATH`. flags is words separated by spaces: `tests` reads [test-seeds] too
 # (`tomato test`, D94b) and `entries` puts every entry in the program, which takes ENTRY [INPUTS...] (`tomato build`). `have` is the version
 # of this Tomato, for the manifest's `tomato` key. std is the folder of the standard library, or 'embedded:' for the copy the program holds.
-export def compile_ir(path: str, entry: str, std: str, mode: str, project: str, user: str, flags: str, have: str) -> str:
+export def compile_ir(path: str, entry: str, std: str, mode: str, project: str, user: str, flags: str, have: str, scratch: str = '') -> str:
     seeds: list[str] = []
     notes: list[str] = []
     src_dir = ''
@@ -128,9 +134,7 @@ export def compile_ir(path: str, entry: str, std: str, mode: str, project: str, 
     words = flags.split(' ')
     try:
         user_mode = user_build_mode(user)          # (read even when --mode or the project's [build] decides: a mistake in the file is reported either way)
-        f = open(path)
-        src = f.read()
-        f.close()
+        src = read_source(path)
         if project != '':
             m = read_manifest(project)
             check_tomato(m, have)
@@ -164,11 +168,76 @@ export def compile_ir(path: str, entry: str, std: str, mode: str, project: str, 
                 notes.append(f';% mode {mode}')
     catch ConfigError as e:
         raise Diagnostic(f'error[E{e.code}]: {e.message}')
+    # Configuration, lock checks and seed consent always run above. The key includes what they resolved, not just the command's options.
+    folder = artifact_folder() if scratch != '' else ''
+    stored = ''
+    key_file = scratch + '/ir-cache-input'
+    payload = scratch + '/ir-cache-payload'
+    if folder != '':
+        compiler = sha256_file('/proc/self/exe' if platform() == 'linux' else exe_path())
+        if compiler != '':
+            fields = [compiler, platform(), os.getcwd(), path, entry, std, mode, project, user, flags, have, src_dir, src, frame(seeds), frame(notes)]
+            key = digest_text(key_file, frame(fields))
+            if key != '':
+                stored = folder + '/ir-' + key
+                hit = read_cached_ir(stored, payload, key_file)
+                if hit != '':
+                    return hit
     name = path.split('/')[-1]          # the program's folder is what comes before its file name
     embedded: dict[str, str] = {}
     if std == 'embedded:':              # no std folder: the copy of std/ that this program holds (stage 3c of docs/shell-to-tomato-plan.md)
         embedded = embedded_std.files()
-    ir = compile_module(src, path[:len(path) - len(name)], std, entry, mode, path, seeds, src_dir, 'entries' in words, embedded, auto_workers='native-workers' in words and platform() != 'wasi', explain_islands='explain-islands' in words)
+    reads = SourceReads() if stored != '' else None
+    ir = compile_module(src, path[:len(path) - len(name)], std, entry, mode, path, seeds, src_dir, 'entries' in words, embedded, auto_workers='native-workers' in words and platform() != 'wasi', explain_islands='explain-islands' in words, reads=reads)
     if len(notes) > 0:
         ir += '\n'.join(notes) + '\n'
+    if reads is not None and reads.stable:
+        paths = sorted(list(reads.files.keys()))
+        digest = digest_text(key_file, source_snapshot(paths, reads))
+        if digest != '':
+            try:
+                encoded: list[Value] = []
+                for path in paths:
+                    encoded.append(Str(path))
+                os.write_text(payload, digest + '\n' + json.dumps(List(encoded)) + '\n' + ir)
+                if artifact_put(stored, payload):
+                    artifact_sweep(folder)
+            catch IOError:
+                pass
     return ir
+
+# A missing candidate is different from a readable, empty module. Use the texts the compiler actually consumed to publish an entry.
+def source_snapshot(paths: list[str], reads: SourceReads) -> str:
+    fields: list[str] = []
+    for path in paths:
+        text = reads.files[path]
+        fields.append('0' if text is None else '1' + text)
+    return frame(fields)
+
+def read_cached_ir(stored: str, payload: str, scratch: str) -> str:
+    if not artifact_get(stored, payload):
+        return ''
+    try:
+        digest, sep, tail = os.read_text(payload).partition('\n')
+        paths_json, end, ir = tail.partition('\n')
+        if len(digest) != 64 or sep == '' or end == '':
+            return ''
+        value = json.loads(paths_json)
+        if value is not List:
+            return ''
+        paths: list[str] = []
+        reads = SourceReads()
+        for item in value.as_list():
+            if item is not Str:
+                return ''
+            path = item.as_str()
+            paths.append(path)
+            try:
+                read_source(path, reads)
+            catch IOError:
+                pass
+        return ir if digest_text(scratch, source_snapshot(paths, reads)) == digest else ''
+    catch IOError:
+        return ''
+    catch ValueError:
+        return ''

@@ -10,7 +10,8 @@
 #              probes this with `nm`; here the program's bytes are searched for the name of the function the merge removes)
 import os
 import sys
-from cli_sys import which, mkdtemp, rmtree, check_signals
+from cli_sys import which, mkdtemp, rmtree, check_signals, sha256_file
+from cli_artifacts import frame, digest_text
 from cli_term import Settings, show_error, CliExit
 
 # ---- what to type to fix it ---------------------------------------------------------------------------------------------------------
@@ -226,3 +227,33 @@ export def explain_link_failure(s: Settings, shown: str) -> bool:
             fresh.append('  ' + l)
     show_error(s, 'error: this C compiler cannot link a one-line program, so no program can be built with it' + ''.join(['\n' + l for l in fresh]) + '\n' + help_line('install what clang links with', link_line()) + '\n  = help: tomato doctor checks the whole toolchain')
     return True
+
+# The actual frontend command captures the driver configuration, selected target and CPU features.
+# Give up on reuse when code generation would consume external plugin, profile or bitcode files.
+export def clang_identity(flags: list[str], language: str, tmp: str) -> str:
+    driver = which('clang')
+    if driver is None:
+        return ''
+    result = sys.run(['clang'] + flags + ['-###', '-x', language, '-c', '/dev/null', '-o', '/dev/null'], env={'TMPDIR': tmp})
+    said = result.stdout + result.stderr
+    if result.status != 0:
+        return ''
+    for option in ['"-load"', '-fpass-plugin', '-fprofile', '-fthinlto-index', '-mlink-bitcode', '-fsanitize-ignorelist', '-fsanitize-system-ignorelist', '-fbasic-block-sections=list', '-Xclangas', '"-mllvm"']:
+        if option in said:
+            return ''
+    cc1 = ''
+    for line in said.split('\n'):
+        line = line.strip()
+        end = line.find('" "-cc1"')
+        if line.startswith('"') and end > 1:
+            cc1 = line[1:end]
+    if cc1 == '':
+        return ''
+    fields = [driver, said, sha256_file(driver), sha256_file(cc1)]
+    if '' in fields:
+        return ''
+    env = os.environ()
+    for name in sorted(list(env.keys())):
+        if name not in ['TMPDIR', '_', 'SHLVL', 'TOMATO_CACHE_DIR', 'TOMATO_EXE']:
+            fields.append(frame([name, env[name]]))
+    return digest_text(tmp + '/toolchain-key', frame(fields))

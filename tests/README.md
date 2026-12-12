@@ -90,11 +90,13 @@ The fast tier still builds the compiler and the installed `tomato` and runs the 
   the install and the compiler build first (everything but the tests listed next waits for the compiler, the command-line tests for the
   install); the WebAssembly and other checks that need neither start at once, in the time the compiler takes; then the longest tests
   (benchmarks, AddressSanitizer builds), then the rest. A test that is waiting for the install is not given a job slot until it is done.
-* **One compiled runtime.** `runtime/tomato_rt.c` is compiled once per flag set and kept in the cache that `tomato run` uses
-  (`compiler/src/cli_rtcache.tom`: `~/.cache/tomato`, `~/Library/Caches/tomato` on macOS, or `$TOMATO_CACHE_DIR`; `TOMATO_CACHE=off` turns it
-  off). A test links the stored object instead of compiling 5,000 lines of C again (10 s of CPU each). The variants (the leak test's
-  runtime without a free, the heapsort fallback, no entropy) are cached by their flags and text too. The first run on a machine fills
-  the cache; after that a runtime that did not change costs nothing.
+* **One compiled runtime per flag set.** The runner keeps the plain and AddressSanitizer objects in the run's temp folder.
+  Tests with a modified runtime (leaks, heapsort fallback and no entropy) keep their objects in their own temp folders.
+  For reuse across runs, the runner checks the source, preprocessed headers, flags, Clang executable, frontend command and environment.
+  It stores versioned `rt-runner-*` entries in the same folder and eviction budget as the CLI
+  (`~/.cache/tomato`, `~/Library/Caches/tomato` on macOS, or `$TOMATO_CACHE_DIR`). The runner uses separate keys and copies
+  hits into the temp folder so cache eviction cannot break later links. It checks the entry name and payload checksum before linking.
+  With `TOMATO_CACHE=off`, an unusable cache or an uncertain toolchain identity, the runner compiles directly into the temp folder.
 * **One compiler.** `c1`, the compiler the tests use, is built from `compiler/bootstrap/tomato.ll` by `c0`; when `c0` reproduces the
   checked-in IR (the normal case, which `fixed_point` checks) `c1` is the same program as `c0`, so it is not built a second time. When
   the IR is stale, `c1` is built as before and the tests use it. The benchmark smoke runs use it too, instead of each building its own.

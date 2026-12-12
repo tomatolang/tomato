@@ -213,12 +213,12 @@ async def registry_logic(r: Run, t: Test):
     env['TOMATO_TEST_FIXTURE'] = r.root + '/tests/registry'
     await judge_test_file(r, t, 'registry_logic.tom', "registry: the index reader's rules", "registry: the index reader's rules", env, d)
 
-# the fix lines of compiler/src/cli_toolchain.tom for macOS and each named distribution (it imports cli_sys and cli_term from beside it)
+# the fix lines of compiler/src/cli_toolchain.tom for macOS and each named distribution. Copy its local dependencies alongside the test.
 async def toolchain_logic(r: Run, t: Test):
     if not await cli_setup(r, t):
         return
     d = t.work + '/tl'
-    host.copy_files(['compiler/src/cli_toolchain.tom', 'compiler/src/cli_sys.tom', 'compiler/src/cli_term.tom', 'tests/toolchain_logic.tom'], d)
+    host.copy_files(['compiler/src/cli_toolchain.tom', 'compiler/src/cli_sys.tom', 'compiler/src/cli_term.tom', 'compiler/src/cli_artifacts.tom', 'tests/toolchain_logic.tom'], d)
     await judge_test_file(r, t, 'toolchain_logic.tom', 'toolchain: the lines that install clang, its link files and its LTO support', 'toolchain: the fix lines', None, d)
 
 # hashlib.sha256_file of a 100 MB file: the right sum, in under 2 s (measured by the program itself; a loaded machine gets up to three tries)

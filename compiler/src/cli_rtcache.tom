@@ -2,19 +2,20 @@
 # the result depends only on the runtime source, the flags and the clang that compiles it. So it is compiled once and kept in the user's
 # cache folder: the next run links the stored object (LLVM bitcode when the flags have -flto) and costs no more than the link itself.
 #
-# The file is named for a hash of the flags, the output of `clang --version` (which names the clang binary's folder and target too) and
-# the source text, so a change to any of them is a different file (a miss); nothing is ever updated in place. It is written under a
+# The file is named for a hash of the flags, clang, the runtime source and the preprocessed C (including the current system headers).
+# A change to any of them is a different file (a miss). It is written under a
 # temporary name in the same folder and renamed, which is atomic: concurrent runs may both compile, but each only ever sees a whole file.
-# Files not used for 30 days are removed when a new one is stored. The folder is $TOMATO_CACHE_DIR, else ~/Library/Caches/tomato (macOS)
+# Files not used for 31 days are removed when a new one is stored. The folder is $TOMATO_CACHE_DIR, else ~/Library/Caches/tomato (macOS)
 # or ${XDG_CACHE_HOME:-~/.cache}/tomato; TOMATO_CACHE=off turns the cache off. When the folder cannot be used (off, read-only, full) the
-# object is built in the command's temporary folder instead. The key is the one the 0.51 shell command computed and tests/run.sh's
-# rtcache_get computes, so the suite and this program share the stored files.
+# object is built in the command's temporary folder instead.
 import os
 import sys
 import time
 from hashlib import sha256
 from ospath import getsize, isfile, isdir
-from cli_sys import cache_dir, touch, age, temp_name, rmtree, copy_file
+from cli_sys import cache_dir, touch, age, temp_name, rmtree, sha256_file
+from cli_artifacts import digest_text, frame, artifact_get, artifact_put, artifact_sweep
+from cli_toolchain import clang_identity
 import embedded_std
 
 def nonempty(path: str) -> bool:
@@ -35,61 +36,62 @@ def compile_to(flags: list[str], out: str, source: str, scratch: str) -> bool:
 
 # The path of the compiled runtime for these flags (ext: o, or bc for bitcode), or '' when it cannot be had (the caller then links the source).
 export def runtime_object(fallback: str, ext: str, source: str, flags: list[str]) -> str:
-    h = sha256(f'tomato runtime cache 1\n{" ".join(flags)}\n'.encode())
-    try:
-        v = sys.run(['clang', '--version'])
-        h.update((v.stdout + v.stderr).encode())
-        h.update(os.read_bytes(source))
-    catch IOError:
-        return ''
-    name = 'rt-' + h.hexdigest()[:32] + '.' + ext
-    folder = cache_dir()
+    here = fallback + '/runtime.' + ext
     off = os.getenv('TOMATO_CACHE')
-    usable = off is None or off != 'off'
-    if usable:
+    if off is not None and off == 'off':
+        return here if compile_to(flags, here, source, fallback) else ''
+    key = runtime_key(fallback, source, flags)
+    if key == '':
+        return here if compile_to(flags, here, source, fallback) else ''
+    name = 'rt-' + key + '.' + ext
+    folder = cache_dir()
+    try:
+        os.makedirs(folder, True)
+    catch IOError:
+        return here if compile_to(flags, here, source, fallback) else ''
+    catch ValueError:
+        return here if compile_to(flags, here, source, fallback) else ''
+    stored = folder + '/' + name
+    if isfile(stored):
+        if artifact_get(stored, here):
+            return here
         try:
-            os.makedirs(folder, True)
-        catch IOError:
-            usable = False
-        catch ValueError:
-            usable = False
-    here = fallback + '/' + name if fallback != '' else ''
-    if usable:
-        stored = folder + '/' + name
-        if nonempty(stored):
-            touch(stored)
-            return stored
-        if here != '':
-            # compiled in the command's own folder, then copied (whole or not at all) into the cache: nothing of clang's is ever left there
-            if compile_to(flags, here, source, fallback):
-                try:
-                    copy_file(here, stored)
-                    sweep(folder)
-                    return stored
-                catch IOError:
-                    return here
-            return ''
-        part = temp_name(folder, '.tmp.')
-        if compile_to(flags, part, source, ''):
-            try:
-                os.rename(part, stored)
-                sweep(folder)
-                return stored
-            catch IOError:
-                pass
-        try:
-            os.remove(part)
+            os.remove(stored)
         catch IOError:
             pass
-    if here == '':
-        return ''
+        sys.write_stderr(f'note: the cached runtime {stored} could not be linked (damaged?); it was removed and is built again\n')
     if compile_to(flags, here, source, fallback):
+        if runtime_key(fallback, source, flags) == key and artifact_put(stored, here):
+            sweep(folder)
         return here
     return ''
 
-# the stored files not used for 30 days, and the temporary files of a compile that never finished (older than two days: ours, `.tmp.*`, and
+def runtime_key(tmp: str, source: str, flags: list[str]) -> str:
+    try:
+        tool = clang_identity(flags, 'c', tmp)
+        if tool == '':
+            return ''
+        version = sys.run(['clang', '--version'])
+        if version.status != 0:
+            return ''
+        preprocessed = tmp + '/runtime.i'
+        got = sys.run(['clang'] + flags + ['-E', '-P', '-o', preprocessed, source], env={'TMPDIR': tmp})
+        if got.status != 0:
+            return ''
+        fields = ['tomato runtime cache 3', frame(flags), version.stdout, version.stderr, tool, sys.platform()]
+        for path in [source, preprocessed]:
+            digest = sha256_file(path)
+            if digest == '':
+                return ''
+            fields.append(digest)
+        return digest_text(tmp + '/runtime-key', frame(fields))
+    catch IOError:
+        return ''
+
+# the stored files not used for 31 days, and the temporary files of a compile that never finished (older than two days: ours, `.tmp.*`, and
 # clang's own, `.tmp-*.tmp`, which earlier versions left when a signal ended it), go
 def sweep(folder: str):
+    artifact_sweep(folder, True)
     now = time.time()
     names: list[str] = []
     try:
@@ -99,9 +101,7 @@ def sweep(folder: str):
     for n in names:
         p = folder + '/' + n
         limit = -1.0
-        if n.startswith('rt-'):
-            limit = 31.0 * 86400.0
-        elif n.startswith('.tmp.') or (n.startswith('.tmp-') and n.endswith('.tmp')) or n.startswith('src-'):
+        if n.startswith('.tmp.') or (n.startswith('.tmp-') and n.endswith('.tmp')) or n.startswith('src-'):
             limit = 31.0 * 86400.0 if n.startswith('src-') else 2.0 * 86400.0
         if limit > 0.0 and age(p, now) > limit:
             if isdir(p):
@@ -129,7 +129,7 @@ export def runtime_sources(home: str, tmp: str) -> list[str]:
     off = os.getenv('TOMATO_CACHE')
     if off is None or off != 'off':
         folder = cache_dir() + '/' + name
-        if isfile(folder + '/tomato_rt.c') and isfile(folder + '/tomato_inline.ll'):
+        if intact_sources(folder, rt, inl):
             touch(folder)                   # (the sweep ages the folder itself, not the files in it)
             return [folder + '/tomato_rt.c', folder + '/tomato_inline.ll']
         try:
@@ -142,7 +142,7 @@ export def runtime_sources(home: str, tmp: str) -> list[str]:
                 os.rename(part, folder)
             catch IOError:
                 rmtree(part)                 # another run was first: its copy is the same text
-            if isfile(folder + '/tomato_rt.c') and isfile(folder + '/tomato_inline.ll'):
+            if intact_sources(folder, rt, inl):
                 return [folder + '/tomato_rt.c', folder + '/tomato_inline.ll']
         catch IOError:
             pass
@@ -152,3 +152,11 @@ export def runtime_sources(home: str, tmp: str) -> list[str]:
     os.write_text(tmp + '/runtime/tomato_rt.c', rt)
     os.write_text(tmp + '/runtime/tomato_inline.ll', inl)
     return [tmp + '/runtime/tomato_rt.c', tmp + '/runtime/tomato_inline.ll']
+
+def intact_sources(folder: str, runtime: str, inline: str) -> bool:
+    try:
+        return os.read_text(folder + '/tomato_rt.c') == runtime and os.read_text(folder + '/tomato_inline.ll') == inline
+    catch IOError:
+        return False
+    catch ValueError:
+        return False

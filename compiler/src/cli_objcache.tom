@@ -1,0 +1,31 @@
+# Cache the native code made by clang for Tomato IR. The link still runs with the current runtime, extra LLVM inputs and system libraries.
+import os
+from cli_toolchain import clang_identity
+import sys
+from cli_artifacts import artifact_folder, digest_text, frame
+from cli_sys import exe_path, sha256_file
+
+export def object_prefix(program: str, sources: list[str], opt: str, jobs: int, tmp: str, form: str = 'plain', bitcode: str = '') -> str:
+    folder = artifact_folder()
+    if folder == '':
+        return ''
+    try:
+        flags = [opt] + (['-flto', '-DTOMATO_RELEASE'] if form == 'lto' else []) + (['-pthread'] if jobs == 1 else [])
+        tool = clang_identity(flags, 'ir', tmp)
+        if tool == '':
+            return ''
+        fields = ['tomato objects 2', os.getcwd(), sys.platform(), opt, str(jobs), tool, form]
+        paths = [program, sources[0], sources[1], '/proc/self/exe' if sys.platform() == 'linux' else exe_path()]
+        if bitcode != '':
+            paths.append(bitcode)
+        for path in paths:
+            digest = sha256_file(path)
+            if digest == '':
+                return ''
+            fields.append(digest)
+        key = digest_text(tmp + '/object-key', frame(fields))
+        return folder + '/obj-' + key if key != '' else ''
+    catch IOError:
+        return ''
+    catch ValueError:
+        return ''

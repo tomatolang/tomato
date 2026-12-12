@@ -1,0 +1,42 @@
+from contract import Case
+
+@main
+def main():
+    c = Case('frozen')
+    source = '\n'.join([
+        '@frozen  # allow: unstable',
+        'class Quiet:',
+        '    const tag: str = "quiet"',
+        'export  @frozen',
+        'class Label:',
+        '    const tag: str = "ready"',
+        '@frozen',
+        'class Later:',
+        '    const tag: str = "later"',
+        '@main',
+        'def main():',
+        '    print(Label().tag)',
+        ''])
+    c.write('classes.tom', source)
+    args = ['compile', 'classes.tom']
+    c.run_check('first unsuppressed marker warns once', '0', '~define i32 @main', '@frozen_warning.txt', args)
+    c.run_check('--no-warnings silences U10', '0', '~define i32 @main', '', args + ['--no-warnings'])
+    c.run_check('TOMATO_WARNINGS=off silences U10', '0', '~define i32 @main', '', args, env={'TOMATO_WARNINGS': 'off'})
+    quiet = source.replace('export  @frozen', 'export  @frozen  # allow: unstable').replace('@frozen\n', '@frozen  # allow: unstable\n')
+    c.write('quiet.tom', quiet)
+    c.run_check('suppress each marker on its own line', '0', '~define i32 @main', '', ['compile', 'quiet.tom'])
+    c.write('library.tom', 'export @frozen\nclass Label:\n    const tag: str = "ready"\n')
+    c.write('consumer.tom', 'from library import Label\n@main\ndef main():\n    print(Label().tag)\n')
+    c.run_check('a project library warns at its exported declaration', '0', '~define i32 @main', '~library.tom:1:8', ['compile', 'consumer.tom'])
+    c.write('write.tom', 'from library import Label\n@main\ndef main():\n    label = Label()\n    label.tag = "later"\n')
+    c.run_check('an ordinary write to a const field fails during compilation', '1', '', '~error[E260]', ['compile', 'write.tom'])
+
+    c.write('gate.tom', 'import asyncio\nexport @frozen  # allow: unstable\nclass Gate:\n    const event: asyncio.Event | None = None\n')
+    consumer = 'from gate import Gate\n@main\ndef main():\n    print(Gate().event is None)\n'
+    c.write('gate_user.tom', consumer)
+    c.run_check('a frozen field can hold an eligible standard Event', '0', '~define i32 @main', '', ['compile', 'gate_user.tom'])
+    for declaration in ['MutableEvent', 'MutableEvent[T]']:
+        c.write('extras.tom', 'import asyncio\nexport class ' + declaration + '(asyncio.Event):\n    count: int = 0\n')
+        c.write('gate_user.tom', 'from extras import MutableEvent\n' + consumer)
+        result = c.run([c.tomato, 'compile', 'gate_user.tom'])
+        c.verdict(result.status == 1 and 'error[E719]' in result.stderr and "= help: the subclass 'extras.MutableEvent'" in result.stderr, f'E719 names the disqualifying subclass {declaration}', result.stderr)

@@ -7807,6 +7807,7 @@ static WorkerClose *worker_closes;
 static WorkerWait *pending_fd_waits;
 static NativeWorker *workers;
 static int worker_count, worker_limit, workers_stopping;
+static int worker_warn_on_fallback;
 static WorkerJob *worker_jobs, *worker_jobs_tail, *worker_done;
 /* Only the starter looks up a public handle or changes its reactor registration.
  * A worker owns the private island from queue claim until it posts the turn. */
@@ -7823,6 +7824,8 @@ void tomato_workers_begin(void) {
     if (errno == ERANGE || *end || n < 1 || n > INT32_MAX)
         tomato_fail_id(725, "TOMATO_THREADS must be a positive worker count");
     worker_limit = (int)n - 1;              /* the scheduling thread also runs ready work */
+    const char *warn = worker_limit ? getenv("TOMATO_WARN_WORKER_FALLBACK") : NULL;
+    worker_warn_on_fallback = warn && strcmp(warn, "1") == 0;
 }
 
 /* Entry setup calls this after initializing constants and selecting the launch
@@ -8688,7 +8691,13 @@ static void worker_start(WorkerFrame *h, int64_t size, int64_t result_size, Work
 int32_t tomato_worker_try(void *handle, int64_t size, int64_t result_size) {
     WorkerFrame *h = handle;
     if (!worker_limit || !h->starter || h->state || !task_has(h, F_DIRECT_START)) return 0;
-    if (worker_busy >= worker_count && worker_count < worker_limit && !worker_add() && !worker_count) return 0;
+    if (worker_busy >= worker_count && worker_count < worker_limit && !worker_add() && !worker_count) {
+        if (worker_warn_on_fallback) {
+            worker_warn_on_fallback = 0;
+            fputs("warning: could not start a Tomato worker; running this task on the starter's island\n", stderr);
+        }
+        return 0;
+    }
     worker_start(h, size, result_size, NULL);
     return 1;
 }
@@ -9102,7 +9111,7 @@ void tomato_workers_end(void) {
     exports_changed = events_changed = 0;
     if (worker_events[0] >= 0) { close(worker_events[0]); close(worker_events[1]); }
     worker_events[0] = worker_events[1] = -1;
-    worker_count = worker_limit = workers_stopping = 0;
+    worker_count = worker_limit = workers_stopping = worker_warn_on_fallback = 0;
 }
 #endif
 

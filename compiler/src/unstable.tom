@@ -7,7 +7,7 @@
 # One feature for each row, four fields joined by `|`:
 #   id      U1, U2, ...: the number in the first column of docs/provisional.md, which the warning quotes
 #   what    the feature in words, as the warning names it
-#   names   what in a program means a use of it, joined by commas: a std name `module.name`, a method marker `@name` (U5) or `start` (U6);
+#   names   what in a program means a use of it, joined by commas: a std name `module.name`, a marker `@name` (U5, U10) or `start` (U6);
 #           none for a feature that no program text can show (the wording of messages, the host's input protocol)
 #   change  what may change, as one phrase the warning gives
 export def unstable_rows() -> list[str]:
@@ -21,4 +21,5 @@ export def unstable_rows() -> list[str]:
         'U7|the processes-and-files functions new in stage 1 of the shell-to-Tomato plan|os.copy,os.chmod,os.symlink,os.readlink,os.realpath,os.utime,os.mkdtemp,os.mkstemp,os.walk,os.glob,os.rmtree,os.copytree,os.which,os.exchange,os.cpu_count,os.loadavg,os.uname,os.Uname,os.cache_dir,sys.arch,signal.watch,signal.unwatch,signal.check,signal.send,signal.number,signal.name,sys.Interrupted,sys.executable,hashlib.sha256_file,requests.download,gzip.compress,gzip.decompress,gzip.GzipError,tarfile.create,tarfile.extract,tarfile.entries,tarfile.Entry,tarfile.TarError|their names, arguments, results and errors may change, or they may be removed, in a minor release as well as a patch release',
         'U8|the constant math.golden|math.golden|its name and its value may change, or it may go, in a minor release as well as a patch release',
         'U9|the sqlite3 driver and connection pool, blocking-call pool and planned HTTP server|sqlite3.connect,sqlite3.connect_pool,sqlite3.Connection,sqlite3.Pool,sqlite3.Rows,sqlite3.Changes,sqlite3.SqliteError,sqlite3.BusyError,sqlite3.ConstraintError,sqlite3.SqlError,sqlite3.ClosedError|their APIs and behavior may change',
+        'U10|frozen classes|@frozen|the class marker and its rules for construction, sealing, field access and transfer may change',
     ]

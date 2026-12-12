@@ -57,25 +57,20 @@ async def load_plan(r: Run):
     r.tests = pl.tests
     r.skipped = pl.skipped
 
-# the runtime objects, made while the compiler is built: the plain one for the programs of the tests ($shared/rt_o.path), the one with AddressSanitizer
-# (rt_asan.path, empty when this clang cannot build it: the tests then say so) and the bitcode one that `tomato run` links in release mode. They
-# are kept in the cache that `tomato run` uses (the same folder and key), so the installed command finds them there; without a usable one, the C file
-# itself is linked, as it always was.
-async def make_object(r: Run, name: str, ext: str, flags: list[str], fallback_to_source: bool):
-    got = await host.rtcache_object(r.root, r.shared, ext, r.root + '/runtime/tomato_rt.c', flags)
+# Build the plain and AddressSanitizer runtimes alongside the compiler. Publish the run's private paths to waiting tests.
+# If compilation fails, ordinary links use the C source and the sanitizer tests report the missing object.
+async def make_object(r: Run, name: str, flags: list[str], fallback_to_source: bool):
+    got = await host.rtcache_object(host.rtcache_dir(), r.shared, r.root + '/runtime/tomato_rt.c', flags)
     if got == '' and fallback_to_source:
         got = r.root + '/runtime/tomato_rt.c'
-    if name != '':
-        os.write_text(r.shared + '/' + name + '.tmp', got + '\n')
-        os.rename(r.shared + '/' + name + '.tmp', r.shared + '/' + name + '.path')
+    os.write_text(r.shared + '/' + name + '.tmp', got + '\n')
+    os.rename(r.shared + '/' + name + '.tmp', r.shared + '/' + name + '.path')
 
 async def prepare(r: Run):
-    a = start make_object(r, 'rt_o', 'o', ['-O1', '-pthread', '-w'], True)           # allow: unstable
-    b = start make_object(r, 'rt_asan', 'o', ['-O1', '-pthread', '-w', '-g', '-fsanitize=address'], False)           # allow: unstable
-    c = start make_object(r, '', 'bc', ['-O2', '-flto', '-DTOMATO_RELEASE', '-pthread'], False)           # allow: unstable
+    a = start make_object(r, 'rt_o', ['-O1', '-pthread', '-w'], True)           # allow: unstable
+    b = start make_object(r, 'rt_asan', ['-O1', '-pthread', '-w', '-g', '-fsanitize=address'], False)           # allow: unstable
     await a
     await b
-    await c
 
 # ---- running a test ------------------------------------------------------------------------------------------------------------
 

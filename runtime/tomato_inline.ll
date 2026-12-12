@@ -50,6 +50,35 @@ done:
   ret void
 }
 
+; Match tomato_retain in tomato_rt.c. The caller holds a live reference.
+; Promotion skips immortals and freezes the type word before publication.
+; Check F_SHARED (bit 34 of the second word) before touching the count.
+; The last release and its acquire fence stay in the runtime.
+define internal void @tomato_worker_retain(ptr %p) alwaysinline {
+entry:
+  %null = icmp eq ptr %p, null
+  br i1 %null, label %done, label %header
+header:
+  %typeptr = getelementptr i64, ptr %p, i64 1
+  %type = load i64, ptr %typeptr
+  %flag = and i64 %type, 17179869184
+  %shared = icmp ne i64 %flag, 0
+  br i1 %shared, label %atomic, label %local
+atomic:
+  %old = atomicrmw add ptr %p, i64 1 monotonic, align 8
+  br label %done
+local:
+  %rc = load i64, ptr %p
+  %live = icmp sgt i64 %rc, 0
+  br i1 %live, label %bump, label %done
+bump:
+  %rc1 = add i64 %rc, 1
+  store i64 %rc1, ptr %p
+  br label %done
+done:
+  ret void
+}
+
 define internal i64 @tomato_inl_int_dup(i64 %x) alwaysinline {
 entry:
   %t = and i64 %x, 1

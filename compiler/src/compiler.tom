@@ -14,6 +14,7 @@ from modnames import std_modules
 from unstable import unstable_rows
 from deprecated import deprecated_rows
 from utf8 import encode
+from source_reads import SourceReads, read_source
 
 class NeedsEarlyCopy(Error):
     # a copy of a generic class is first made after code that loops over every class that fits an Iterable or Sized type was
@@ -1589,6 +1590,7 @@ class Mod:
     threaded: bool = False        # generated native worker ABI; single-thread targets use ordinary globals
     errors: list[str] = []        # the messages of std/errors.txt: the code of a message is its line number (release mode)
     embedded: dict[str, str] = {}   # the files of std/ held in the program that compiles (the `tomato` program): when not empty, std is read from it
+    reads: SourceReads | None = None
     strings: list[str] = []       # the text constants, in the order they are numbered
     string_index: dict[str, int] = {}
     byte_consts: list[str] = []   # the bytes constants (b'...'), as hex digits, in the order they are numbered
@@ -1684,20 +1686,21 @@ class Mod:
 
     # Immutable values whose entire reachable graph can be published by the owning island.
     # A function type alone does not establish anything about the closure's captures.
-    def sendable_value(self, t: str) -> bool:
+    # Frozen-field validation can ask for the subclass that blocked a shared type.
+    def sendable_value(self, t: str, blocked_by: list[str] | None = None) -> bool:
         if is_optional(t):
-            return self.sendable_value(strip_optional(t))
+            return self.sendable_value(strip_optional(t), blocked_by)
         if is_task(t):
             status = task_status(t)
-            return self.sendable_value(task_result(t)) and (status == '' or self.sendable_value(status))
+            return self.sendable_value(task_result(t), blocked_by) and (status == '' or self.sendable_value(status, blocked_by))
         if is_union(t) or is_mtuple(t):
             parts = union_members(t) if is_union(t) else mtuple_items(t)
             for part in parts:
-                if not self.sendable_value(part):
+                if not self.sendable_value(part, blocked_by):
                     return False
             return True
         if t.startswith('tuple['):
-            return self.sendable_value(elem_of(t))
+            return self.sendable_value(elem_of(t), blocked_by)
         if is_class(t):
             queue = t.startswith('@asyncio.Queue[') and self.native_queue_layout(t[1:])
             sync = (queue or t in ['@asyncio.Event', '@asyncio.Semaphore', '@asyncio.Lock']) and 'asyncio' in self.std_used
@@ -1707,12 +1710,14 @@ class Mod:
                     return False
                 if t == '@asyncio.Lock' and not self.native_lock_layout():
                     return False
-                if queue and not self.sendable_value(self.class_args(self.find_class(t[1:], 0))[0]):
+                if queue and not self.sendable_value(self.class_args(self.find_class(t[1:], 0))[0], blocked_by):
                     return False
                 # A value typed as a shared std class can be a subclass with mutable
                 # fields. Generic subclasses can be instantiated later in this build.
                 for cls in self.classes:
                     if cls.parent == t[1:]:
+                        if blocked_by is not None:
+                            blocked_by.append(shown('@' + cls.name))
                         return False
                 for key, node in self.generics.items():
                     if node.kind == 'ClassDef' and node.fields[1].tag == 's':
@@ -1721,6 +1726,8 @@ class Mod:
                         parent = self.class_key(node.fields[1].text, node.line)
                         self.cur = saved
                         if parent == t[1:]:
+                            if blocked_by is not None:
+                                blocked_by.append(shown('@' + key))
                             return False
                 return True
             # Every concrete declaration is checked after layout resolution. Trusting the
@@ -2653,7 +2660,7 @@ class Mod:
         c.display = shown('@' + key)
         c.module = self.generic_mods[gkey]
         c.node = node
-        c.frozen = node.frozen
+        c.frozen = node.frozen_line != 0
         c.line = node.line
         c.generic = gkey
         c.populated = False
@@ -3351,11 +3358,17 @@ class Gen:
         return reg
 
     # ---- reference counting
+    def uncounted(self, reg: str) -> bool:
+        # Literal objects and static function values have a permanent count of -1. Only skip direct
+        # references to these globals, never a load or a computed object of the same type.
+        return reg == 'null' or reg.startswith('@.str.') or reg.startswith('@.bytes.') or reg.startswith('@tomato.fv.')
+
     def retain(self, e: Ex):
         # e was just read from a place that keeps its value (a field, a list item): take a reference of our own. A big int cannot
         # be shared, so e becomes a copy that we own.
         if is_rc(e.ty):
-            self.emit(f'call void @tomato_retain(ptr {e.reg})')
+            if not self.uncounted(e.reg):
+                self.emit(f'call void @tomato_retain(ptr {e.reg})')
         elif e.ty == 'float':
             e.reg = self.bf_dup(e.reg)
             e.fresh = True
@@ -3378,12 +3391,12 @@ class Gen:
     def owns_some(self, e: Ex) -> bool:
         # does release(e) free anything?
         if is_rc(e.ty):
-            return not e.reg.startswith('%bl.')
+            return not e.reg.startswith('%bl.') and not self.uncounted(e.reg)
         return (e.ty == 'float' or e.ty == 'int') and e.fresh and not e.small and not small_text(e.reg)
 
     def release(self, e: Ex):
         # a borrowed read of a local (see expr_b) holds no reference of its own, so there is nothing to release
-        if is_rc(e.ty) and not e.reg.startswith('%bl.'):
+        if is_rc(e.ty) and not e.reg.startswith('%bl.') and not self.uncounted(e.reg):
             self.emit(f'call void @{self.release_fn(e.ty)}(ptr {e.reg})')
         elif e.ty == 'float' and e.fresh and not e.small and not small_text(e.reg):
             self.bf_free(e.reg)
@@ -16678,12 +16691,16 @@ def resolve_class(mod: Mod, c: ClassInfo):
 # in a frozen Link holding Queue[Link]. Check after resolving the whole group.
 def check_frozen_fields(mod: Mod):
     saved = mod.cur
+    blocked_by: list[str] = []
     for c in mod.classes:
         if c.frozen:
             mod.cur = c.module
             for field in c.fields:
-                if not field.is_const or not mod.sendable_value(field.ty):
-                    raise CompileError(f"field '{field.name}' of frozen class '{c.display}' must be const and have a sendable type", c.line)
+                if not field.is_const or not mod.sendable_value(field.ty, blocked_by):
+                    message = f"field '{field.name}' of frozen class '{c.display}' must be const and have a sendable type"
+                    if len(blocked_by) > 0:
+                        message += f"\nthe subclass '{blocked_by[0]}' prevents a shared type in this field from being treated as sendable"
+                    raise CompileError(message, c.line)
     mod.cur = saved
 
 # The built-ins are the files of std/builtin/ named here, read in this order as the one module `builtin`, whose
@@ -16711,10 +16728,7 @@ def std_text(mod: Mod, std: str, rel: str) -> str:
         if key in mod.embedded:
             return mod.embedded[key]
         raise IOError(f'cannot read {key}: it is not in the standard library held in the program', 'E505')
-    g = open(std + rel)
-    text = g.read()
-    g.close()
-    return text
+    return read_source(std + rel, mod.reads)
 
 # The Tomato text of the module `embedded_std` that the `tomato` program imports (compiler/src/driver.tom): `files()` gives the text of every
 # file of std/ and of runtime/ as the compiler reads it, so the program carries them. It exists only while a program is compiled, written here from the std folder
@@ -16740,9 +16754,7 @@ def embedded_source(mod: Mod, std: str) -> str:
         if len(mod.embedded) > 0:                 # compiled by a program that holds std itself (`tomato build` of the compiler from an install)
             text = mod.embedded[keys[i]]
         else:
-            h = open(paths[i])
-            text = h.read()
-            h.close()
+            text = read_source(paths[i], mod.reads)
         data = text.encode()
         piece: list[str] = []
         for b in data:
@@ -16841,6 +16853,8 @@ def unstable_walk(mod: Mod, module: str, v: Val, keys: list[str], found: list[Un
             found.append(unstable_use(module, n.line, 'start', 'start'))
         if n.kind == 'FuncDef' and n.fields[6].tag == 's' and ('@' + n.fields[6].text) in keys:       # U5: a method marker
             found.append(unstable_use(module, marker_line(mod, module, n.line, n.fields[6].text), '@' + n.fields[6].text, '@' + n.fields[6].text))
+        if n.frozen_line != 0 and '@frozen' in keys:
+            found.append(unstable_use(module, n.frozen_line, '@frozen', '@frozen'))
         if (n.kind == 'Name' or n.kind == 'TypeRef') and not n.core and '.' in n.fields[0].text:
             b = mod.binding(module, n.fields[0].text)
             if b is not None and b.key in keys:
@@ -16922,18 +16936,14 @@ def read_module(mod: Mod, dir: str, std: str, name: str, line: int) -> str:
     # (mod.seed_files), else one from the standard library
     text = ''
     try:
-        f = open(f'{dir}{name}.tom')
-        text = f.read()
-        f.close()
+        text = read_source(f'{dir}{name}.tom', mod.reads)
         warn_shadow(mod, name, f'{name}.tom', line)
         if dir == mod.src_dir:                  # (a file next to a program elsewhere shadows a seed's module on purpose; one in src/ is ambiguous)
             shadows_seed(mod, name, f'{dir}{name}.tom', line)
     catch IOError:
         if mod.src_dir != '':
             try:
-                h = open(f'{mod.src_dir}{name}.tom')
-                text = h.read()
-                h.close()
+                text = read_source(f'{mod.src_dir}{name}.tom', mod.reads)
                 if name == 'main':
                     raise CompileError("cannot import 'main': it is the name the program itself has\nput the shared code in a module with another name, such as src/app.tom, and import that", line)
                 shadows_seed(mod, name, f'{mod.src_dir}{name}.tom', line)
@@ -16946,9 +16956,7 @@ def read_module(mod: Mod, dir: str, std: str, name: str, line: int) -> str:
             if name in std_modules():
                 raise CompileError(f"the module '{name}' is in the seed {mod.seed_labels[name]} and in the standard library, so the import is ambiguous\nthe standard library gained a module of the seed's name: ask the seed's author to rename it, or put your own {name}.tom next to the program", line)
             try:
-                h = open(mod.seed_files[name])
-                text = h.read()
-                h.close()
+                text = read_source(mod.seed_files[name], mod.reads)
                 mod.seed_used.append(name)
             catch IOError:
                 raise CompileError(f"cannot read the file {mod.seed_files[name]} of the seed {mod.seed_labels[name]}\nrun: tomato seed install, or check the seed's folder", line)
@@ -17388,7 +17396,7 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
     warn_deprecated(mod, items, imports)
     plain: list[TopItem] = []
     for top in items:
-        if top.node.frozen:
+        if top.node.frozen_line != 0:
             mod.has_frozen = True
         if is_generic_item(top.node):
             gk = mod.key_for(top.module, top.node.fields[0].text)
@@ -17413,7 +17421,7 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
             c.display = item.fields[0].text
             c.module = top.module
             c.node = item
-            c.frozen = item.frozen
+            c.frozen = item.frozen_line != 0
             c.line = item.line
             mod.classes.append(c)
     # parents, interfaces and `implements` lines, resolved in the module that wrote them
@@ -17599,7 +17607,7 @@ def located(mod: Mod, message: str, line: int, col: int, module: str, end: int =
         return format_error(message, line, col, mod.sources[module], where, error_label(mod, message), end, region)
     return format_error(message, 0, 0, '', '', error_label(mod, message))
 
-export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: str = 'debug', path: str = '', seeds: list[str] = [], src_dir: str = '', all_entries: bool = False, embedded: dict[str, str] = {}, threaded: bool = False, auto_workers: bool = False, explain_islands: bool = False) -> str:
+export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: str = 'debug', path: str = '', seeds: list[str] = [], src_dir: str = '', all_entries: bool = False, embedded: dict[str, str] = {}, threaded: bool = False, auto_workers: bool = False, explain_islands: bool = False, reads: SourceReads | None = None) -> str:
     # LLVM IR for the program, or a Diagnostic whose message is the finished error text
     mod = Mod()
     result = ''
@@ -17613,6 +17621,7 @@ export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: s
         mod.main_path = path
         mod.src_dir = src_dir
         mod.embedded = embedded
+        mod.reads = reads
         mod.all_entries = all_entries
         mod.repl_session = src.endswith('\n# tomato-repl-session\n')
         if mod.repl_session:

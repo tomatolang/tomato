@@ -3,7 +3,7 @@
 from contract import Case
 
 def markers(c: Case):
-    src = '@frozen\nclass Label:\n    const tag: str = "ok"\n@main\ndef main(word: str):\n    print(word)\n'
+    src = '@frozen  # allow: unstable\nclass Label:\n    const tag: str = "ok"\n@main\ndef main(word: str):\n    print(word)\n'
     c.write('arg.tom', src)
     c.run_check('a class marker leaves frozen available as an input', '0', 'frozen', '', ['run', 'arg.tom', 'frozen'])
     c.run_check('the explicit separator also passes frozen', '0', 'frozen', '', ['run', 'arg.tom', '--', 'frozen'])
@@ -68,7 +68,7 @@ def workers(c: Case):
 
 def launch_warnings(c: Case):
     header = '\n'.join([
-        '@frozen',
+        '@frozen  # allow: unstable',
         'class Stream:',
         '    const n: int = 7',
         '    @iter  # allow: unstable',
@@ -105,7 +105,7 @@ def launch_warnings(c: Case):
     c.write('iterator.tom', header + allowed_loop + loop)
     second = c.run(args)
     c.verdict(second.status == 0 and second.stderr.count(u6) == 1 and 'iterator.tom:13:' in second.stderr, 'allowing the first loop moves the warning to the second loop', second.stderr)
-    c.write('iterator.tom', header.replace('  # allow: unstable', '') + allowed_loop)
+    c.write('iterator.tom', header.replace('@iter  # allow: unstable', '@iter') + allowed_loop)
     marker = c.run(args)
     c.verdict(marker.status == 0 and '(U5,' in marker.stderr and u6 not in marker.stderr, 'allowing the loop leaves the marker warning visible', marker.stderr)
     c.write('iterator.tom', header + start_line.replace('statuses()', 'statuses()  # allow: unstable') + consume)

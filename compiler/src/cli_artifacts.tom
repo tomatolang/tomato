@@ -1,0 +1,106 @@
+# Private, disposable build artifacts. Each entry is a checksum and its payload in one atomically replaced file.
+# Consumers validate a private copy, so a concurrent build, eviction or cache clear cannot change what they use.
+import os
+import time
+from ospath import getsize, isfile, islink, dirname, basename
+from cli_sys import cache_dir, touch, sha256_file
+
+const MAX_ENTRY = 64 * 1024 * 1024
+const MAX_TOTAL = 512 * 1024 * 1024
+const MAX_FILES = 128
+
+export def artifact_folder() -> str:
+    off = os.getenv('TOMATO_CACHE')
+    return '' if off is not None and off == 'off' else cache_dir() + '/build-v1'
+
+# A length prefix keeps arbitrary paths, source texts, and arguments distinct in a key.
+export def frame(fields: list[str]) -> str:
+    return ''.join([str(len(field)) + ':' + field for field in fields])
+
+export def digest_text(path: str, text: str) -> str:
+    try:
+        os.write_text(path, text)
+        return sha256_file(path)
+    catch IOError:
+        return ''
+
+def drop(path: str):
+    try:
+        os.remove(path)
+    catch IOError:
+        pass
+
+export def artifact_get(path: str, output: str) -> bool:
+    if path == '':
+        return False
+    try:
+        label = (basename(path) + '\n').encode()
+        header = len(label) + 65
+        if not isfile(path) or islink(path) or getsize(path) > MAX_ENTRY + header:
+            return False
+        data = os.read_bytes(path)
+        if len(data) <= header or len(data) > MAX_ENTRY + header or data[:len(label)] != label or data[header - 1:header] != b'\n':
+            return False
+        os.write_bytes(output, data[header:])
+        got = sha256_file(output)
+        if got == '' or got.encode() != data[len(label):header - 1]:
+            drop(output)
+            return False
+        touch(path)
+        return True
+    catch IOError:
+        return False
+
+export def artifact_put(path: str, payload: str) -> bool:
+    if path == '':
+        return False
+    part = ''
+    try:
+        if getsize(payload) > MAX_ENTRY:
+            return False
+        digest = sha256_file(payload)
+        if digest == '':
+            return False
+        folder = dirname(path)
+        os.makedirs(folder, True)
+        part = os.mkstemp('.tmp-build-', dir=folder)      # allow: unstable
+        os.write_bytes(part, (basename(path) + '\n' + digest + '\n').encode() + os.read_bytes(payload))
+        os.rename(part, path)
+        part = ''
+        return True
+    catch IOError:
+        return False
+    catch ValueError:
+        return False
+    finally:
+        if part != '':
+            drop(part)
+
+export def artifact_sweep(folder: str, runtime: bool = False):
+    try:
+        names = os.listdir(folder)
+    catch IOError:
+        return
+    now = time.time()
+    entries: list[tuple[float, str, int]] = []
+    for name in names:
+        path = folder + '/' + name
+        try:
+            st = os.stat(path)
+            if not st.is_file or st.is_symlink:
+                continue
+            if name.startswith('.tmp-build-') or (not runtime and name.startswith('.tmp-')):
+                if now - st.mtime > 2.0 * 86400.0:
+                    drop(path)
+            elif (runtime and name.startswith('rt-')) or (not runtime and (name.startswith('ir-') or name.startswith('obj-'))):
+                entries.append((st.mtime, path, st.size))
+        catch IOError:
+            pass
+    used = 0
+    kept = 0
+    for row in sorted(entries, key=item -> -item[0]):
+        if now - row[0] > 31.0 * 86400.0 or used + row[2] > MAX_TOTAL or kept >= MAX_FILES:
+            drop(row[1])
+        else:
+            used += row[2]
+            kept += 1

@@ -674,6 +674,73 @@ def count_lines(path: str) -> int:
             n += 1
     return n
 
+# Keep the first build and the hit live through later edits, corruption and eviction.
+async def runner_eviction(r: Run, t: Test):
+    cache = t.work + '/runner-cache'
+    source = t.work + '/tiny.c'
+    header = t.work + '/value.h'
+    os.write_text(header, '#define VALUE 1\n')
+    os.write_text(source, '#include "value.h"\nint main(void) { return VALUE; }\n')
+    flags = ['-O1']
+    cold = t.work + '/cold'
+    warm = t.work + '/warm'
+    host.make_dir(cold)
+    host.make_dir(warm)
+    built = await host.rtcache_object(cache, cold, source, flags)
+    entries = cache_files(cache)
+    # A forwarding driver (including a platform shim) is intentionally uncached.
+    # Require evidence of a different frontend before allowing an empty cache.
+    if len(entries) == 0:
+        driver = host.which('clang')
+        probe = sys.run(['clang'] + flags + ['-###', '-c', source, '-o', '/dev/null'])
+        for line in (probe.stdout + probe.stderr).split('\n'):
+            frontend, sep, _tail = line.strip().partition('" "-cc1"')
+            if driver is None or sep == '' or not frontend.startswith('"'):
+                continue
+            if os.realpath(driver) != os.realpath(frontend[1:]):  # allow: unstable
+                os.write_text(header, '#define VALUE 2\n')
+                second = await host.rtcache_object(cache, warm, source, flags)
+                t.check('runner cache: bypass a forwarding driver', '0', str(len(cache_files(cache))))
+                await check_runner_link(r, t, 'uncached first build', built, 1)
+                await check_runner_link(r, t, 'uncached header edit', second, 2)
+                return
+    t.check('runner cache: the first build publishes one object', '1', str(len(entries)))
+    if len(entries) != 1:
+        return
+    ino = inodes(entries)
+    hit = await host.rtcache_object(cache, warm, source, flags)
+    t.check('runner cache: a hit leaves the entry in place', ino, inodes(cache_files(cache)))
+    original = os.read_bytes(entries[0])
+    os.write_text(header, '#define VALUE 2\n')
+    changed = await host.rtcache_object(cache, warm, source, flags)
+    added = [f for f in cache_files(cache) if f != entries[0]]
+    t.check('runner cache: a header edit creates a new key', '1', str(len(added)))
+    if len(added) != 1:
+        return
+    current = os.read_bytes(added[0])
+    os.write_bytes(added[0], original)
+    swapped = await host.rtcache_object(cache, warm, source, flags)
+    t.check('runner cache: a valid entry for another key is rebuilt', 'yes', 'yes' if os.read_bytes(added[0]) == current else 'no')
+    os.write_bytes(added[0], current[:-3] + b'bad')
+    repaired = await host.rtcache_object(cache, warm, source, flags)
+    t.check('runner cache: a damaged payload is rebuilt', 'yes', 'yes' if os.read_bytes(added[0]) == current else 'no')
+    os.write_text(source, 'int main(void) { return 3; }\n')
+    edited = await host.rtcache_object(cache, warm, source, flags)
+    off = await host.rtcache_object('', warm, source, flags)
+    t.check('runner cache: source edit and disabled reuse', '3', str(len(cache_files(cache))))
+    host.rmtree(cache)
+    for label, obj, expected in [('first build', built, 1), ('hit', hit, 1), ('header edit', changed, 2), ('wrong key', swapped, 2), ('damaged', repaired, 2), ('source edit', edited, 3), ('disabled', off, 3)]:
+        await check_runner_link(r, t, label, obj, expected)
+
+async def check_runner_link(r: Run, t: Test, label: str, obj: str, expected: int):
+    link = await host.run(['clang', obj, '-o', t.work + '/tiny'], r.root, None, r.cpu_of(t))
+    name = 'runner cache: ' + label + ' links with a private object'
+    if link.status == 0:
+        result = await host.run([t.work + '/tiny'], r.root, None, r.cpu_of(t))
+        t.check(name, str(expected), str(result.status))
+    else:
+        t.bad(name, link.stderr)
+
 # the compiled runtime is kept in the cache folder: a hit, a miss for every change of key, concurrent runs, no cache. They use a copy of the
 # command that the compiler built above completes (the same layout as dev/bench.tom makes), not the installed one: the test is about the
 # cache, and need not wait for the install
@@ -739,6 +806,7 @@ async def spy_runtime_cache(r: Run, t: Test, part: str):
         _r = await run_h(r, t, tomato, ['run', w + '/echo.tom', 'a', 'b'], env)
         t.check('runtime cache: the entry the concurrent runs left is whole (a hit)', str(n0), str(count_lines(w + '/compiles')))
     elif part == '4':
+        await runner_eviction(r, t)
         _b = await run_h(r, t, tomato, ['build', w + '/echo.tom', '-o', w + '/echo_d'], env)
         # no cache: off, and a folder that cannot be made (a file is in the way); both still run, and nothing is stored
         host.rmtree(cache)
