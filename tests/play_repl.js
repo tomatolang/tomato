@@ -79,6 +79,7 @@ async function checkOutput() {
   // the bar is one line below the text that redraws in place, and joins the text when it ends
   [el, t] = mk();
   t.write("a\n"); t.draw("\r  0%"); t.draw("\r 50%"); assert.equal(shownText(el), "a\n 50%");
+  t.draw("\r 75% [00:03<00:01, 1.0it/s]");
   t.draw("\r100%\n"); t.write("b\n"); assert.equal(shownText(el), "a\n100%\nb\n");
   t.finish(); assert.equal(shownText(el), "a\n100%\nb");
   // a bar of an earlier line of the session (skip 1) is not added again; the next one is
@@ -109,13 +110,17 @@ async function checkOutput() {
   assert.match(ctx.endNote({ timed_out: true }, false), /^error\[E369\]: the program ran longer than 10 minutes and was stopped/);
   // the real toolchain: a bar draws on the terminal (one line, redrawn), output comes before the end, and what is printed is in the result as before
   ctx.__seen = [];
-  ctx.__src = "from itertools import progress_bar\n@main\ndef main():\n    for i in progress_bar(range(3), 'p', 4):\n        print(i)\n";
+  // Browser sleeps advance the scheduler's logical clock. Measure a short stretch of actual work instead.
+  ctx.__src = "from itertools import progress_bar\n@main\ndef main():\n    for i in progress_bar(range(3), 'p', 4):\n        print(i)\n        began = clock()\n        while clock() - began < 0.22:\n            pass\n";
   const res = await vm.runInContext("toolchain.build(__src, { tty: true, timeoutMs: 20000, onOutput: function (c) { c.forEach(function (x) { __seen.push(x); }); } })", ctx);
   assert.equal(res.exit, 0); assert.equal(res.stdout, "0\n1\n2\n");
+  const redraws = ctx.__seen.filter((c) => c[0] === "tty").map((c) => c[1]).join("");
+  assert.match(redraws, /\[00:00<\?, \?it\/s\]/);
+  assert.match(redraws, /\[[0-9:]+<[0-9:]+, [0-9.]+(?:it\/s|s\/it)\]/);
   [el, t] = mk();
   ctx.__seen.forEach((c) => { if (c[0] === "out") t.write(c[1]); else if (c[0] === "tty") t.draw(c[1]); });
   t.finish();
-  assert.match(shownText(el), /^0\n1\n2\np: 100%\|####\| 3\/3$/);
+  assert.match(shownText(el), /^0\n1\n2\np: 100%\|####\| 3\/3 \[[0-9:]+<00:00, [0-9.]+(?:it\/s|s\/it)\]$/);
   assert.equal(res.stderr, "");   // the bar did not write to standard error
 }
 

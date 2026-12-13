@@ -1,12 +1,14 @@
-# Drives the real `tomato repl` on a pseudo-terminal: a progress bar in the session draws on the terminal (the session's own standard
-# error is captured by the repl), the loop's output is shown, and nothing says that /dev/stderr could not be opened.
+# Drives the real `tomato repl` on a pseudo-terminal. Active rows move below printed text, including a partial line, and
+# clear from the output cursor after a resize. Sleeps give the parent time to read each event in a separate batch.
 # Usage: expect tests/repl_progress.exp   (needs `tomato` on PATH; the last line printed is `ok` or `FAIL: ...`)
 set timeout 180
 log_user 0
 set env(TERM) dumb
+set env(TOMATO_CLOCK) real
 set env(TOMATO_REPL_EDIT) /nonexistent
 catch {unset env(TOMATO_PROGRESS_TTY)}
 spawn tomato repl
+stty rows 24 columns 80 < $spawn_out(slave,name)
 proc fail {msg} { puts "FAIL: $msg"; exit 1 }
 proc want {re what} {
   global expect_out
@@ -20,14 +22,58 @@ proc want {re what} {
 want {>>> } "the first prompt"
 send "from itertools import progress_bar\r"
 want {>>> } "the import"
-send "for i in progress_bar(range(1, 5), 'p', 4):\r"
-send "    print('value', i * 10)\r\r"
-# The bar writes to the terminal directly. The REPL forwards stdout as it reads
-# the pipe, so the last value can arrive on either side of the final redraw.
+send "a = progress_bar(range(4), 'a', 4)\r"
+want {>>> } "the first bar"
+send "b = progress_bar(range(4), 'b', 4)\r"
+want {>>> } "the second bar"
+send "for i in range(4):\r"
+send "    a.update()\r    b.update()\r    await sleep(0.22)\r    print('value', i * 10)\r    await sleep(0.12)\r\r"
 set cell [want {>>> } "the next prompt"]
-if {[string first "\rp: 100%|####| 4/4" $cell] < 0} { fail "missing the finished bar on the terminal" }
-if {[string first "value 40\r\n" $cell] < 0} { fail "missing the last printed value" }
+set erase "\r\033\[J"
+set twoRows "\033D\033\[1A\0337\r"
+set warmup {[00:00<?, ?it/s]}
+if {[string first "${erase}value 0\r\n${twoRows}a:  25%|#---| 1/4 $warmup\r\nb:  25%|#---| 1/4 $warmup\0338" $cell] < 0} {
+  fail "printed text must clear both live rows and redraw them below the output"
+}
+if {![regexp {b:  50%\|##--\| 2/4 \[[0-9:]+<[0-9:]+, [0-9.]+(it/s|s/it)\]} $cell]} { fail "missing elapsed time, estimate or rate after sustained progress" }
+if {[regexp {a:  25%\|#---\| 1/4 \[[0-9:]+<[0-9]} $cell]} { fail "an estimate appeared after only one sample" }
+if {[string first "${erase}>>> " $cell] < 0} { fail "live rows must be cleared before the next prompt" }
 if {[string first "could not open" $cell] >= 0} { fail "the bar could not write" }
+send "class SlowItems:\r    @len\r    def size(self) -> int:\r        return 2\r    @iter\r    def each(self) -> int:\r        for i in range(1, 3):\r            began = clock()\r            while clock() - began < 1.25:\r                pass\r            yield i\r\r"
+want {>>> } "the iterable that spends time producing each item"
+send "done = progress_bar(SlowItems(), 'done', 4)\r"
+want {>>> } "the bar to close and reuse"
+send "done.close()\r"
+want {>>> } "the prompt after closing the unused bar"
+send "for i in done:\r    print('final', i)\r\r"
+set cell [want {>>> } "the prompt after a completed iteration"]
+if {![regexp {final 2\r\n.*done: 100%\|####\| 2/2 \[(?:[0-9]+:)?([0-9]+):([0-9]+)<00:00, [0-9.]+(it/s|s/it)\]\r\n>>> } $cell -> minutes seconds] ||
+    ($minutes eq "00" && [scan $seconds %d] < 2)} {
+  fail "finished bar must follow the last value and count time spent producing the first item"
+}
+send "import sys\r"
+want {>>> } "the sys import"
+send "pending = progress_bar(range(4), 'waiting', 8)\r"
+want {>>> } "the partial-output bar"
+set working "Fetching and verifying every package in the lockfile, please wait… 世界: "
+stty rows 24 columns 55 < $spawn_out(slave,name)
+send "for i in range(1):\r    sys.write_stdout('$working')\r    sys.flush()\r    for j in range(3):\r        pending.update()\r        await sleep(0.4)\r    print('done')\r\r"
+set partial [want {waiting:[^\r\n]*\[[0-9:]+<[0-9:]+} "live timings below the partial line"]
+if {[string first $working $partial] < 0 || [string first "\0337\033\[1B\rwaiting: " $partial] < 0} {
+  fail "the wrapped partial output must stay above the live rows"
+}
+set cell [want {>>> } "the prompt after partial output"]
+if {[string first "\0338\033\[1Adone\r\n" $cell] < 0} { fail "the cursor must return to the partial output before continuing it" }
+stty rows 24 columns 100 < $spawn_out(slave,name)
+send "wide = progress_bar(range(5), 'Downloading', 30)\r"
+want {>>> } "the resize bar"
+send "for i in range(3):\r    wide.update()\r    await sleep(0.6)\r    print('processed', i)\r\r"
+want {Downloading:  20%[^\r\n]*1/5} "a wide bar before narrowing"
+stty rows 24 columns 20 < $spawn_out(slave,name)
+set cell [want {>>> } "the prompt after narrowing"]
+if {[string first "${erase}processed 0\r\n" $cell] < 0 || ![regexp {Downloading:  [24]0%\|[#-]?\0338} $cell]} {
+  fail "narrowing must clear the old rows from the output cursor and clip the current row"
+}
 send "exit()\r"
 expect {
   -re {could not open} { fail "the bar could not write" }

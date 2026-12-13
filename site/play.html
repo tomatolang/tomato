@@ -104,7 +104,10 @@ Term.prototype.feed = function (isBar, text) {
   var self = this;
   text.split(/(\r\n|\r|\n)/).forEach(function (piece) {
     if (piece === "") return;
-    if (piece === "\r") { if (isBar) self.barCol = 0; else self.col = 0; }
+    if (piece === "\r") {
+      if (isBar) { self.barLine = ""; self.barCol = 0; }
+      else self.col = 0;
+    }
     else if (piece === "\n" || piece === "\r\n") { if (isBar) self.endBar(); else { self.text += self.line + "\n"; self.line = ""; self.col = 0; } }
     else self.overwrite(isBar, piece);
   });

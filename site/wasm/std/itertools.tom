@@ -1,5 +1,5 @@
 # Loop helpers, written in Tomato: `progress_bar`, `permutations`, `combinations`, `product`, `chain`, `pairwise`, `batched`, `repeat`, ...
-# The progress bar shows a count and a percentage but no speed or time left (the built-in `clock()` would give one).
+# Live progress shows elapsed time, estimated time remaining and rate.
 #
 #     for x in progress_bar(items, 'copying'):     # items: any iterable with a length (list, range, text, a class)
 #         ...
@@ -12,13 +12,12 @@
 #         bar.update()
 #     bar.close()
 #
-# update() draws the bar on standard error (so it does not mix with what the program prints); render() returns the
-# same line as text, which is what the tests check. An empty list (a variable with a type) gives a total of 0, which shows only the count.
+# update() draws the bar on standard error. render() returns the count and bar as plain text without timing.
+# An empty list (a variable with a type) gives a total of 0, which shows only the count.
 # When standard error is a terminal the bar is one line that is redrawn in place ('\r'). When it is not (a pipe, a file, closed),
 # a plain line is written at the first update and then at each new tenth of the percentage (10%, 20%, ...) and once at the end, and nothing fails if the stream is closed.
-# The repl runs your code with standard error captured, so it sets TOMATO_PROGRESS_TTY=1 and the bar then draws on the
-# controlling terminal (/dev/tty) when there is one; the website's page does the same and shows what is drawn there as one line that
-# redraws in place. The repl runs the lines of the session again for each new piece: their bars are not drawn again.
+# In the native interactive REPL the bar follows printed output on the same stream so the REPL can put live bars below the text.
+# The website has its own terminal stream. The REPL does not draw bars again while replaying earlier lines.
 # Looping over the bar itself (its @iter method) draws as it goes and ends the line when the loop is done. `for x in progress_bar(...):`
 # written like that closes the bar however the loop is left (break, return or an error), so the line is never left open; a bar kept
 # in a variable and looped over is closed by the loop only when it ends, so call bar.close() after a break.
@@ -30,7 +29,22 @@
 !tomato_tty_write(fd: int, text: str) -> int
 !tomato_env_has(name: str) -> int
 !tomato_repl_live() -> int
+!tomato_repl_progress() -> int
+!tomato_progress_id() -> int
 !tomato_write_fd(fd: int, text: str) -> int
+!tomato_flush_std() -> int
+import terminal
+
+def _progress_time(seconds: int) -> str:
+    hours = seconds // 3600
+    if hours > 999:
+        return '>999h'
+    minutes = seconds % 3600 // 60
+    rest = seconds % 60
+    clock_text = f'{minutes:02d}:{rest:02d}'
+    if hours > 0:
+        return f'{hours:02d}:' + clock_text
+    return clock_text
 
 export class progress_bar[T]:
     items: Iterable[T] & Sized
@@ -44,6 +58,11 @@ export class progress_bar[T]:
     private last_line: str = ''    # the last plain line written
     private last_pct: int = -1
     private ended: bool = False    # close() has run (and nothing was drawn since): a second close() does nothing
+    private repl_id: int = 0
+    private started: float = -1.0  # elapsed time includes the first iteration, before the first rate sample
+    private began: float = -1.0
+    private began_count: int = 0
+    private last_draw: float = -1.0
 
     @init
     def make(self, items: Iterable[T] & Sized, label: str = '', width: int = 30):
@@ -55,21 +74,28 @@ export class progress_bar[T]:
         self.width = width
 
     def render(self) -> str:
+        return self._render_width(self.width)
+
+    def _render_width(self, width: int) -> str:
         prefix = f'{self.label}: ' if self.label != '' else ''
         if self.total == 0:
             return f'{prefix}{self.count}it'
+        if width == 0:
+            return f'{prefix}{self.count}/{self.total}'
         shown = max(0, min(self.count, self.total))     # (a count that went below 0 with update(-n) shows as 0%)
-        filled = shown * self.width // self.total
+        filled = shown * width // self.total
         pct = str(shown * 100 // self.total)
         pct = ' ' * (3 - len(pct)) + pct          # right-aligned in three places
-        bar = '#' * filled + '-' * (self.width - filled)
+        bar = '#' * filled + '-' * (width - filled)
         return f'{prefix}{pct}%|{bar}| {self.count}/{self.total}'
 
-    # Where the bar goes, decided at the first draw: standard error when it is a terminal; else, in the repl, the controlling
-    # terminal; else standard error as plain lines.
+    # Use the REPL's display stream when available, otherwise a terminal or plain standard error.
     def pick(self):
         self.tried = True
-        if !tomato_tty_is(2) == 1:
+        if !tomato_repl_progress() == 1:
+            self.repl_id = !tomato_progress_id()
+            self.live = True
+        elif !tomato_tty_is(2) == 1:
             self.live = True
         elif !tomato_env_has('TOMATO_PROGRESS_TTY') == 1:
             fd = !tomato_tty_open('/dev/tty')
@@ -83,15 +109,53 @@ export class progress_bar[T]:
         else:
             _r = !tomato_write_fd(2, text)
 
+    def _live_rows(self, now: float, line: str) -> list[str]:
+        if self.total <= 0 or self.started < 0.0:
+            return [line]
+        elapsed = max(0.0, now - self.started)
+        sample_time = now - self.began
+        steps = self.count - self.began_count
+        remaining = '00:00' if self.count >= self.total else '?'
+        rate_text = '?it/s'
+        if self.count > 0 and self.began >= 0.0 and steps > 0 and sample_time >= 0.2:
+            rate = float(steps) / sample_time
+            rate_text = f'{rate:.1f}it/s' if rate >= 1.0 else f'{1.0 / rate:.1f}s/it'
+            if self.count < self.total:
+                seconds = float(self.total - self.count) / rate
+                remaining = '>999h' if seconds >= 3600000.0 else _progress_time(max(1, int(seconds + 0.5)))
+        times = f' [{_progress_time(int(elapsed))}<{remaining}'
+        stats = f'{times}, {rate_text}]'
+        short = self._render_width(8) if self.width > 8 else line
+        count = self._render_width(0)
+        # Shrink the gauge before dropping the rate or the times. Keep the description on every row.
+        return [line + stats, short + stats, count + stats, short + times + ']', count + times + ']', line]
+
     def show(self, end: str):
-        if not self.tried:
-            if !tomato_env_has('TOMATO_PROGRESS_TTY') == 1 and !tomato_repl_live() == 0:
-                return                  # a line the repl runs again: its bar was drawn when it first ran
-            self.pick()
-        line = self.render()
-        if self.live:
-            self.emit(f'\r{line}{end}')
+        if (!tomato_repl_progress() == 1 or !tomato_env_has('TOMATO_PROGRESS_TTY') == 1) and !tomato_repl_live() == 0:
             return
+        if not self.tried:
+            self.pick()
+        if self.live:
+            now = clock()
+            if end == '' and self.last_draw >= 0.0 and now - self.last_draw < 0.10:
+                return
+            self.last_draw = now
+            line = self.render()
+            rows = self._live_rows(now, line)
+            rows = [row.replace('\0', '').replace('\r', ' ').replace('\n', ' ').replace('\t', ' ') for row in rows]
+            if self.repl_id != 0:
+                kind = 'draw' if end == '' else 'finish'
+                _n = !tomato_write_fd(1, f'\0tomato-repl-progress:{kind}\t{self.repl_id}\t' + '\t'.join(rows) + '\0')
+                _f = !tomato_flush_std()
+            else:
+                fd = self.tty if self.tty >= 0 else 2
+                _, cols = terminal.Terminal(fd).size()
+                line = _progress_row(rows, cols)
+                # The browser's terminal handles its own redraw.
+                clear = terminal.clear_line() if !tomato_tty_is(fd) == 1 else ''
+                self.emit(f'\r{clear}{line}{end}')
+            return
+        line = self.render()
         pct = max(0, min(self.count, self.total)) * 100 // self.total if self.total > 0 else -1
         if end == '\n':
             if line != self.last_line:
@@ -103,24 +167,52 @@ export class progress_bar[T]:
 
     def update(self, n: int = 1):
         self.count += n
+        if self.started < 0.0:
+            self.started = clock()
+        # Measure between updates, so time before work began is not part of the rate.
+        if self.began < 0.0 or n < 0:
+            self.began = clock()
+            self.began_count = self.count
+            self.last_draw = -1.0
         self.ended = False
         self.show('')
 
     def close(self):
         if self.ended:
+            self.started = -1.0
             return
         self.ended = True
         self.show('\n')
+        self.started = -1.0
+        self.began = -1.0
         if self.tty >= 0:
             _r = !tomato_tty_close(self.tty)
             self.tty = -1
+            self.tried = False
 
     @iter
     def each(self) -> T:
+        if self.started < 0.0:
+            self.started = clock()
         for x in self.items:
+            self.ended = False
             yield x
             self.update()
         self.close()
+
+def _progress_row(rows: list[str], cols: int) -> str:
+    for row in rows:
+        if terminal.text_width(row) < cols:
+            return row
+    clipped = ''
+    used = 0
+    for c in rows[-1]:
+        cells = terminal.char_width(ord(c))
+        if used + cells >= cols:
+            break
+        clipped += c
+        used += cells
+    return clipped
 
 # The helpers below take lists of any item type T and return whole lists (the type is worked out from the arguments).
 # Results come in the same order as Python's itertools.

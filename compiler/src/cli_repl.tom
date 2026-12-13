@@ -124,6 +124,7 @@ class State:
     stream_checked: int = 0            # ... how much of stream_skip the run has matched
     mark_at: int = -1                  # ... where in the output what follows the mark begins, once the mark has come
     streamed: int = 0                  # ... how much of what follows the mark is written
+    progress: Progress = Progress()
     err_seen: str = ''                 # the standard error of the last run that was kept: the session writes it again with every run
     err_run: str = ''                  # the standard error of the last run
     explicit_exit: bool = False
@@ -136,6 +137,166 @@ class State:
     stmt_nums: list[int] = []          # ... and of stmt_lines
 
 # ---- output ------------------------------------------------------------------------------------------------------------------------
+
+# Progress records share the cell's stdout pipe with print, so the parent sees them in order.
+# Only the REPL writes to its display. It takes the live rows off before printing text and puts them back below it.
+const PROGRESS_RECORD = '\0tomato-repl-progress:'
+
+class Progress:
+    enabled: bool = False
+    pending: str = ''
+    active: dict[str, list[str]] = {}
+    finished: list[list[str]] = []
+    frame: list[str] = []
+    frame_height: int = 0
+    frame_cols: int = 0
+    reflowed: bool = False
+    line_start: bool = True
+    partial_col: int = 0
+    partial_cols: int = 0
+
+    def erase(self):
+        if len(self.frame) == 0:
+            return
+        height, cols = terminal.Terminal(1).size()
+        if (height < self.frame_height or cols < self.frame_cols) and not self.frame_fits(self.frame, height, cols):
+            # Reflow can move the old rows and their output cursor out of the viewport. Clear what is
+            # still reachable and pause live drawing until the current bars fit the viewport.
+            self.reflowed = True
+        if self.line_start:
+            sys.write_stdout('\r' + terminal.clear_to_end())
+        else:
+            esc = chr(27)
+            # Index can scroll when a height change has put the output cursor on the last row. A clamped
+            # cursor-down here would clear the partial line itself. Move back up after restoring its column.
+            sys.write_stdout(esc + 'D' + esc + '7' + '\r' + terminal.clear_to_end() + esc + '8' + terminal.cursor_up(1))
+        self.frame = []
+
+    def frame_fits(self, lines: list[str], height: int, cols: int) -> bool:
+        rows = 1  # keep room for the output cursor
+        for line in lines:
+            rows += 1
+            col = 0
+            for c in line:
+                cells = terminal.char_width(ord(c))
+                if col + cells > cols:
+                    rows += 1
+                    col = 0
+                col += cells
+        return rows <= height
+
+    def draw(self):
+        if len(self.active) == 0 and len(self.finished) == 0:
+            return
+        height, cols = terminal.Terminal(1).size()
+        if self.line_start:
+            for variants in self.finished:
+                sys.write_stdout(self.clip(self.row(variants, cols), cols) + '\n')
+            self.finished = []
+        # Saving and restoring a cursor can lose a pending right-margin wrap. After a resize or an
+        # explicit cursor move the partial line's column is uncertain until the next newline.
+        if not self.line_start and (self.partial_cols != cols or self.partial_col < 0 or self.partial_col == cols):
+            return
+        rows: list[str] = []
+        limit = max(0, height - 1)
+        if not self.line_start:
+            for variants in self.finished:
+                if len(rows) >= limit:
+                    break
+                rows.append(self.row(variants, cols))
+        for key in self.active:
+            if len(rows) >= limit:
+                break
+            rows.append(self.row(self.active[key], cols))
+        if self.reflowed:
+            # Use the rows that would be drawn now, including changes from bars that have finished.
+            # A frame of clipped rows could fit even while the uncut bar text still overflows.
+            if not self.frame_fits(rows, height, cols):
+                sys.flush()
+                return
+            self.reflowed = False
+        if len(rows) > 0:
+            lines = [self.clip(line, cols) for line in rows]
+            offset = 0 if self.line_start else 1
+            below = len(lines) - 1 + offset
+            # Make room before saving the cursor. A draw can scroll at the screen edge, and a later resize can wrap
+            # the live rows. Restoring the output cursor immediately lets erase clear from above those rows.
+            esc = chr(27)
+            scroll_down = (esc + 'D') * below  # index scrolls at the bottom without changing the column
+            sys.write_stdout(scroll_down + terminal.cursor_up(below) + esc + '7' + terminal.cursor_down(offset)
+                             + '\r' + '\n'.join(lines) + esc + '8')
+            self.frame = lines
+            self.frame_height = height
+            self.frame_cols = cols
+        sys.flush()
+
+    def printed(self, text: str):
+        last = text.rfind('\n')
+        self.line_start = last == len(text) - 1
+        if last >= 0:
+            self.partial_col = 0
+            self.partial_cols = 0
+        if self.line_start or self.partial_col < 0:
+            return
+        _height, cols = terminal.Terminal(1).size()
+        if self.partial_cols != 0 and self.partial_cols != cols:
+            self.partial_col = -1
+            return
+        self.partial_cols = cols
+        for c in text[last + 1:]:
+            cp = ord(c)
+            cells = terminal.char_width(cp)
+            # Combining marks, selectors, joiners, regional indicators and skin tones can change
+            # the width of a cluster. Keep the cursor untouched until the next newline in that case.
+            emoji_part = (cp >= 127462 and cp <= 127487) or (cp >= 127995 and cp <= 127999)
+            if cells <= 0 or cells > cols or emoji_part:
+                self.partial_col = -1
+                break
+            if self.partial_col + cells > cols:
+                self.partial_col = 0  # carry the whole glyph to the next row
+            self.partial_col += cells
+
+    def row(self, variants: list[str], cols: int) -> str:
+        for variant in variants:
+            if terminal.text_width(variant) < cols:
+                return variant
+        return variants[-1]
+
+    def clip(self, line: str, cols: int) -> str:
+        clipped = ''
+        used = 0
+        for c in line:
+            cells = terminal.char_width(ord(c))
+            if ord(c) < 32 or ord(c) == 127:
+                continue
+            if used + cells >= cols:
+                break
+            clipped += c
+            used += cells
+        return clipped
+
+    def record(self, fields: list[str]):
+        self.erase()
+        if fields[0] == 'finish':
+            if fields[1] in self.active:
+                self.active.remove(fields[1])
+            self.finished.append(fields[2:])
+        else:
+            self.active[fields[1]] = fields[2:]
+        self.draw()
+
+    def reset(self):
+        self.erase()
+        self.active = {}
+        if len(self.finished) > 0 and not self.line_start:
+            sys.write_stdout('\n')
+        self.line_start = True
+        self.partial_col = 0
+        self.partial_cols = 0
+        self.reflowed = False
+        self.draw()
+        self.pending = ''
+        sys.flush()
 
 def say(text: str):
     print(text)
@@ -500,6 +661,52 @@ def stream_step(st: State, out: str):
         sys.flush()
         st.streamed = have
 
+# Keep display records out of the cell's saved output, so rates and timing cannot change replay comparisons.
+def read_output(st: State, out: str, got: str, done: bool = False) -> str:
+    if not st.progress.enabled:
+        out += got
+        stream_step(st, out)
+        return out
+    data = st.progress.pending + got
+    st.progress.pending = ''
+    while data != '':
+        at = data.find(PROGRESS_RECORD)
+        if at < 0:
+            if not done:
+                # A pipe read can end partway through the marker.
+                last = data.rfind('\0')
+                if last >= 0 and PROGRESS_RECORD.startswith(data[last:]):
+                    st.progress.pending = data[last:]
+                    data = data[:last]
+            out += data
+            break
+        start = at + len(PROGRESS_RECORD)
+        end = data[start:].find('\0')
+        if end < 0:
+            out += data[:at]
+            if done:
+                out += data[at:]
+            else:
+                st.progress.pending = data[at:]
+            break
+        out += data[:at]
+        stream_step(st, out)
+        fields = data[start:start + end].split('\t')
+        if len(fields) >= 3 and (fields[0] == 'draw' or fields[0] == 'finish'):
+            if st.stream and st.mark_at >= 0 and (st.stream_bad or len(out) - st.mark_at >= len(st.stream_skip)):
+                st.progress.record(fields)
+        else:
+            out += data[at:start + end + 1]
+        data = data[start + end + 1:]
+    stream_step(st, out)
+    return out
+
+def cell_env(st: State) -> dict[str, str]:
+    env = {'TOMATO_INPUT_ASK': '1'}
+    if st.progress.enabled:
+        env['TOMATO_REPL_PROGRESS'] = '1'
+    return env
+
 def signal_cell(pid: int, name: str):
     try:
         signal.send(pid, name)        # allow: unstable
@@ -538,7 +745,7 @@ async def run_cell(st: State, answers: str) -> bool:
     host = prior if st.resume_cell else None
     fresh = host is None
     if host is None:
-        host = sys.spawn([st.tmp + '/host', st.tmp], env={'TOMATO_INPUT_ASK': '1'}, stdin=True)
+        host = sys.spawn([st.tmp + '/host', st.tmp], env=cell_env(st), stdin=True)
     proc = host
     out = ''
     errs = ''
@@ -553,9 +760,8 @@ async def run_cell(st: State, answers: str) -> bool:
             rc = read_status(status_path)
             got = proc.stdout.read_available()
             more = proc.stderr.read_available()
-            out += got
+            out = read_output(st, out, got)
             errs += more
-            stream_step(st, out)
             if rc >= 0:
                 break
             pid = read_status(pid_path)
@@ -568,7 +774,7 @@ async def run_cell(st: State, answers: str) -> bool:
                     signal_cell(pid, 'KILL')
             nap = 0.002 if got != '' or more != '' else min(nap * 1.5, 0.02)
             await sleep(nap)
-        out += proc.stdout.read_available()
+        out = read_output(st, out, proc.stdout.read_available(), True)
         errs += proc.stderr.read_available()
         if rc < 0:
             errs += 'error: the REPL runtime stopped unexpectedly\n'
@@ -577,6 +783,8 @@ async def run_cell(st: State, answers: str) -> bool:
             st.host = proc
             await close_host(prior)
     finally:
+        if st.progress.enabled:
+            st.progress.reset()
         if rc < 0:
             os.write_text(cancel_path, '')
             pid = read_status(pid_path)
@@ -584,7 +792,6 @@ async def run_cell(st: State, answers: str) -> bool:
                 signal_cell(pid, 'KILL')
         if fresh and not kept:
             await close_host(proc)
-    stream_step(st, out)
     st.out = out
     exit_mark = '\0tomato-repl-exit\0'
     st.explicit_exit = rc >= 0 and errs.endswith(exit_mark)
@@ -604,7 +811,7 @@ async def run_program(st: State, argv: list[str], answers: str) -> bool:
     sys.flush()
     started: list[sys.Process] = []
     try:
-        started.append(sys.spawn(argv, env={'TOMATO_INPUT_ASK': '1'}, stdin=True))
+        started.append(sys.spawn(argv, env=cell_env(st), stdin=True))
     catch IOError as e:
         st.out = ''
         st.errtext = e.message + '\n'
@@ -625,9 +832,8 @@ async def run_program(st: State, argv: list[str], answers: str) -> bool:
             got = proc.stdout.read_available()
             more = proc.stderr.read_available()
             if got != '' or more != '':
-                out += got
+                out = read_output(st, out, got)
                 errs += more
-                stream_step(st, out)
                 nap = 0.002
             else:
                 nap = min(nap * 1.5, 0.02)
@@ -643,12 +849,13 @@ async def run_program(st: State, argv: list[str], answers: str) -> bool:
             if st.intr and clock() - asked > 5.0:
                 proc.kill(9)                        # it kept going 5 seconds after Ctrl-C
             await sleep(nap)
-        out += proc.stdout.read_available()
+        out = read_output(st, out, proc.stdout.read_available(), True)
         errs += proc.stderr.read_available()
     finally:
+        if st.progress.enabled:
+            st.progress.reset()
         if not proc.done():
             proc.stop()
-    stream_step(st, out)
     poll(st)                                        # (a Ctrl-C that the program ended on is noted here)
     st.out = out
     exit_mark = '\0tomato-repl-exit\0'
@@ -710,6 +917,14 @@ def new_output(st: State, prev: str):
 # (`tomato repl | head`) the first write is the one the signal PIPE answers, which ends the session (141) with its folder removed; a second
 # write would end the process before that.
 def write_out(st: State, text: str):
+    if st.progress.enabled and text != '':
+        st.progress.erase()
+        st.progress.printed(text)
+    write_output(st, text)
+    if st.progress.enabled:
+        st.progress.draw()
+
+def write_output(st: State, text: str):
     n = len(text)
     if n <= 4000:
         sys.write_stdout(text)
@@ -1419,6 +1634,7 @@ async def session(s: Settings, st: State, words: list[str], home: str) -> int:
     # the session runs with standard error captured (its errors are shown by the repl), so a progress bar draws on the terminal instead
     if terminal.is_tty(2):
         os.putenv('TOMATO_PROGRESS_TTY', '1')
+        st.progress.enabled = terminal.is_tty(1)
     os.putenv('TOMATO_REPL_MARK', '1')              # (the runtime says the earlier lines of the session are running until the mark is printed: no bars drawn again)
     # red errors when standard error is a terminal (TOMATO_COLOR=always or never, and NO_COLOR, decide too); the programs the session runs write
     # plain text, which friendly and err then paint

@@ -4698,15 +4698,28 @@ void tomato_task_cancel(void *h) {
  * do not wait for a mark. The repl reads the output while the program runs, so standard output is written at each line end (it is a pipe, which a C
  * library buffers whole). */
 static int repl_replaying = 0;
+static int repl_progress = 0;
 #if !defined(TOMATO_WASM) && !defined(__wasi__)
 __attribute__((constructor)) static void repl_mark_init(void) {
     if (!getenv("TOMATO_REPL_MARK")) return;
     repl_replaying = 1;
     unsetenv("TOMATO_REPL_MARK");
+    repl_progress = getenv("TOMATO_REPL_PROGRESS") != NULL;
+    unsetenv("TOMATO_REPL_PROGRESS");
     setvbuf(stdout, NULL, _IOLBF, 0);       /* the repl shows each line as it is printed, not when the program ends */
 }
 #endif
 int64_t tomato_repl_live(void) { return !repl_replaying; }
+int64_t tomato_repl_progress(void) { return repl_progress; }
+int64_t tomato_progress_id(void) {
+#ifdef THREADED_NATIVE
+    static _Atomic int64_t next;
+    return atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) + 1;
+#else
+    static int64_t next;
+    return ++next;
+#endif
+}
 void tomato_print_strobj(void *s) {
     Str *t = s;
     fwrite(t->data, 1, (size_t)t->bytes, stdout);

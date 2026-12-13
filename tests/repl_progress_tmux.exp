@@ -1,0 +1,140 @@
+# Usage: expect tests/repl_progress_tmux.exp (needs tmux and tomato on PATH).
+# A private server lets the test inspect the rendered screen and scrollback after terminal reflow.
+set socket tomato-repl-progress-[pid]
+set env(TOMATO_CLOCK) real
+set env(TOMATO_REPL_EDIT) /nonexistent
+catch {unset env(TOMATO_PROGRESS_TTY)}
+
+proc tm {args} {
+  global socket
+  exec tmux -L $socket -f /dev/null {*}$args
+}
+proc enter {line} {
+  if {$line ne ""} { tm send-keys -l -- $line }
+  tm send-keys Enter
+}
+proc frame {pattern} {
+  for {set i 0} {$i < 600} {incr i} {
+    set screen [tm capture-pane -p]
+    if {[regexp -- $pattern $screen]} { return $screen }
+    after 50
+  }
+  error "timed out waiting for $pattern\n$screen"
+}
+proc cell {args} {
+  foreach line $args { enter $line }
+  enter ""
+}
+
+set failed [catch {
+  tm new-session -d -x 100 -y 13 {exec tomato repl}
+  frame {>>>\s*$}
+  enter {from itertools import progress_bar}
+  frame {progress_bar\n>>>\s*$}
+  enter {import sys}
+  frame {import sys\n>>>\s*$}
+  enter {print('before progress')}
+  frame {\nbefore progress\n>>>\s*$}
+  foreach name {Alpha Beta Gamma Delta} {
+    set var [string tolower $name]
+    enter "$var = progress_bar(range(9), 'Downloading $name', 40)"
+    frame [format {Downloading %s.*\n>>>\s*$} $name]
+  }
+  enter {finished = progress_bar(range(0), 'Finished', 4)}
+  frame {Finished.*\n>>>\s*$}
+  cell {for i in range(4):} {    alpha.update()} {    beta.update()} {    gamma.update()} \
+       {    delta.update()} {    print('processed', i)} {    if i == 3:} {        finished.close()} {    await sleep(1.5)}
+  frame {processed 0\nDownloading Alpha:.*Downloading Delta:}
+  tm resize-window -x 20 -y 13
+  frame {processed 1\n}
+  tm resize-window -x 88 -y 24
+  frame {processed 2\nDownloading Alpha:[^\n]*\[[0-9:]+<[0-9:]+, [0-9.]+(it/s|s/it)\].*Downloading Delta:}
+  frame {processed 3\nFinished: 0it\n>>>\s*$}
+  set history [tm capture-pane -p -J -S -]
+  if {![regexp {\nbefore progress\n} $history]} {
+    error "resize removed prior scrollback\n$history"
+  }
+  for {set i 0} {$i < 4} {incr i} {
+    if {[regexp -all -line "^processed $i\$" $history] != 1} {
+      error "processed $i must survive exactly once\n$history"
+    }
+  }
+  foreach name {Alpha Beta Gamma Delta} {
+    if {[regexp -all -line "^Downloading $name:" $history] > 1} {
+      error "redraw after reflow added more $name rows to scrollback\n$history"
+    }
+  }
+  if {[regexp -all -line {^Finished: 0it$} $history] != 1} {
+    error "the completed bar must survive exactly once\n$history"
+  }
+
+  tm resize-window -x 80 -y 13
+  enter {short = progress_bar(range(9), 'Short', 5)}
+  frame {Short.*\n>>>\s*$}
+  cell {for i in range(5):} {    if i < 2:} {        alpha.update()} {        beta.update()} {        gamma.update()} \
+       {    if i == 2:} {        alpha.close()} {        beta.close()} {        gamma.close()} \
+       {    short.update()} {    print('remaining', i)} {    await sleep(1.5)}
+  frame {remaining 0\nDownloading Alpha:.*Short:}
+  tm resize-window -x 20 -y 7
+  frame {remaining 1\n}
+  tm resize-window -x 45 -y 7
+  frame {remaining 3\nShort: 4/9 \[[0-9:]+<[0-9:]+, [0-9.]+(it/s|s/it)\]}
+  frame {remaining 4\n>>>\s*$}
+  set history [tm capture-pane -p -J -S -]
+  set history [string range $history [string first "\nremaining 0\n" $history] end]
+  for {set i 0} {$i < 5} {incr i} {
+    if {[regexp -all -line "^remaining $i\$" $history] != 1} {
+      error "remaining $i must survive exactly once\n$history"
+    }
+  }
+  foreach name {Alpha Beta Gamma} {
+    if {[regexp -all -line "^Downloading $name:" $history] > 2} {
+      error "the old frame and completion of $name must appear at most once each\n$history"
+    }
+  }
+  if {[regexp -all -line {^Short:} $history] > 1} {
+    error "recovering the short bar added redraws to scrollback\n$history"
+  }
+
+  # At 68 columns the first wide character must move to the next row with one column still free.
+  foreach width {55 68} {
+    tm resize-window -x $width -y 13
+    enter "waiting = progress_bar(range(4), 'Waiting $width', 8)"
+    frame [format {Waiting %s.*\n>>>\s*$} $width]
+    cell {for i in range(1):} {    sys.write_stdout('Fetching and verifying every package in the lockfile, please wait… 世界: ')} \
+         {    sys.flush()} {    for j in range(3):} {        waiting.update()} {        await sleep(0.5)} {    print('done')}
+    frame [format {世界: *\nWaiting %s:[^\n]*\[[0-9:]+<[0-9:]+} $width]
+    frame {世界: done\n>>>\s*$}
+  }
+
+  tm resize-window -x 20 -y 13
+  cell {for i in range(1):} {    sys.write_stdout('1234567890123456789')} {    sys.flush()} \
+       {    sys.write_stdout('界abcdefghijklmnopqr')} {    sys.flush()} {    waiting.update()} \
+       {    await sleep(0.5)} {    print('-edge')}
+  frame {界abcdefghijklmnopqr\n-edge\n>>>\s*$}
+
+  cell {for i in range(1):} {    sys.write_stdout('ABCDEFGHIJKLMN12345界abcdefghijklmnop')} {    sys.flush()} \
+       {    sys.write_stdout('❤️')} {    sys.flush()} {    waiting.update()} \
+       {    await sleep(0.5)} {    print('-done')}
+  frame {界abcdefghijklmnop❤️\n-done\n>>>\s*$}
+
+  tm new-window -d -n redirected {tomato repl | tee}
+  tm select-window -t redirected
+  tm resize-window -x 42 -y 13
+  frame {>>>\s*$}
+  enter {from itertools import progress_bar}
+  frame {progress_bar\n>>>\s*$}
+  cell {for i in progress_bar(range(3), 'Load', 30):} {    await sleep(1.25)}
+  frame {Load:  33%\|##------\| 1/3 \[00:[0-9]+<\?, \?it/s\]\n*$}
+  set redraw [frame {Load: 2/3 }]
+  if {![regexp {Load: 2/3 \[[0-9:]+<[0-9:]+, [0-9.]+(it/s|s/it)\]\n*$} $redraw]} {
+    error "a shorter redraw left stale text on the terminal\n$redraw"
+  }
+  frame {Load: 3/3 \[[0-9:]+<00:00, [0-9.]+(it/s|s/it)\]\n>>>\s*$}
+} message]
+catch {tm kill-server}
+if {$failed} {
+  puts "FAIL: $message"
+  exit 1
+}
+puts ok

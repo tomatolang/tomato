@@ -53,6 +53,10 @@ From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays 
 
 ### Builds and performance
 
+- In the native REPL, live progress bars stay below printed output. In terminals and the playground, live bars show
+  `[elapsed<remaining, rate]`. The remaining time and rate show `?` until enough work has been measured. Narrow displays
+  shorten the gauge to leave room for the times. Elapsed time includes the first iteration and stays on the final
+  line when there is room. Each live bar reports up to ten progress updates per second.
 - LLVM files emitted by 1.0.0 for `sys.spawn` still use the original process status calls. If you generated
   LLVM files with a development build that used three arguments for `tomato_proc_poll` or
   `tomato_proc_reap`, regenerate them from source before linking with 1.1.0.
