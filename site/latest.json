@@ -1,9 +1,9 @@
 {
-  "version": "1.0.0",
-  "url": "https://github.com/sirbuffalo/tomato/releases/download/v1.0.0/tomato-1.0.0.tar.gz",
-  "sha256": "8d8b60337cf11b9452d27f86acedd1134ff10f9f3587740afe26aec08057968f",
-  "pkg_url": "https://github.com/sirbuffalo/tomato/releases/download/v1.0.0/tomato-1.0.0.pkg",
-  "pkg_sha256": "2a51a87b2cef3aee29113ce4090e057f2896d266e9277fa339361ca63e571425",
-  "dmg_url": "https://github.com/sirbuffalo/tomato/releases/download/v1.0.0/tomato-1.0.0.dmg",
-  "dmg_sha256": "c27133db255ea061824f8b4f3c835a2aa489511626db76776432fb0e730c8b7d"
+  "version": "1.1.0",
+  "url": "https://github.com/sirbuffalo/tomato/releases/download/v1.1.0/tomato-1.1.0.tar.gz",
+  "sha256": "4e8ed7110a78c6a669aa1c5c9d27a0440f214c7e6dee9d1bf1c02c8a833208ac",
+  "pkg_url": "https://github.com/sirbuffalo/tomato/releases/download/v1.1.0/tomato-1.1.0.pkg",
+  "pkg_sha256": "65d3db5f0c2d7b659d354b319de89eedbf4ed302eee23e81c4b9519203b52555",
+  "dmg_url": "https://github.com/sirbuffalo/tomato/releases/download/v1.1.0/tomato-1.1.0.dmg",
+  "dmg_sha256": "59bdbe0fd4622281873ab15404d96bb414958b58fc99b33349ed74dd2c898ae5"
 }

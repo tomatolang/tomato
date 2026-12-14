@@ -167,7 +167,73 @@ Tomato v0.51 plus later work (`c1fae360`, the commit before floats of any size; 
 | crc32 | 0.222 | 0.81 | 0.89 | 0.04 |
 | hof | 0.205 | 0.52 | 2.08 | 0.05 |
 
-## v1.0.0 snapshot
+## v1.1.0 snapshot
+
+v1.1.0, median of 10 runs per program (Python too), all runs in one shuffled order (seed 1), Apple M3 Pro, load average (1, 5 and 15 minutes) 8.81 8.45 8.28 before and 5.81 6.35 6.71 after. Written by `dev/perf_snapshot.tom` from `benchmarks/results/results.md`, which has the full tables. Seconds (release mode): fib 0.180, sieve 0.076, matmul 0.126, mandelbrot 0.110, collatz 0.159, strings 0.113, sort 0.100, wordcount 0.232, bigint 0.124, objects 0.053, nbody 0.183, spectral_norm 0.103, fannkuch 0.234, nqueens 0.051, binary_trees 0.270, levenshtein 0.078, knapsack 0.078, life 0.107, dijkstra 0.045, quicksort 0.185, kmers 0.261, revcomp 0.027, tokenize 0.103, crc32 0.095, hof 0.075.
+
+Linux x86-64 (`benchmarks/results/linux-x86_64/results.md`): AMD Ryzen Threadripper 3990X 64-Core Processor, 128 cores, median of 10 runs, seed 1, load average 2.60 before and 1.87 after (a shared machine: read its times with that load in mind). Seconds (release mode): fib 0.202, sieve 0.099, matmul 0.124, mandelbrot 0.092, collatz 0.150, strings 0.151, sort 0.094, wordcount 0.264, bigint 0.124, objects 0.095, nbody 0.270, spectral_norm 0.122, fannkuch 0.229, nqueens 0.055, binary_trees 0.328, levenshtein 0.113, knapsack 0.061, life 0.117, dijkstra 0.061, quicksort 0.171, kmers 0.268, revcomp 0.041, tokenize 0.105, crc32 0.072, hof 0.104.
+
+Tomato's time divided by each language's time (below 1.0 Tomato is faster, above 1.0 it is slower):
+
+| benchmark | Tomato ÷ Go (Mac) | Tomato ÷ Rust (Mac) | Tomato ÷ Python (Mac) | Tomato ÷ Go (Linux) | Tomato ÷ Rust (Linux) | Tomato ÷ Python (Linux) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fib | 1.14 | 1.26 | 0.06 | 0.91 | 1.76 | 0.05 |
+| sieve | 1.07 | 1.03 | 0.01 | 0.87 | 0.90 | 0.02 |
+| matmul | 2.02 | 1.94 | 0.02 | 1.31 | 1.55 | 0.02 |
+| mandelbrot | 1.12 | 1.16 | 0.01 | 1.12 | 1.12 | 0.01 |
+| collatz | 0.71 | 1.05 | 0.01 | 0.63 | 1.05 | 0.01 |
+| strings | 0.74 | 0.88 | 0.14 | 0.71 | 0.61 | 0.14 |
+| sort | 0.35 | 1.15 | 0.03 | 0.32 | 0.82 | 0.03 |
+| wordcount | 0.87 | 0.63 | 0.17 | 0.63 | 0.62 | 0.16 |
+| bigint | 1.56 | 1.01 | 0.18 | 0.84 | 1.08 | 0.41 |
+| objects | 0.54 | 0.84 | 0.02 | 0.41 | 0.56 | 0.03 |
+| nbody | 1.34 | 2.47 | 0.03 | 2.13 | 3.73 | 0.04 |
+| spectral_norm | 1.62 | 2.55 | 0.03 | 2.21 | 2.32 | 0.02 |
+| fannkuch | 1.15 | 1.29 | 0.01 | 1.23 | 1.24 | 0.01 |
+| nqueens | 1.05 | 1.08 | 0.10 | 1.10 | 1.25 | 0.10 |
+| binary_trees | 3.38 | 2.18 | 0.21 | 2.08 | 1.59 | 0.27 |
+| levenshtein | 1.87 | 1.15 | 0.01 | 1.52 | 1.78 | 0.01 |
+| knapsack | 1.95 | 2.05 | 0.01 | 1.45 | 1.97 | 0.01 |
+| life | 1.68 | 1.84 | 0.03 | 1.18 | 1.69 | 0.03 |
+| dijkstra | 1.06 | 1.75 | 0.04 | 1.23 | 1.59 | 0.04 |
+| quicksort | 1.14 | 1.26 | 0.04 | 1.05 | 1.14 | 0.04 |
+| kmers | 2.24 | 2.65 | 0.18 | 1.48 | 1.88 | 0.17 |
+| revcomp | 0.25 | 0.62 | 0.07 | 0.21 | 0.42 | 0.09 |
+| tokenize | 0.99 | 1.29 | 0.07 | 0.56 | 0.79 | 0.07 |
+| crc32 | 0.99 | 1.22 | 0.02 | 0.81 | 0.97 | 0.02 |
+| hof | 0.36 | 1.31 | 0.04 | 0.45 | 1.70 | 0.04 |
+
+Instructions executed (deterministic, `dev/bench.tom count`, callgrind), Tomato's count divided by each language's (below 1.0 Tomato executes fewer): arm64 in a Linux VM on the Mac, and x86-64 on the Linux machine.
+
+| benchmark | Tomato ÷ Go (arm64) | Tomato ÷ Rust (arm64) | Tomato ÷ Python (arm64) | Tomato ÷ Go (x86-64) | Tomato ÷ Rust (x86-64) | Tomato ÷ Python (x86-64) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fib | 0.80 | 1.50 | 0.02 | 1.20 | 1.84 | 0.04 |
+| sieve | 1.38 | 1.25 | 0.01 | 1.43 | 1.35 | 0.01 |
+| matmul | 1.65 | 1.57 | 0.01 | 1.50 | 1.52 | 0.02 |
+| mandelbrot | 2.11 | 2.34 | 0.01 | 1.96 | 2.58 | 0.01 |
+| collatz | 1.83 | 1.85 | 0.01 | 1.54 | 1.78 | 0.01 |
+| strings | 0.72 | 0.81 | 0.10 | 0.65 | 0.74 | 0.12 |
+| sort | 0.48 | 0.87 | 0.02 | 0.45 | 0.63 | 0.02 |
+| wordcount | 0.80 | 0.62 | 0.15 | 0.87 | 0.70 | 0.18 |
+| bigint | 1.69 | 0.79 | 0.32 | 1.12 | 0.96 | 0.19 |
+| objects | 0.42 | 0.66 | 0.01 | 0.53 | 0.76 | 0.02 |
+| nbody | 4.09 | 6.55 | 0.04 | 3.98 | 7.35 | 0.05 |
+| spectral_norm | 2.48 | 3.48 | 0.02 | 2.20 | 2.74 | 0.03 |
+| fannkuch | 1.80 | 2.16 | 0.01 | 2.14 | 2.54 | 0.01 |
+| nqueens | 1.77 | 1.77 | 0.04 | 1.42 | 2.14 | 0.05 |
+| binary_trees | 1.76 | 1.09 | 0.11 | 1.93 | 0.98 | 0.17 |
+| levenshtein | 1.91 | 2.08 | 0.01 | 1.90 | 2.17 | 0.01 |
+| knapsack | 1.59 | 1.61 | 0.01 | 1.70 | 2.12 | 0.01 |
+| life | 2.08 | 1.83 | 0.02 | 2.65 | 1.93 | 0.03 |
+| dijkstra | 2.13 | 2.78 | 0.02 | 2.34 | 3.50 | 0.03 |
+| quicksort | 1.64 | 1.91 | 0.02 | 1.94 | 2.25 | 0.03 |
+| kmers | 1.41 | 2.73 | 0.14 | 1.37 | 2.33 | 0.15 |
+| revcomp | 0.46 | 0.60 | 0.05 | 0.34 | 0.59 | 0.06 |
+| tokenize | 0.87 | 1.00 | 0.04 | 0.65 | 0.85 | 0.04 |
+| crc32 | 1.47 | 2.53 | 0.01 | 1.74 | 3.24 | 0.01 |
+| hof | 0.41 | 2.10 | 0.02 | 0.47 | 1.99 | 0.03 |
+
+## v1.0.0 snapshot (earlier)
 
 v1.0.0, median of 10 runs per program (Python too), all runs in one shuffled order (seed 1), Apple M3 Pro, load average (1, 5 and 15 minutes) 7.60 9.21 11.51 before and 18.80 12.81 10.26 after. Written by `dev/perf_snapshot.tom` from `benchmarks/results/results.md`, which has the full tables. Seconds (release mode): fib 0.179, sieve 0.073, matmul 0.125, mandelbrot 0.111, collatz 0.159, strings 0.111, sort 0.100, wordcount 0.239, bigint 0.124, objects 0.053, nbody 0.183, spectral_norm 0.103, fannkuch 0.233, nqueens 0.051, binary_trees 0.290, levenshtein 0.078, knapsack 0.078, life 0.107, dijkstra 0.045, quicksort 0.184, kmers 0.271, revcomp 0.027, tokenize 0.105, crc32 0.095, hof 0.075.
 
