@@ -12,6 +12,21 @@ Tomato is a statically typed, reference-counted language with indentation syntax
 - **Update trust:** `tomato update` trusts HTTPS plus the checksum in `site/latest.json`; archives are not signed yet.
 - **Test:** `tomato run dev/test.tom` (the whole suite, in Tomato; it needs a `tomato` on `PATH`, made with the one clang command of `compiler/bootstrap/README.md` and `./tomato install`, and clang. It runs the tests in parallel: `-j N` or `TOMATO_TEST_JOBS=N` sets how many at once, by default the smaller of 8 and a quarter of the cores, and `-j 1` runs them one after another; the output and the result are the same either way; `--fast` runs a smaller tier, `--times` shows the slowest tests, and `tests/README.md` has the rest. `tests/run.sh` is only the list of the tests that are not ported to Tomato yet and the bridge `dev/test.tom` runs them through; run alone it says so. The WebAssembly checks run in `jsc` on macOS or in `node` on Linux, via `native/jsc-on-node.js`, and are skipped when neither exists. `expect` is for the pty checks of the repl's line editor and of `terminal`). CI is GitHub Actions: `.github/workflows/tests.yml` runs it on macOS and `.github/workflows/pages.yml` deploys the website (independently of the tests); `.github/workflows/linux.yml` runs it on Ubuntu (clang, node, `expect`) with LeakSanitizer reporting leaks in the `-fsanitize=address` checks, which macOS cannot do. Run the Linux flavor locally with `ASAN_OPTIONS=detect_leaks=1 ASAN_SYMBOLIZER_PATH=$(command -v llvm-symbolizer) tomato run dev/test.tom`.
 
+## REPL versions
+
+On a Tomato build with version selection, run `tomato repl --use 1.1.0` to start the REPL from a local installation of 1.1.0. You can append startup files as usual.
+
+Put each side-by-side install at `${TOMATO_HOME:-$HOME/.tomato}/versions/VERSION`, or link that version directory to an existing install root that contains `bin/tomato`. For example, for a private 1.1.0 build installed at `$HOME/opt/tomato-1.1.0-rc1`:
+
+```sh
+versions="${TOMATO_HOME:-$HOME/.tomato}/versions"
+mkdir -p "$versions"
+ln -s "$HOME/opt/tomato-1.1.0-rc1" "$versions/1.1.0"
+tomato repl --use 1.1.0
+```
+
+Use the exact version reported by the installed build's `tomato version`. The version directory takes precedence. If it is absent and the requested version matches the running Tomato, the REPL uses that build. Otherwise an unavailable or mismatched install is an error. Selection uses local files and preserves the default install. Plain `tomato repl` uses the running Tomato as usual.
+
 ## Quick start
 
 ```

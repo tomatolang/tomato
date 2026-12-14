@@ -13805,6 +13805,7 @@ int64_t tomato_signal_send(int64_t pid, int64_t sig) {
  * Nothing in the browser can start a process: there it is the failure ENOSYS (the library raises its own error first). This blocks the
  * whole program, as every call of std/os does: other tasks do not run until the program ends. */
 #if defined(TOMATO_WASM) || defined(__wasi__)
+int64_t tomato_exec_replace(void *argv) { (void)argv; return os_fail(ENOSYS); }
 int64_t tomato_run(void *argv, void *extra_env, void *cwd, int64_t has_cwd, void *input, int64_t capture, int64_t timeout_ms, int64_t forward, void *out, void *info) {
     (void)forward; (void)argv; (void)extra_env; (void)cwd; (void)has_cwd; (void)input; (void)capture; (void)timeout_ms; (void)out;
     push_int(info, 0);
@@ -14173,6 +14174,14 @@ static char **run_argv(List *words) {
     cargv[words->len] = NULL;
     return cargv;
 }
+int64_t tomato_exec_replace(void *argv) {
+    char **args = run_argv(argv);
+    execv(args[0], args);
+    int error = errno;
+    free(args);
+    return os_fail(error);
+}
+
 /* a watched signal that has come is passed on to the program, which is then killed if it is still there 5 seconds later. When forward is 0 the
  * program has the terminal and decides itself: a signal the system sent (Ctrl-C, a closed terminal) reached it from the terminal already and is only
  * taken, but one a process sent to this program alone (kill, a supervisor, timeout --foreground) is passed on, as the terminal's would have been.

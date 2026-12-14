@@ -1,7 +1,7 @@
 # Drives the real `tomato repl` on a pseudo-terminal and ends it the ways a terminal and a supervisor do (fifth audit 4): TERM and HUP at the
 # prompt, TERM and HUP while a piece runs (an endless loop), and the terminal closing while a piece runs. The session ends with 128 plus the
 # signal, its folder in TMPDIR is gone, and the piece's program is not left running. Ctrl-C at the prompt only drops what was typed. It is
-# done twice: with plain input (TERM=dumb) and with the line editor.
+# done twice: with plain input (TERM=dumb) and with the line editor. Plain input also checks successive signals with a selected install.
 # Usage: expect tests/repl_signals.exp   (needs `tomato` on PATH; the last line printed is `ok` or `FAIL: ...`)
 set timeout 300
 log_user 0
@@ -92,6 +92,38 @@ proc cases {how sync} {
   catch {wait}
 }
 
+proc selected_cases {} {
+  global tmp spawn_id
+  set version "[string range [lindex [split [exec tomato version]] 1] 1 end]-pty"
+  set home $tmp/selected
+  set install $home/versions/$version
+  file mkdir $install/bin
+  exec cp -L [lindex [auto_execok tomato] 0] $install/bin/tomato
+  set file [open $install/VERSION w]
+  puts $file $version
+  close $file
+
+  spawn env TOMATO_HOME=$home tomato repl --use $version
+  set pid [exp_pid]
+  want {>>> } "the selected REPL before terminal Ctrl-C"
+  send "\003"
+  want {>>> } "the selected REPL after terminal Ctrl-C"
+  exec kill -TERM $pid
+  end_status $pid "TERM after terminal Ctrl-C in the selected REPL" 143
+  nothing_left "TERM after terminal Ctrl-C in the selected REPL"
+
+  spawn env TOMATO_HOME=$home tomato repl --use $version
+  set pid [exp_pid]
+  want {>>> } "the selected REPL before a direct INT"
+  exec kill -INT $pid
+  want {>>> } "the selected REPL after a direct INT"
+  # A launcher that forwards INT may still kill the REPL after its five-second grace period.
+  after 5500
+  send "exit(7)\r"
+  end_status $pid "exit after a handled direct INT in the selected REPL" 7
+  nothing_left "exit after a handled direct INT in the selected REPL"
+}
+
 if {$argc > 1 || ($argc == 1 && [lindex $argv 0] ni {plain editor})} {
   fail "usage: expect tests/repl_signals.exp ?plain|editor?"
 }
@@ -106,6 +138,7 @@ if {$argc == 0 || [lindex $argv 0] eq "plain"} {
   send "exit(7)\r"
   end_status $pid "exit after a missing startup file" 7
   nothing_left "a missing startup file"
+  selected_cases
 }
 if {$argc == 0 || [lindex $argv 0] eq "editor"} {
   set env(TERM) xterm

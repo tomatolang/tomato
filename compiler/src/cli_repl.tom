@@ -33,13 +33,15 @@ import os
 import signal
 import sys
 import terminal
-from ospath import isfile
+from ospath import exists, isfile, islink
 from diag import Diagnostic
 from driver import compile_ir
+from manifest import version_problem
 from modnames import std_modules
 from repledit import edit_piece
-from cli_term import Settings, paint
-from cli_sys import std_arg, mkdtemp, rmtree, exe_path, watch_signals, watch_pipe, check_signals
+from cli_term import Settings, die, die_usage, paint
+from cli_sys import std_arg, mkdtemp, rmtree, exe_path, watch_signals, watch_pipe, check_signals, home_dir, tomato_home, real_path, replace_process
+from cli_install import is_install_program, read_version
 from cli_rtcache import runtime_object, runtime_sources
 from cli_toolchain import system_libs
 
@@ -1616,6 +1618,35 @@ def plain_note(st: State):
 # ---- the command ------------------------------------------------------------------------------------------------------------------------
 
 export async def repl_command(s: Settings, words: list[str], home: str, version: str) -> int:
+    selected = ''
+    files: list[str] = []
+    i = 0
+    while i < len(words):
+        w = words[i]
+        i += 1
+        if w == '--use' or w.startswith('--use='):
+            if selected != '':
+                die_usage(s, 'tomato repl takes --use only once')
+            if w == '--use':
+                if i == len(words):
+                    die_usage(s, '--use needs an exact Tomato version')
+                selected = words[i]
+                i += 1
+            else:
+                selected = w[len('--use='):]
+            problem = version_problem(selected, False)
+            if problem != '':
+                die_usage(s, f"invalid Tomato version '{selected}' for --use: {problem}")
+        elif w.startswith('-') and len(w) > 1:
+            die_usage(s, f"unknown option '{w}' for 'tomato repl' (usage: tomato repl [--use VERSION] [FILE ...]; --help shows the line)")
+        else:
+            files.append(w)
+    if selected != '':
+        folder = tomato_home() + '/versions/' + selected
+        if selected != version or exists(folder) or islink(folder):
+            return selected_repl(s, selected, folder, files)
+        announce_start(selected)
+
     st = State()
     st.version = version
     st.std = std_arg(home)
@@ -1623,12 +1654,39 @@ export async def repl_command(s: Settings, words: list[str], home: str, version:
     watch_signals()
     watch_pipe()
     try:
-        return await session(s, st, words, home)
+        return await session(s, st, files, home)
     finally:
         try:
             await close_host(st.host)
         finally:
             rmtree(st.tmp)
+
+def announce_start(version: str):
+    if terminal.is_tty(0) and terminal.is_tty(1) and terminal.is_tty(2):
+        sys.write_stderr(f'Starting Tomato {version} REPL...\n')
+
+def selected_repl(s: Settings, version: str, folder: str, files: list[str]) -> int:
+    # Resolve the executable as the child will, so its VERSION, std and runtime all come from the same install.
+    path = folder + '/bin/tomato'
+    exe = ''
+    try:
+        exe = real_path(path)
+    catch IOError:
+        die(s, f'Tomato {version} is unavailable: expected an installed bin/tomato at {path}')
+    if not is_install_program(exe):
+        die(s, f'Tomato {version} is unavailable: {path} does not point to an installed bin/tomato with a VERSION file')
+    found = read_version(home_dir(exe))
+    if found != version:
+        die(s, f"expected Tomato {version} at {path}, but the install's VERSION is '{found}'")
+    if not s.warnings:
+        os.putenv('TOMATO_WARNINGS', 'off')
+    # Keep the invoking PID and terminal. The selected REPL handles signals itself, including an interrupt it recovers from.
+    announce_start(version)
+    try:
+        replace_process([exe, 'repl'] + files)
+    catch IOError as e:
+        die(s, f'cannot start Tomato {version} at {exe}: {e.message}')
+    return 1
 
 async def session(s: Settings, st: State, words: list[str], home: str) -> int:
     # the session runs with standard error captured (its errors are shown by the repl), so a progress bar draws on the terminal instead

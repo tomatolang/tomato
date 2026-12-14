@@ -184,9 +184,6 @@ async def command(all_words: list[str]) -> int:
     if cmd == 'doctor':
         return doctor(s, words, home, version)
     if cmd == 'repl' or cmd == 'shell':
-        for w in words:
-            if w.startswith('-') and len(w) > 1:
-                die_usage(s, f"unknown option '{w}' for 'tomato repl' (usage: tomato repl [FILE ...]; --help shows the line)")
         return await repl_command(s, words, home, version)
     sys.write_stderr(f"error: unknown command '{cmd}'\nrun 'tomato help' for the commands\n")
     return 2

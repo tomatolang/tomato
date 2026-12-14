@@ -9,6 +9,7 @@
 !tomato_flush_std() -> int
 !tomato_platform() -> str
 !tomato_run(argv: list[str], extra_env: list[str], cwd: str, has_cwd: int, text: str, capture: int, timeout_ms: int, forward: int, out: list[str], info: list[int]) -> int
+!tomato_exec_replace(argv: list[str]) -> int
 !tomato_os_error(what: str) -> str
 !tomato_file_read_bytes(path: str, out: list[bytes]) -> int
 !tomato_proc_spawn(argv: list[str], extra_env: list[str], cwd: str, has_cwd: int, flags: int, info: list[int]) -> int
@@ -171,6 +172,16 @@ def _raise_start(kind: int, program: str, where: str, has_cwd: bool, message: st
 def _no_nul(text: str):
     if chr(0) in text:
         raise ValueError('a path or name cannot contain a NUL character', 'E511')
+
+# Internal CLI handoff to an absolute executable. The terminal, environment and PID carry over. Only failure returns.
+export def _replace_process(args: list[str]):
+    if len(args) == 0 or not args[0].startswith('/'):
+        raise ValueError('process replacement needs an absolute executable path', 'E585')
+    for word in args:
+        _no_nul(word)
+    flush()
+    kind = !tomato_exec_replace(args)
+    _raise_start(kind, args[0], '', False, !tomato_os_error(f"run '{args[0]}'"))
 
 def _how_it_ended(program: str, status: int, signal: int) -> str:
     if signal != 0:

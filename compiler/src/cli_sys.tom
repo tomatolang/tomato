@@ -22,8 +22,8 @@ export def exe_path() -> str:
 
 # The folder that holds std/, runtime/ and VERSION for this program: the folder of the program when std/ is beside it (a checkout's
 # build: ./tomato at the root of the repository), else the folder above it (an install: native/bin/tomato beside native/std/).
-export def home_dir() -> str:
-    d = dirname(exe_path())
+export def home_dir(exe: str = '') -> str:
+    d = dirname(exe_path() if exe == '' else exe)
     if isfile(d + '/std/sys.tom'):
         return d
     up = dirname(d)
@@ -131,6 +131,9 @@ export def check_signals():
 export def run_in_foreground(argv: list[str], env: dict[str, str] | None = None) -> int:
     signal.watch()                                               # allow: unstable
     return sys.run(argv, capture=False, env=env, forward=False).status   # allow: unstable
+
+export def replace_process(argv: list[str]):
+    sys._replace_process(argv)                                   # allow: unstable
 
 # ---- the install: copying, links, swapping ----------------------------------------------------------------------------------------
 
