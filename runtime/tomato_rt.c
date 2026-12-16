@@ -10314,20 +10314,29 @@ int32_t tomato_int_sign(int64_t x) {
     return a.n == 0 ? 0 : a.sign;
 }
 
-/* floor division and modulo, like Python: the remainder takes the sign of the divisor (the caller checked for zero) */
+/* floor division and modulo: the remainder takes the divisor's sign (the caller checked for zero).
+ * Either result pointer can be null when the caller only needs the other result. */
 static void int_floordivmod(int64_t x, int64_t y, int64_t *quot, int64_t *rem) {
     if ((x & y & 1) && !(int_small_val(x) == INT_SMALL_MIN && int_small_val(y) == -1)) {
         int64_t a = int_small_val(x), b = int_small_val(y), q = a / b, r = a % b;
         if (r != 0 && ((r < 0) != (b < 0))) { q--; r += b; }
-        *quot = int_mk_small(q); *rem = int_mk_small(r); return;
+        if (quot) *quot = int_mk_small(q);
+        if (rem) *rem = int_mk_small(r);
+        return;
     }
     IntView a, b; int_view(x, &a); int_view(y, &b);
+    if (a.n < b.n) {
+        int round_down = a.n != 0 && a.sign != b.sign;
+        if (quot) *quot = int_mk_small(round_down ? -1 : 0);
+        if (rem) *rem = round_down ? int_add_signed(a.sign, a.d, a.n, b.sign, b.d, b.n)
+                                   : int_make(a.sign, a.d, a.n);
+        return;
+    }
     uint32_t *q = malloc((size_t)(a.n + 1) * 4), *r = malloc((size_t)(b.n + 1) * 4);
     if (!q || !r) out_of_memory();
     mag_divmod(a.d, a.n, b.d, b.n, q, r);
     int64_t qn = a.n, rn = b.n;
     int differ = a.sign != b.sign;
-    int64_t qw, rw;
     while (rn > 0 && r[rn - 1] == 0) rn--;
     if (differ && rn > 0) {
         uint32_t *q1 = malloc((size_t)(qn + 2) * 4), one[1] = {1};
@@ -10335,13 +10344,14 @@ static void int_floordivmod(int64_t x, int64_t y, int64_t *quot, int64_t *rem) {
         if (!q1 || !r1) out_of_memory();
         int64_t q1n = mag_add(q, qn, one, 1, q1);
         int64_t r1n = mag_sub(b.d, b.n, r, rn, r1);
-        qw = int_make(-1, q1, q1n); rw = int_make(b.sign, r1, r1n);
+        if (quot) *quot = int_make(-1, q1, q1n);
+        if (rem) *rem = int_make(b.sign, r1, r1n);
         free(q1); free(r1);
     } else {
-        qw = int_make(differ ? -1 : 1, q, qn); rw = int_make(a.sign, r, rn);
+        if (quot) *quot = int_make(differ ? -1 : 1, q, qn);
+        if (rem) *rem = int_make(a.sign, r, rn);
     }
     free(q); free(r);
-    *quot = qw; *rem = rw;
 }
 
 /* x // y or x % y (want_q: the quotient) when the divisor is one limb (|y| < 2^32) and x is not zero: one pass over x from the top,
@@ -10371,11 +10381,11 @@ static int int_is_limb_divisor(int64_t x, int64_t y) {
 }
 COLD static int64_t int_floordiv_slow(int64_t x, int64_t y) {
     if (int_is_limb_divisor(x, y)) return int_divlimb(x, y, 1);
-    int64_t q, r; int_floordivmod(x, y, &q, &r); tomato_int_free(r); return q;
+    int64_t q; int_floordivmod(x, y, &q, NULL); return q;
 }
 COLD static int64_t int_mod_slow(int64_t x, int64_t y) {
     if (int_is_limb_divisor(x, y)) return int_divlimb(x, y, 0);
-    int64_t q, r; int_floordivmod(x, y, &q, &r); tomato_int_free(q); return r;
+    int64_t r; int_floordivmod(x, y, NULL, &r); return r;
 }
 /* Python-style floor division and remainder of two small numbers, inline (the caller has checked the divisor is not zero). */
 COLD int64_t tomato_int_floordiv_slow(int64_t x, int64_t y, int32_t m) { int64_t r = int_floordiv_slow(x, y); INT_CONSUME(m, x, y); return r; }

@@ -79,5 +79,13 @@ def main():
     # shorter than the divisor, equal, and one limb short of it
     b = num(500, 7)
     print(5 // b, -5 // b, fp(5 % -b), b // b, (b - 1) // b, fp((-b + 1) % b), (b + 1) % b, divmod(b * 2, -b)[0], divmod(b * 2, -b)[1])
+    # One fewer limb, with fresh heap operands consumed by each operation.
+    a = 1 << 64
+    b = a << 32
+    r = (a + 1) % (b + 1)
+    print((a + 1) // (b + 1), (-a - 1) // (b + 1), (a + 1) // (-b - 1),
+          (-a - 1) // (-b - 1), r == a + 1, (-a - 1) % (b + 1) == b - a,
+          (a + 1) % (-b - 1) == a - b, (-a - 1) % (-b - 1) == -a - 1,
+          0 // (-b - 1), 0 % (-b - 1))
     # one exact quotient printed in full
     print(num(200, 3) // num(90, 5))
