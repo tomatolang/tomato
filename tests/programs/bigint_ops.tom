@@ -104,3 +104,13 @@ def main():
               dividend // -divisor == -quotient - 1, dividend % -divisor == 2 - divisor,
               -dividend // -divisor == quotient, -dividend % -divisor == -2,
               (divisor * quotient) // -divisor == -quotient, (divisor * quotient) % -divisor == 0)
+
+    # Runtime powers across the asymmetric tagged boundary and with sparse multibit bases.
+    for bits in [61, 62, 63, 64, 1024]:
+        power = 1 << bits
+        for magnitude in [power - 1, power, power + 1, power + (1 << (bits - 32)), power + (1 << (bits // 2))]:
+            for base in [magnitude, -magnitude]:
+                expected = 1
+                for exponent in range(5):
+                    assert base ** exponent == expected
+                    expected *= base

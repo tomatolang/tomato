@@ -11245,6 +11245,29 @@ int64_t tomato_int_pow(int64_t base, int64_t exp) {
             return int_pow2(v < 0 && (e & 1) ? -1 : 1, (int64_t)__builtin_ctzll(m) * e);
         }
     }
+
+    if (e > 1 && !int_is_small(base)) {
+        const Big *wide = (const Big *)(uintptr_t)base;
+        int64_t last = wide->n - 1;
+        uint32_t top = wide->d[last];
+        if ((top & (top - 1)) == 0) {
+            /* Reject extra bits near either end before scanning a long run of zero limbs. */
+            int64_t lo = 0, hi = last;
+            while (lo < hi && (wide->d[lo] | wide->d[hi - 1]) == 0) {
+                lo++;
+                hi--;
+            }
+            if (lo >= hi) {
+                if (last > INT64_MAX / 32) out_of_memory();
+                int64_t bits = 32 * last + __builtin_ctz(top);
+                if (e > INT64_MAX / bits) out_of_memory();
+                int64_t target = bits * e;
+                if ((uint64_t)(target / 32 + 1) > (SIZE_MAX - sizeof(Big)) / sizeof(uint32_t))
+                    out_of_memory();
+                return int_pow2(wide->sign < 0 && (e & 1) ? -1 : 1, target);
+            }
+        }
+    }
     int own_b = 0;                                    /* b is the caller's base until it is squared for the first time */
     while (e > 0) {
         if (e & 1) { int64_t r = tomato_int_mul(result, b); tomato_int_free(result); result = r; }
