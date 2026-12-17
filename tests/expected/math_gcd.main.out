@@ -1,0 +1,13 @@
+0 7 7 7 7 6 6 6 1 1
+True True True True True True
+1 1 1 True True True
+True True True
+1 9223372036854775808 1 True
+border mismatches 0
+fibonacci 1 1 True True 0
+1 True 1 True
+1 True True
+True True True True
+True True True False
+fuzz 900 0
+large 0

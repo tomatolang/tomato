@@ -4,9 +4,72 @@
 # `abs`, `min` and `max` are built in, and so is the power operator `**`; math has no copies of them, and no `pow` (D122a):
 # `from math import abs` (or min, max, pow) is a compile error that says what to write instead.
 
+# Bits in n (n >= 0), by 32-bit steps, then one bit at a time; cheap for the small values gcd keeps it for.
+def _gcd_bits(n: int) -> int:
+    bits = 0
+    while n >= 4294967296:
+        n = n >> 32
+        bits += 32
+    while n > 0:
+        n = n >> 1
+        bits += 1
+    return bits
+
+# Bits in n when it is about hint bits long (it shrinks by at most a few dozen bits per step), so only the top is counted.
+def _gcd_bits_near(n: int, hint: int) -> int:
+    low = hint - 128
+    if low < 0:
+        low = 0
+    top = n >> low
+    if top == 0:
+        return _gcd_bits(n)
+    return low + _gcd_bits(top)
+
+# The greatest common divisor, always >= 0: gcd(a, 0) is abs(a) and gcd(0, 0) is 0. Lehmer's algorithm: while the smaller
+# number has 65 bits or more, run Euclid's quotients on the top 62 bits of both (stopping when two bounds on the quotient
+# disagree), then apply the collected 2 x 2 matrix to the full numbers; one big step replaces many. Below 2^64 it is Euclid.
+# The result equals plain Euclid's for every input.
 export def gcd(a: int, b: int) -> int:
     x = abs(a)
     y = abs(b)
+    if x < y:
+        t = x
+        x = y
+        y = t
+    bits = _gcd_bits(x)
+    while y >= 18446744073709551616:
+        shift = bits - 62
+        hx = x >> shift
+        hy = y >> shift
+        ca = 1
+        cb = 0
+        cc = 0
+        cd = 1
+        while True:
+            if hy + cc == 0 or hy + cd == 0:
+                break
+            q = (hx + ca) // (hy + cc)
+            if q != (hx + cb) // (hy + cd):
+                break
+            t = ca - q * cc
+            ca = cc
+            cc = t
+            t = cb - q * cd
+            cb = cd
+            cd = t
+            t = hx - q * hy
+            hx = hy
+            hy = t
+        if cb == 0:
+            t = x % y
+            x = y
+            y = t
+        else:
+            nx = ca * x + cb * y
+            ny = cc * x + cd * y
+            x = nx
+            y = ny
+        bits = _gcd_bits_near(x, bits)
     while y != 0:
         t = x % y
         x = y
