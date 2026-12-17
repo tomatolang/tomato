@@ -9853,9 +9853,10 @@ static uint64_t ntt_pow(uint64_t x, uint64_t e, NttMod m) {
  * are done level by level in place (NTT_BLOCK <= NTT_TW); above it each pass over memory does two levels (radix 4). */
 #define NTT_TW 65536
 #define NTT_BLOCK 4096
-/* from this many limbs in the shorter operand, a product is made by transforms (measured on x86-64: the two take the same time
- * at 4000 to 6000 limbs, and the transforms are 2 times faster at 8000 and 6 times at 500,000) */
-#define NTT_MIN 6000
+/* Switch to transforms at this many limbs in the shorter operand. On x86-64 and arm64, this cutoff improved the measured
+ * balanced products, squares and unbalanced products below 6000 limbs. Earlier cutoffs can lose when padding doubles the
+ * transform length, for example for a 4097-limb square. */
+#define NTT_MIN 5250
 typedef struct { NttMod m; const uint64_t *tw, *itw; uint64_t root[64], iroot[64]; } NttCtx;  /* root[k]: of order 2^k */
 
 /* the forward butterfly (x, y) -> (x + y, (x - y) w), and the inverse one (x, y) -> (x + y w, x - y w) */
