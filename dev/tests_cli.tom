@@ -918,7 +918,7 @@ def rm_f(path: str):
 async def progress_streams(r: Run, t: Test):
     if not await cli_setup(r, t):
         return
-    os.write_text(t.work + '/pb.tom', "from itertools import progress_bar  # allow: unstable\n@main\ndef main():\n    for i in progress_bar(range(1, 21), 'p', 10):\n        if i % 10 == 0:\n            print(i)\n")
+    os.write_text(t.work + '/pb.tom', "from itertools import progress_bar  # allow: unstable\n@main\nasync def main(timed: int = 0):\n    for i in progress_bar(range(1, 21), 'p', 10):\n        if i % 10 == 0:\n            print(i)\n    if timed != 0:\n        bar = progress_bar(range(100), 'timed', 4)\n        bar.update()\n        await sleep(0.6)\n        bar.update()\n        bar.update()\n        bar.close()\n")
     built = await tom(r, t, ['build', t.work + '/pb.tom', '-o', t.work + '/pb'])
     if built.status != 0:
         t.bad('progress_bar streams: build', head(built.text, 5).rstrip('\n'))
@@ -927,11 +927,16 @@ async def progress_streams(r: Run, t: Test):
     _rc = await host.redirect([pb], t.work + '/o', r.root, None, r.cpu_of(t), None, '', t.work + '/err')
     t.check("progress_bar: stdout holds only the program's output (stderr to a file)", '10\n20', host.read_text_lossy(t.work + '/o'))
     # (stderr to a pipe: the program's output is captured, both streams as pipes)
-    piped = await host.run([pb], r.root, None, r.cpu_of(t))
+    piped = await host.run([pb, 'main', '1'], r.root, {'TOMATO_CLOCK': 'real'}, r.cpu_of(t))
     shown: list[str] = []
     for line in head(piped.stderr, 3).split('\n'):
         shown.append(bar_shape(line))
-    t.check('progress_bar: stderr to a pipe gets plain lines, no carriage returns', 'p:   5%|#| 1/20\np:  10%|#| 2/20\np:  20%|#| 4/20', '\n'.join(shown))
+    t.check('progress_bar: stderr to a pipe gets plain lines, no carriage returns', 'p:   5%|#| 1/20\np:  10%|#| 2/20\np:  15%|#| 3/20', '\n'.join(shown))
+    timed: list[str] = []
+    for line in piped.stderr.split('\n'):
+        if line.startswith('timed:'):
+            timed.append(bar_shape(line))
+    t.check('progress_bar: a half-second heartbeat prints even below five percentage points', 'timed:   1%|#| 1/100\ntimed:   2%|#| 2/100\ntimed:   3%|#| 3/100', '\n'.join(timed))
     returns = 0
     for line in piped.stderr.split('\n'):
         if '\r' in line:

@@ -14,8 +14,9 @@
 #
 # update() draws the bar on standard error. render() returns the count and bar as plain text without timing.
 # An empty list (a variable with a type) gives a total of 0, which shows only the count.
-# When standard error is a terminal the bar is one line that is redrawn in place ('\r'). When it is not (a pipe, a file, closed),
-# a plain line is written at the first update and then at each new tenth of the percentage (10%, 20%, ...) and once at the end, and nothing fails if the stream is closed.
+# The bar draws on the first update, after 0.5 seconds or five percentage points since the last draw, and at the end.
+# On a terminal it redraws in place ('\r'). On a pipe or file it writes plain lines, skips a duplicate final line,
+# and for a zero total only writes at the end. Nothing fails if the stream is closed.
 # In the native interactive REPL the bar follows printed output on the same stream so the REPL can put live bars below the text.
 # The website has its own terminal stream. The REPL does not draw bars again while replaying earlier lines.
 # Looping over the bar itself (its @iter method) draws as it goes and ends the line when the loop is done. `for x in progress_bar(...):`
@@ -135,12 +136,17 @@ export class progress_bar[T]:
             return
         if not self.tried:
             self.pick()
-        if self.live:
-            now = clock()
-            if end == '' and self.last_draw >= 0.0 and now - self.last_draw < 0.10:
+        now = clock()
+        if end == '':
+            if not self.live and self.total <= 0:
+                return
+            pct = max(0, min(self.count, self.total)) * 100 // self.total if self.total > 0 else -1
+            if self.last_draw >= 0.0 and now - self.last_draw < 0.5 and abs(pct - self.last_pct) < 5:
                 return
             self.last_draw = now
-            line = self.render()
+            self.last_pct = pct
+        line = self.render()
+        if self.live:
             rows = self._live_rows(now, line)
             rows = [row.replace('\0', '').replace('\r', ' ').replace('\n', ' ').replace('\t', ' ') for row in rows]
             if self.repl_id != 0:
@@ -155,13 +161,10 @@ export class progress_bar[T]:
                 clear = terminal.clear_line() if !tomato_tty_is(fd) == 1 else ''
                 self.emit(f'\r{clear}{line}{end}')
             return
-        line = self.render()
-        pct = max(0, min(self.count, self.total)) * 100 // self.total if self.total > 0 else -1
         if end == '\n':
             if line != self.last_line:
                 self.emit(f'{line}\n')
-        elif pct >= 0 and pct // 10 != self.last_pct:
-            self.last_pct = pct // 10
+        else:
             self.last_line = line
             self.emit(f'{line}\n')
 
@@ -173,7 +176,6 @@ export class progress_bar[T]:
         if self.began < 0.0 or n < 0:
             self.began = clock()
             self.began_count = self.count
-            self.last_draw = -1.0
         self.ended = False
         self.show('')
 
@@ -185,6 +187,7 @@ export class progress_bar[T]:
         self.show('\n')
         self.started = -1.0
         self.began = -1.0
+        self.last_draw = -1.0
         if self.tty >= 0:
             _r = !tomato_tty_close(self.tty)
             self.tty = -1
