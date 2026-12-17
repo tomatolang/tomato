@@ -11586,21 +11586,39 @@ static void dec_divmod(const DecLevel *d, int64_t x, int64_t *q, int64_t *r) {
     tomato_int_free(rr);
 }
 
-/* the magnitude a (n limbs) as exactly width digits, zero-padded on the left (it fits): 9 digits per pass over the limbs */
+/* the magnitude a (n limbs) as exactly width digits, zero-padded on the left (it fits) */
 static void dec_base(const uint32_t *a, int64_t n, char *out, int64_t width) {
-    uint32_t *t = malloc((size_t)(n ? n : 1) * 4);
-    if (!t) out_of_memory();
-    memcpy(t, a, (size_t)n * 4);
+    /* A limb contributes at most 10 decimal digits. Use the stack for the
+     * usual base case and the heap if the split levels run out sooner. */
+    uint32_t local[(DEC_BASE_LIMBS * 10 + 8) / 9], *words = local;
+    if (n > DEC_BASE_LIMBS) {
+        words = malloc((size_t)((n * 10 + 8) / 9) * sizeof(*words));
+        if (!words) out_of_memory();
+    }
+    /* Horner from the most significant limb: multiply the base-1e9 words
+     * by 2^32 and add the next limb. The carry is always less than 2^32. */
+    const uint32_t base = 1000000000u;
+    int64_t len = 0;
+    for (int64_t i = n; i > 0; i--) {
+        uint64_t carry = a[i - 1];
+        for (int64_t j = 0; j < len; j++) {
+            uint64_t value = ((uint64_t)words[j] << 32) + carry;
+            carry = value / base;
+            words[j] = (uint32_t)(value - carry * base);
+        }
+        for (uint32_t high = (uint32_t)carry; high > 0; high /= base)
+            words[len++] = high % base;
+    }
     char *p = out + width;
-    while (n > 0 && t[n - 1] == 0) n--;
-    while (n > 0) {
-        uint64_t rem = 0;
-        for (int64_t i = n - 1; i >= 0; i--) { uint64_t cur = (rem << 32) | t[i]; t[i] = (uint32_t)(cur / 1000000000u); rem = cur % 1000000000u; }
-        while (n > 0 && t[n - 1] == 0) n--;
-        for (int k = 0; k < 9 && p > out; k++) { *--p = (char)('0' + rem % 10); rem /= 10; }
+    for (int64_t j = 0; j < len; j++) {
+        uint32_t word = words[j];
+        for (int k = 0; k < 9 && p > out; k++) {
+            *--p = (char)('0' + word % 10);
+            word /= 10;
+        }
     }
     memset(out, '0', (size_t)(p - out));
-    free(t);
+    if (words != local) free(words);
 }
 
 /* x (0 <= x < 10^width, and below the square of level i's power) as exactly width digits */

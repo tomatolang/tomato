@@ -21,13 +21,34 @@ static void fill(uint32_t *a, int64_t n, int kind) {
     if (kind == 3) for (int64_t i = 0; i < n / 2; i++) a[i] = 0;      /* a zero low half */
     if (kind == 4) for (int64_t i = n / 2; i < n; i++) a[i] = 0;      /* leading zero limbs inside the operand */
 }
+/* Independent reference: repeated division of the binary limbs by 10^9. */
+static void reference_decimal(const uint32_t *a, int64_t n, char *out, int64_t width) {
+    uint32_t *limbs = malloc((size_t)(n ? n : 1) * sizeof(*limbs));
+    memcpy(limbs, a, (size_t)n * sizeof(*limbs));
+    char *p = out + width;
+    while (n > 0) {
+        uint64_t rem = 0;
+        for (int64_t i = n; i > 0; i--) {
+            uint64_t value = (rem << 32) | limbs[i - 1];
+            limbs[i - 1] = (uint32_t)(value / 1000000000u);
+            rem = value % 1000000000u;
+        }
+        while (n > 0 && limbs[n - 1] == 0) n--;
+        for (int k = 0; k < 9 && p > out; k++) {
+            *--p = (char)('0' + rem % 10);
+            rem /= 10;
+        }
+    }
+    memset(out, '0', (size_t)(p - out));
+    free(limbs);
+}
 /* str(x) against the plain loop over the whole number, and int(str(x)) == x */
 static void check_dec(const uint32_t *a, int64_t n, int sign) {
     int64_t x = int_make(sign, a, n);
     IntView v; int_view(x, &v);
     char *want = malloc((size_t)v.n * 10 + 3);
     int64_t w = v.n * 10;
-    dec_base(v.d, v.n, want + 1, w);
+    reference_decimal(v.d, v.n, want + 1, w);
     int64_t pos = 1;
     while (pos < w && want[pos] == '0') pos++;
     if (v.n && v.sign < 0) want[--pos] = '-';
