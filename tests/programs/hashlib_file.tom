@@ -1,5 +1,5 @@
 # hashlib.sha256_file (stage 1 of docs/shell-to-tomato-plan.md): the digest of a file read by the runtime in pieces, compared with the vectors of
-# the standard and with the Hash class (written in Tomato) at every size where the padding changes and around the size of one piece (1 MiB).
+# the standard and with the Hash class (which compresses in C, with the same function) at every size where the padding changes and around the size of one piece (1 MiB).
 # The first input is a folder for this test's files.
 import hashlib
 import os

@@ -13419,6 +13419,15 @@ static void sha256_blocks(uint32_t *h, const unsigned char *p, size_t blocks) {
     }
 #undef ROR32
 }
+/* hashlib's sha256 and sha224 (std/hashlib.tom): run the compression function over count whole 64-byte blocks of data, starting at byte
+ * start, on the eight words of state (a list[int] of small ints, changed in place). The Tomato code has checked start and count. */
+void tomato_sha256_blocks(void *state, void *data, int64_t start, int64_t count) {
+    List *l = state;
+    uint32_t h[8];
+    for (int i = 0; i < 8; i++) h[i] = (uint32_t)(LIST_SLOT(l, i, int64_t) >> 1);
+    sha256_blocks(h, (const unsigned char *)((Str *)data)->data + start, (size_t)count);
+    for (int i = 0; i < 8; i++) LIST_SLOT(l, i, int64_t) = int_mk_small(h[i]);
+}
 /* the SHA-256 of the file at path, as 64 hex digits pushed onto out: read in chunks, so a file of any size takes 1 MiB. 0 or a kind. */
 int64_t tomato_sha256_file(void *path, void *out) {
     FILE *f = fopen(((Str *)path)->data, "rb");

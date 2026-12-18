@@ -1,4 +1,5 @@
-# Incremental SHA-256, SHA-224, SHA-1 and MD5. SHA-1 and MD5 are not collision resistant. Data and digests are `bytes`:
+# Incremental SHA-256, SHA-224, SHA-1 and MD5. SHA-1 and MD5 are not collision resistant. SHA-256 and SHA-224 compress their blocks in C
+# (the runtime's function that sha256_file also uses); SHA-1 and MD5 are written in Tomato. Data and digests are `bytes`:
 #
 #     h = hashlib.sha256(b'hello')
 #     h.update(b' world')
@@ -8,6 +9,7 @@
 #     print(hashlib.sha256_file('big.tar.gz'))   # the digest of a whole file as hex text, without holding it (new, unstable)
 import utf8
 !tomato_sha256_file(path: str, out: list[str]) -> int
+!tomato_sha256_blocks(state: list[int], data: bytes, start: int, count: int)
 !tomato_os_error(what: str) -> str
 !tomato_os_kind() -> int
 
@@ -16,6 +18,11 @@ def _rotr(x: int, n: int) -> int:
 
 def _rotl(x: int, n: int) -> int:
     return ((x << n) | (x >> (32 - n))) & 4294967295
+
+# Compresses the first count whole blocks of data into state (in C, the function sha256_file uses). A function of the module, not a method of Hash:
+# a class of std that calls the runtime may have no public field (dev/checks.tom).
+def _sha256_blocks(state: list[int], data: bytes, count: int):
+    !tomato_sha256_blocks(state, data, 0, count)
 
 export class Hash:
     name: str = ''
@@ -54,11 +61,14 @@ export class Hash:
     def update(self, data: bytes):
         self.length += len(data)
         self.buffer = self.buffer + data
-        pos = 0
-        while pos + 64 <= len(self.buffer):
-            self._block(self.buffer[pos:pos+64])
-            pos += 64
-        self.buffer = self.buffer[pos:]
+        blocks = len(self.buffer) // 64
+        if self.name == 'sha256' or self.name == 'sha224':
+            if blocks > 0:
+                _sha256_blocks(self.state, self.buffer, blocks)
+        else:
+            for i in range(blocks):
+                self._block(self.buffer[i * 64:i * 64 + 64])
+        self.buffer = self.buffer[blocks * 64:]
 
     def update_text(self, text: str):
         self.update(utf8.encode(text))
@@ -90,10 +100,8 @@ export class Hash:
     def _block(self, block: bytes):
         if self.name == 'sha1':
             self._sha1(block)
-        elif self.name == 'md5':
-            self._md5(block)
         else:
-            self._sha256(block)
+            self._md5(block)
 
     def _sha1(self, block: bytes):
         w: list[int] = []
@@ -127,45 +135,6 @@ export class Hash:
             b = a
             a = t
         self.state = [(self.state[0] + a) & 4294967295, (self.state[1] + b) & 4294967295, (self.state[2] + c) & 4294967295, (self.state[3] + d) & 4294967295, (self.state[4] + e) & 4294967295]
-
-    def _sha256(self, block: bytes):
-        k: list[int] = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298]
-        w: list[int] = []
-        for i in range(16):
-            j = 4 * i
-            w.append((block[j] << 24) | (block[j+1] << 16) | (block[j+2] << 8) | block[j+3])
-        for i in range(16, 64):
-            x = w[i-15]
-            y = w[i-2]
-            s0 = _rotr(x, 7) ^ _rotr(x, 18) ^ (x >> 3)
-            s1 = _rotr(y, 17) ^ _rotr(y, 19) ^ (y >> 10)
-            w.append((w[i-16] + s0 + w[i-7] + s1) & 4294967295)
-        a = self.state[0]
-        b = self.state[1]
-        c = self.state[2]
-        d = self.state[3]
-        e = self.state[4]
-        f = self.state[5]
-        g = self.state[6]
-        h = self.state[7]
-        for i in range(64):
-            s1 = _rotr(e, 6) ^ _rotr(e, 11) ^ _rotr(e, 25)
-            ch = (e & f) ^ ((e ^ 4294967295) & g)
-            t1 = (h + s1 + ch + k[i] + w[i]) & 4294967295
-            s0 = _rotr(a, 2) ^ _rotr(a, 13) ^ _rotr(a, 22)
-            maj = (a & b) ^ (a & c) ^ (b & c)
-            t2 = (s0 + maj) & 4294967295
-            h = g
-            g = f
-            f = e
-            e = (d + t1) & 4294967295
-            d = c
-            c = b
-            b = a
-            a = (t1 + t2) & 4294967295
-        vals = [a, b, c, d, e, f, g, h]
-        for i in range(8):
-            self.state[i] = (self.state[i] + vals[i]) & 4294967295
 
     def _md5(self, block: bytes):
         k: list[int] = [3614090360, 3905402710, 606105819, 3250441966, 4118548399, 1200080426, 2821735955, 4249261313, 1770035416, 2336552879, 4294925233, 2304563134, 1804603682, 4254626195, 2792965006, 1236535329, 4129170786, 3225465664, 643717713, 3921069994, 3593408605, 38016083, 3634488961, 3889429448, 568446438, 3275163606, 4107603335, 1163531501, 2850285829, 4243563512, 1735328473, 2368359562, 4294588738, 2272392833, 1839030562, 4259657740, 2763975236, 1272893353, 4139469664, 3200236656, 681279174, 3936430074, 3572445317, 76029189, 3654602809, 3873151461, 530742520, 3299628645, 4096336452, 1126891415, 2878612391, 4237533241, 1700485571, 2399980690, 4293915773, 2240044497, 1873313359, 4264355552, 2734768916, 1309151649, 4149444226, 3174756917, 718787259, 3951481745]

@@ -1,0 +1,28 @@
+# hashlib's sha256 and sha224 compress whole blocks in C (tomato_sha256_blocks, the function sha256_file uses). The digests of big inputs, of
+# inputs fed in uneven pieces, of bytes above 127 and of copies must be what Python's hashlib gives (the expected output was made with it).
+import hashlib
+
+def pattern(size: int) -> bytes:
+    return bytes([(i * 7 + (i // 251) * 13 + 3) % 256 for i in range(size)])
+
+@main
+def main():
+    for size in [0, 1, 63, 64, 65, 127, 128, 129, 4096, 100000, 732000]:
+        data = pattern(size)
+        print(size, hashlib.sha256(data).hexdigest(), hashlib.sha224(data).hexdigest())
+    data = pattern(5000)
+    for step in [1, 7, 63, 64, 65, 100, 1000]:
+        h = hashlib.sha256()
+        g = hashlib.sha224()
+        pos = 0
+        while pos < len(data):
+            h.update(data[pos:pos + step])
+            g.update(data[pos:pos + step])
+            pos += step
+        print('pieces', step, h.hexdigest(), g.hexdigest())
+    h = hashlib.sha256(pattern(3000))
+    c = h.copy()
+    h.update(pattern(10))
+    print('copy', c.hexdigest(), h.hexdigest())
+    c.update(pattern(10))
+    print('copy again', c.hexdigest() == h.hexdigest(), len(c.buffer), c.length)

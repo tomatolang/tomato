@@ -209,6 +209,7 @@ re_fuzz
 re_scan
 wave2_bytes
 hashlib_vectors
+hashlib_native
 hmac_vectors
 struct_ints
 hashlib_browser
