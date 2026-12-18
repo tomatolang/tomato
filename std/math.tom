@@ -748,14 +748,24 @@ export def copysign(x: int | float, y: int | float) -> float:
         return -magnitude
     return magnitude
 
+# the product lo * (lo + 1) * ... * hi (lo <= hi), by halving the range so that the big multiplications are between
+# numbers of similar size (a product tree, much faster than one factor at a time for large ranges)
+def _prod_range(lo: int, hi: int) -> int:
+    if hi - lo < 8:
+        r = lo
+        for i in range(lo + 1, hi + 1):
+            r *= i
+        return r
+    mid = (lo + hi) // 2
+    return _prod_range(lo, mid) * _prod_range(mid + 1, hi)
+
 # n! (factorial(0) is 1); a negative n raises a ValueError
 export def factorial(n: int) -> int:
     if n < 0:
         raise ValueError(f'factorial needs a number that is not negative, but got {n}', 'E420')
-    result = 1
-    for i in range(2, n + 1):
-        result *= i
-    return result
+    if n < 2:
+        return 1
+    return _prod_range(2, n)
 
 # the number of ways to choose k of n items (comb) and to line up k of n items (perm); 0 when k > n
 export def comb(n: int, k: int) -> int:
@@ -766,20 +776,20 @@ export def comb(n: int, k: int) -> int:
     m = k
     if n - k < m:
         m = n - k
-    result = 1
-    for i in range(1, m + 1):
-        result = result * (n - m + i) // i
-    return result
+    if m == 0:
+        return 1
+    if m == 1:
+        return n
+    return _prod_range(n - m + 1, n) // _prod_range(2, m)
 
 export def perm(n: int, k: int) -> int:
     if n < 0 or k < 0:
         raise ValueError(f'perm needs numbers that are not negative, but got {n} and {k}', 'E422')
     if k > n:
         return 0
-    result = 1
-    for i in range(n - k + 1, n + 1):
-        result *= i
-    return result
+    if k == 0:
+        return 1
+    return _prod_range(n - k + 1, n)
 
 # the number of bits in a whole number above 0 (found by halving the shift, so the cost is a few shifts of n)
 def _bit_length(n: int) -> int:

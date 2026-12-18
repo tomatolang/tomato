@@ -1,0 +1,75 @@
+# factorial, comb and perm multiply by a product tree; their results must equal the one-factor-at-a-time definitions
+from math import factorial, comb, perm
+
+def fact_loop(n: int) -> int:
+    result = 1
+    for i in range(2, n + 1):
+        result *= i
+    return result
+
+def comb_loop(n: int, k: int) -> int:
+    if k > n:
+        return 0
+    m = k
+    if n - k < m:
+        m = n - k
+    result = 1
+    for i in range(1, m + 1):
+        result = result * (n - m + i) // i
+    return result
+
+def perm_loop(n: int, k: int) -> int:
+    if k > n:
+        return 0
+    result = 1
+    for i in range(n - k + 1, n + 1):
+        result *= i
+    return result
+
+@main
+def main():
+    bad = 0
+    for n in range(0, 70):
+        if factorial(n) != fact_loop(n):
+            bad += 1
+        for k in range(0, 75):
+            if comb(n, k) != comb_loop(n, k):
+                bad += 1
+            if perm(n, k) != perm_loop(n, k):
+                bad += 1
+    print('small mismatches', bad)
+    bad = 0
+    for n in [99, 100, 101, 127, 128, 129, 255, 256, 257, 1000, 1023, 1024, 1025, 2000]:
+        if factorial(n) != fact_loop(n):
+            bad += 1
+        for k in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 100, n // 3, n // 2, n // 2 + 1, n - 9, n - 8, n - 2, n - 1, n, n + 1]:
+            if k < 0:
+                continue
+            if comb(n, k) != comb_loop(n, k):
+                bad += 1
+            if perm(n, k) != perm_loop(n, k):
+                bad += 1
+    print('large mismatches', bad)
+    print(factorial(0), factorial(1), factorial(2), factorial(9), factorial(10), factorial(11), factorial(25))
+    print(len(str(factorial(20000))), factorial(5000) % 1000000007, comb(40000, 20000) % 1000000007, perm(30000, 15000) % 1000000007)
+    print(comb(10, 0), comb(10, 1), comb(10, 9), comb(10, 10), comb(10, 11), perm(10, 0), perm(10, 1), perm(10, 10), perm(10, 11))
+    try:
+        print(factorial(-1))
+    catch ValueError as e:
+        print('factorial', e.message)
+    try:
+        print(comb(-1, 0))
+    catch ValueError as e:
+        print('comb', e.message)
+    try:
+        print(comb(3, -1))
+    catch ValueError as e:
+        print('comb', e.message)
+    try:
+        print(perm(-2, 1))
+    catch ValueError as e:
+        print('perm', e.message)
+    try:
+        print(perm(2, -1))
+    catch ValueError as e:
+        print('perm', e.message)

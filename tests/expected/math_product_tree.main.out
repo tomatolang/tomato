@@ -1,0 +1,10 @@
+small mismatches 0
+large mismatches 0
+1 1 2 362880 3628800 39916800 15511210043330985984000000
+77338 541108809 990659852 590742607
+1 10 10 1 0 1 10 3628800 0
+factorial factorial needs a number that is not negative, but got -1
+comb comb needs numbers that are not negative, but got -1 and 0
+comb comb needs numbers that are not negative, but got 3 and -1
+perm perm needs numbers that are not negative, but got -2 and 1
+perm perm needs numbers that are not negative, but got 2 and -1
