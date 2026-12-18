@@ -1,0 +1,86 @@
+# split() and rsplit() at white space are done in the runtime (on the UTF-8 bytes). They are checked here against the same loops written in
+# Tomato, over every kind of white space the runtime knows (ASCII, NEL, no-break space, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F,
+# U+205F, U+3000) and over text that looks like white space but is not (U+200B, U+180E, U+00C2, other characters with the same lead bytes), for
+# every maxsplit.
+def is_space(code: int) -> bool:
+    if code < 128:
+        return code == 32 or (code >= 9 and code <= 13) or (code >= 28 and code <= 31)
+    return code == 133 or code == 160 or code == 5760 or (code >= 8192 and code <= 8202) or code == 8232 or code == 8233 or code == 8239 or code == 8287 or code == 12288
+
+def ref_split(s: str, maxsplit: int) -> list[str]:
+    parts: list[str] = []
+    n = len(s)
+    i = 0
+    count = 0
+    while True:
+        while i < n and is_space(ord(s[i])):
+            i += 1
+        if i == n:
+            break
+        if maxsplit >= 0 and count == maxsplit:
+            parts.append(s[i:])
+            break
+        j = i
+        while j < n and not is_space(ord(s[j])):
+            j += 1
+        parts.append(s[i:j])
+        count += 1
+        i = j
+    return parts
+
+def ref_rsplit(s: str, maxsplit: int) -> list[str]:
+    parts: list[str] = []
+    i = len(s)
+    count = 0
+    while True:
+        while i > 0 and is_space(ord(s[i - 1])):
+            i -= 1
+        if i == 0:
+            break
+        if maxsplit >= 0 and count == maxsplit:
+            parts.append(s[:i])
+            break
+        j = i
+        while j > 0 and not is_space(ord(s[j - 1])):
+            j -= 1
+        parts.append(s[j:i])
+        count += 1
+        i = j
+    parts.reverse()
+    return parts
+
+@main
+def main():
+    # fixed cases
+    print('  a  b\tc\n'.split(None, 1), 'a'.split(None, 0), '  a  b '.split(None, 0), ' '.split(None, 3))
+    print('  a  b\tc\n'.rsplit('', 1), 'a'.rsplit('', 0), '  a  b '.rsplit('', 0), ' '.rsplit('', 3))
+    print('a b c d'.split(None, 2), 'a b c d'.rsplit('', 2), 'a b c d'.split(None, -1), 'a b c d'.rsplit('', -5))
+    nb = chr(160)
+    ideo = chr(12288)
+    print(('x' + nb + 'y' + ideo + ideo + 'z').split(), ('x' + nb + 'y' + ideo + ideo + 'z').rsplit('', 1))
+    print((chr(8232) + 'é' + chr(5760) + 'ü' + chr(133)).split(), (chr(8232) + 'é' + chr(5760) + 'ü' + chr(133)).rsplit())
+    print(('a' + chr(8203) + 'b ' + chr(6158) + 'c').split())
+    print(len(('word ' * 20000).split(None, 15000)), len(('word ' * 20000).rsplit('', 15000)))
+    # every kind of white space against the loops above: every pair, between two words, with every maxsplit
+    marks = [' ', '\t', '\n', chr(11), chr(12), '\r', chr(28), chr(31), chr(133), chr(160), chr(5760), chr(8192), chr(8202), chr(8232), chr(8233), chr(8239), chr(8287), chr(12288)]
+    others = ['a', 'é', chr(8203), chr(6158), chr(194), chr(8191), chr(8203), chr(8288), chr(12287), chr(12289), chr(5759), chr(5761), chr(8231), chr(8234), chr(128), chr(159), chr(161), '𝒳', '世']
+    pool = marks + others
+    state = 12345
+    checked = 0
+    bad = 0
+    for round in range(20000):
+        text = ''
+        state = (state * 1103515245 + 12345) & 2147483647
+        length = (state >> 8) % 12
+        for _ in range(length):
+            state = (state * 1103515245 + 12345) & 2147483647
+            text += pool[(state >> 8) % len(pool)]
+        for m in [-1, 0, 1, 2, 3, 7]:
+            checked += 1
+            if text.split(None, m) != ref_split(text, m) or text.rsplit('', m) != ref_rsplit(text, m):
+                bad += 1
+                if bad < 5:
+                    print('mismatch', text.encode(), m)
+        if text.split() != ref_split(text, -1):
+            bad += 1
+    print(checked, 'cases,', bad, 'mismatches')

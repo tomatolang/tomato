@@ -295,3 +295,4 @@ catch_name_reuse
 tarfile_messages
 signal_notice
 math_gcd
+text_split_native

@@ -5059,6 +5059,127 @@ void *tomato_bytes_decode(void *b, int64_t ascii, int64_t replace) {
 }
 
 void *tomato_list_new(int64_t type) { return tomato_alloc((int64_t)sizeof(List), type); }
+/* s.split() and s.rsplit() with no separator (std/builtin/text.tom): the white space that _is_space counts, as UTF-8 (ASCII 9-13, 28-31 and 32;
+ * U+0085, U+00A0, U+1680, U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000). The number of bytes of the white-space character that starts at
+ * d[i] (i < n), or 0 when it is not one. The text is valid UTF-8, so the continuation bytes are there. */
+static int ws_at(const unsigned char *d, int64_t i, int64_t n) {
+    unsigned char c = d[i];
+    if (c < 0x80) return (c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31)) ? 1 : 0;
+    if (c == 0xC2) return (i + 1 < n && (d[i + 1] == 0x85 || d[i + 1] == 0xA0)) ? 2 : 0;
+    if (i + 2 >= n) return 0;
+    if (c == 0xE1) return (d[i + 1] == 0x9A && d[i + 2] == 0x80) ? 3 : 0;
+    if (c == 0xE2) {
+        unsigned char b = d[i + 1], e = d[i + 2];
+        if (b == 0x80) return ((e >= 0x80 && e <= 0x8A) || e == 0xA8 || e == 0xA9 || e == 0xAF) ? 3 : 0;
+        if (b == 0x81) return e == 0x9F ? 3 : 0;
+        return 0;
+    }
+    if (c == 0xE3) return (d[i + 1] == 0x80 && d[i + 2] == 0x80) ? 3 : 0;
+    return 0;
+}
+/* The same for the character that ends just before d[j] (j > 0). */
+static int ws_before(const unsigned char *d, int64_t j) {
+    unsigned char c = d[j - 1];
+    if (c < 0x80) return (c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31)) ? 1 : 0;
+    if (j >= 2 && d[j - 2] == 0xC2) return (c == 0x85 || c == 0xA0) ? 2 : 0;
+    if (j >= 3) {
+        unsigned char a = d[j - 3], b = d[j - 2];
+        if (a == 0xE1) return (b == 0x9A && c == 0x80) ? 3 : 0;
+        if (a == 0xE2) {
+            if (b == 0x80) return ((c >= 0x80 && c <= 0x8A) || c == 0xA8 || c == 0xA9 || c == 0xAF) ? 3 : 0;
+            if (b == 0x81) return c == 0x9F ? 3 : 0;
+            return 0;
+        }
+        if (a == 0xE3) return (b == 0x80 && c == 0x80) ? 3 : 0;
+    }
+    return 0;
+}
+/* What a byte can be, for the scans from the left: 1 (ASCII white space), 2 (the first byte of a white-space character that is longer than a byte:
+ * C2, E1, E2, E3; ws_at says), else 0. ws_last is for the scans from the right: 1 for ASCII white space, 2 for a byte that can end a longer one. */
+static inline int ws_kind(unsigned char c) {
+    if (c < 0x80) return (c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31)) ? 1 : 0;
+    return (c == 0xC2 || c == 0xE1 || c == 0xE2 || c == 0xE3) ? 2 : 0;
+}
+static inline int ws_last(unsigned char c) {
+    if (c < 0x80) return (c == 32 || (c >= 9 && c <= 13) || (c >= 28 && c <= 31)) ? 1 : 0;
+    return ((c >= 0x80 && c <= 0x8A) || c == 0x9F || c == 0xA0 || c == 0xA8 || c == 0xA9 || c == 0xAF) ? 2 : 0;
+}
+/* The piece d[i..j): its characters are its bytes when the whole text is ASCII (ascii), so the count is not made again. */
+static void *ws_piece(const unsigned char *d, int64_t i, int64_t j, int ascii) {
+    if (!ascii) return str_new((const char *)d + i, j - i);
+    Str *p = str_alloc(j - i);
+    memcpy(p->data, d + i, (size_t)(j - i));
+    p->chars = j - i;
+    return p;
+}
+/* Pushes onto out (a list[str] made by the caller) the pieces of src between runs of white space, the empty ones dropped. At most maxsplit splits
+ * (all of them when it is negative); then the rest of the text is the last piece: from the left, from its first character to the end of src;
+ * from the right (from_right not 0), from the start of src to its last character that is not white space, and the pieces are in the order of src. */
+int64_t tomato_str_split_words(void *src, void *out, int64_t maxsplit, int64_t from_right) {
+    Str *s = src;
+    const unsigned char *d = (const unsigned char *)s->data;
+    int64_t n = s->bytes, i, count = 0;
+    int ascii = s->chars == s->bytes;
+    if (!from_right) {
+        i = 0;
+        for (;;) {
+            int w;
+            for (;;) {                                  /* skip white space */
+                unsigned char k = i < n ? ws_kind(d[i]) : 0;
+                if (k == 1) i++;
+                else if (k == 2 && (w = ws_at(d, i, n)) != 0) i += w;
+                else break;
+            }
+            if (i == n) break;
+            if (maxsplit >= 0 && count == maxsplit) {
+                *(void **)tomato_list_push(out, 8) = ws_piece(d, i, n, ascii);
+                break;
+            }
+            int64_t j = i;
+            for (;;) {                                  /* to the next white space */
+                while (j < n && ws_kind(d[j]) == 0) j++;
+                if (j == n || ws_kind(d[j]) == 1 || ws_at(d, j, n) != 0) break;
+                j++;
+            }
+            *(void **)tomato_list_push(out, 8) = ws_piece(d, i, j, ascii);
+            count++;
+            i = j;
+        }
+        return 0;
+    }
+    List *l = out;
+    int64_t first = l->len;
+    i = n;
+    for (;;) {
+        int w;
+        for (;;) {
+            unsigned char k = i > 0 ? ws_last(d[i - 1]) : 0;
+            if (k == 1) i--;
+            else if (k == 2 && (w = ws_before(d, i)) != 0) i -= w;
+            else break;
+        }
+        if (i == 0) break;
+        if (maxsplit >= 0 && count == maxsplit) {
+            *(void **)tomato_list_push(out, 8) = ws_piece(d, 0, i, ascii);
+            break;
+        }
+        int64_t j = i;                                  /* j is 0 or just after a white-space character, so it is the start of a character */
+        for (;;) {
+            while (j > 0 && ws_last(d[j - 1]) == 0) j--;
+            if (j == 0 || ws_last(d[j - 1]) == 1 || ws_before(d, j) != 0) break;
+            j--;
+        }
+        *(void **)tomato_list_push(out, 8) = ws_piece(d, j, i, ascii);
+        count++;
+        i = j;
+    }
+    for (int64_t a = first, b = l->len - 1; a < b; a++, b--) {       /* reverse what was pushed */
+        void *t = LIST_SLOT(l, a, void *);
+        LIST_SLOT(l, a, void *) = LIST_SLOT(l, b, void *);
+        LIST_SLOT(l, b, void *) = t;
+    }
+    return 0;
+}
 
 /* Makes room for one more element and returns the address of its slot; the caller stores the element. */
 COLD static void list_grow(List *x, int64_t elem_size) {

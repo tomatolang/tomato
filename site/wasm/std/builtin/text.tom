@@ -1,6 +1,9 @@
 # Text helpers the compiler calls for str methods and for printing strings inside containers. Part of the built-ins
 # (std/builtin/).
 
+# split() and rsplit() at white space are done in C (the runtime), on the UTF-8 bytes: this file's _is_space, below, says what is white space
+!tomato_str_split_words(s: str, out: list[str], maxsplit: int, from_right: int) -> int
+
 # The text of a string inside a printed list, dict or set, quoted the way Python shows it: 'abc'.
 def _quote(s: str) -> str:
     q = '"' if "'" in s and '"' not in s else "'"
@@ -140,42 +143,15 @@ def _str_rpartition(s: str, sep: str) -> tuple[str, str, str]:
 # pieces at the ends and between are dropped, so '' and '   ' give []
 def _str_split_words(s: str) -> list[str]:
     parts: list[str] = []
-    n = len(s)
-    i = 0
-    while i < n:
-        while i < n and _is_space(ord(s[i])):
-            i += 1
-        if i == n:
-            break
-        j = i
-        while j < n and not _is_space(ord(s[j])):
-            j += 1
-        parts.append(s[i:j])
-        i = j
+    !tomato_str_split_words(s, parts, -1, 0)
     return parts
 
 # s.split(sep, maxsplit): split at most maxsplit times, from the left (all of them for a negative maxsplit); sep None splits at runs of
 # white space and drops the empty pieces (the rest of the text after the last split is kept whole, with its end); an empty sep is an error
 def _str_split(s: str, sep: str | None = None, maxsplit: int = -1) -> list[str]:
     parts: list[str] = []
-    n = len(s)
     if sep is None:
-        i = 0
-        count = 0
-        while True:
-            while i < n and _is_space(ord(s[i])):
-                i += 1
-            if i == n:
-                break
-            if maxsplit >= 0 and count == maxsplit:
-                parts.append(s[i:])
-                break
-            j = i
-            while j < n and not _is_space(ord(s[j])):
-                j += 1
-            parts.append(s[i:j])
-            count += 1
-            i = j
+        !tomato_str_split_words(s, parts, maxsplit, 0)
         return parts
     if sep == '':
         raise ValueError('an empty text cannot be used to split', 'E15')
@@ -196,23 +172,7 @@ def _str_split(s: str, sep: str | None = None, maxsplit: int = -1) -> list[str]:
 def _str_rsplit(s: str, sep: str = '', maxsplit: int = -1) -> list[str]:
     parts: list[str] = []
     if sep == '':
-        i = len(s)
-        count = 0
-        while True:
-            while i > 0 and _is_space(ord(s[i - 1])):
-                i -= 1
-            if i == 0:
-                break
-            if maxsplit >= 0 and count == maxsplit:
-                parts.append(s[:i])
-                break
-            j = i
-            while j > 0 and not _is_space(ord(s[j - 1])):
-                j -= 1
-            parts.append(s[j:i])
-            count += 1
-            i = j
-        parts.reverse()
+        !tomato_str_split_words(s, parts, maxsplit, 1)
         return parts
     end = len(s)
     count = 0
