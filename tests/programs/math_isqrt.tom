@@ -1,0 +1,67 @@
+# isqrt, exactly, at every size: perfect squares and r*r-1, r*r+1, r*r+2r, r*r+2r+1 for roots around the limb sizes (32, 64, the
+# small/big boundary 2^62) and up to tens of thousands of bits, and pseudo-random numbers whose root is printed as a hash.
+# Expected output computed with Python 3 (math.isqrt).
+from math import isqrt
+
+def mix(h: int, r: int) -> int:
+    return (h * 1000003 + r % 1000000007) % 2305843009213693951
+
+# a pseudo-random number of 64 * words bits (the top word is never zero) from a 64-bit linear congruential generator
+def noise(seed: int, words: int) -> int:
+    x = seed
+    n = 1
+    for i in range(words):
+        x = (x * 6364136223846793005 + 1442695040888963407) % 18446744073709551616
+        n = (n << 64) | x
+    return n
+
+def check_root(r: int) -> int:
+    bad = 0
+    q = r * r
+    if isqrt(q) != r:
+        bad += 1
+    if r > 0 and isqrt(q + 1) != r:
+        bad += 1
+    if isqrt(q + 2 * r) != r:
+        bad += 1
+    if isqrt(q + 2 * r + 1) != r + 1:
+        bad += 1
+    if r > 0 and isqrt(q - 1) != r - 1:
+        bad += 1
+    return bad
+
+def squares():
+    bad = 0
+    count = 0
+    for k in [0, 1, 2, 3, 5, 7, 15, 16, 17, 30, 31, 32, 33, 61, 62, 63, 64, 65, 95, 96, 97, 127, 128, 129, 200, 500, 1000, 4096, 10000, 40000]:
+        p = 1 << k
+        for r in [p - 1, p, p + 1, 3 * p, 3 * p - 1, p + p // 3, 10 ** (k // 3), 10 ** (k // 3) - 1, 7 ** (k // 3 + 1)]:
+            if r >= 0:
+                bad += check_root(r)
+                count += 5
+    for seed in range(1, 40):
+        for words in [1, 2, 3, 5, 17, 100]:
+            bad += check_root(noise(seed, words))
+            count += 5
+    print('square checks', count, 'bad', bad)
+
+def hashes():
+    h = 0
+    for seed in range(1, 60):
+        for words in [1, 2, 3, 4, 7, 20, 64, 200]:
+            h = mix(h, isqrt(noise(seed, words)))
+    print('random roots', h)
+    for words in [500, 2000, 5000]:
+        n = noise(words, words)
+        r = isqrt(n)
+        print(words, r % 1000000007, r * r <= n and n < (r + 1) * (r + 1))
+    # small numbers one by one
+    s = 0
+    for n in range(0, 20000):
+        s = mix(s, isqrt(n))
+    print('small', s)
+
+@main
+def main():
+    squares()
+    hashes()

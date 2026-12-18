@@ -781,19 +781,42 @@ export def perm(n: int, k: int) -> int:
         result *= i
     return result
 
-# the whole part of the square root of n, exactly, for any size of n
+# the number of bits in a whole number above 0 (found by halving the shift, so the cost is a few shifts of n)
+def _bit_length(n: int) -> int:
+    w = 32
+    while (n >> w) > 0:
+        w = w * 2
+    bits = 1
+    while w >= 1:
+        if (n >> w) > 0:
+            n = n >> w
+            bits += w
+        w = w // 2
+    return bits
+
+# the whole part of the square root of n, exactly, for any size of n: Newton's method that doubles its precision
+# at each step (as Python's math.isqrt), so only the last division is as large as the root and the cost is
+# about that of one division of n by its root
 export def isqrt(n: int) -> int:
     if n < 0:
         raise ValueError(f'isqrt needs a number that is not negative, but got {n}', 'E423')
     if n < 2:
         return n
-    # Newton's method from a guess that is not below the root (a power of ten with half the digits of n, rounded up)
-    x = 10 ** ((len(str(n)) + 1) // 2)
-    while True:
-        y = (x + n // x) // 2
-        if y >= x:
-            return x
-        x = y
+    if n < 4:
+        return 1
+    c = (_bit_length(n) - 1) // 2
+    a = 1
+    d = 0
+    s = _bit_length(c) - 1
+    while s >= 0:
+        prev = d
+        d = c >> s
+        a = (a << (d - prev - 1)) + (n >> (2 * c - prev - d + 1)) // a
+        s -= 1
+    # a is now the root or one more
+    if a * a > n:
+        return a - 1
+    return a
 
 # the sum of floats without the rounding errors of adding them one by one (Shewchuk's algorithm, as Python's fsum):
 # fsum([0.1] * 10) is 1.0
