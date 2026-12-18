@@ -87,9 +87,87 @@ def _powmod(base: int, exponent: int, modulus: int) -> int:
         remaining = remaining // 2
     return result
 
-# Miller-Rabin primality test. The witnesses 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31 and 37 are a proven
-# deterministic set for every n below 3.3 * 10^24, so the answer is exact for all 64-bit integers.
-# From 2^64 up it uses the first 20 primes (2 to 71) instead, which is a strong probabilistic test, not a proof.
+# The Jacobi symbol (a / n) for an odd n > 0: 1, -1, or 0 when a and n share a factor.
+def _jacobi(a: int, n: int) -> int:
+    a = a % n
+    result = 1
+    while a != 0:
+        while a % 2 == 0:
+            a = a // 2
+            m = n % 8
+            if m == 3 or m == 5:
+                result = -result
+        t = a
+        a = n
+        n = t
+        if a % 4 == 3 and n % 4 == 3:
+            result = -result
+        a = a % n
+    if n == 1:
+        return result
+    return 0
+
+# The strong Lucas probable-prime test with Selfridge's parameters (method A), the second half of the Baillie-PSW test.
+# n must be odd and greater than 1. D is the first of 5, -7, 9, -11, 13, ... with (D / n) = -1, then P = 1 and Q = (1 - D) / 4.
+# With n + 1 = d * 2^s, n passes when U_d = 0 or V_(d * 2^r) = 0 (mod n) for some 0 <= r < s.
+def _strong_lucas(n: int) -> bool:
+    root = isqrt(n)
+    if root * root == n:
+        return False
+    d = 5
+    while True:
+        j = _jacobi(d, n)
+        if j == -1:
+            break
+        if j == 0 and abs(d) != n:
+            return False
+        if d > 0:
+            d = -d - 2
+        else:
+            d = -d + 2
+    q = (1 - d) // 4
+    m = n + 1
+    s = 0
+    while m % 2 == 0:
+        m = m // 2
+        s += 1
+    bits: list[int] = []
+    while m > 0:
+        bits.append(m % 2)
+        m = m // 2
+    u = 1
+    v = 1
+    qk = q % n
+    i = len(bits) - 2
+    while i >= 0:
+        u = u * v % n
+        v = (v * v - 2 * qk) % n
+        qk = qk * qk % n
+        if bits[i] == 1:
+            nu = (u + v) % n
+            if nu % 2 == 1:
+                nu += n
+            nv = (d * u + v) % n
+            if nv % 2 == 1:
+                nv += n
+            u = nu // 2 % n
+            v = nv // 2 % n
+            qk = qk * q % n
+        i -= 1
+    if u == 0 or v == 0:
+        return True
+    for r in range(s - 1):
+        v = (v * v - 2 * qk) % n
+        if v == 0:
+            return True
+        qk = qk * qk % n
+    return False
+
+# Primality test. Below 2^64 it is the Miller-Rabin test with the witnesses 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31 and 37, a
+# proven deterministic set for every n below 3.3 * 10^24, so the answer is exact for all 64-bit integers.
+# From 2^64 up it runs Miller-Rabin with the first 20 primes (2 to 71) and then a strong Lucas test (the Baillie-PSW test
+# plus 19 more Miller-Rabin bases): a probabilistic test, not a proof, although no composite is known that passes Baillie-PSW.
+# Fixed Miller-Rabin bases alone can be fooled by a crafted composite, which the Lucas test catches.
 # Negative numbers, 0 and 1 are not prime.
 export def is_prime(n: int) -> bool:
     if n < 2:
@@ -119,6 +197,8 @@ export def is_prime(n: int) -> bool:
                 break
         if composite:
             return False
+    if n >= 18446744073709551616:
+        return _strong_lucas(n)
     return True
 
 # The smallest prime greater than n. Works for any int (next_prime(-5) is 2).

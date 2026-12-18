@@ -35,6 +35,9 @@ From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays 
   `tomato test`, `--test-seeds`, the REPL, the browser and programs with only pinned tasks use one worker.
   The provisional `@frozen` marker (U10) allows classes with sendable, `const` fields to cross between workers.
   Construction seals the instance, and subclasses must also be frozen.
+- `math.is_prime` is harder to fool from 2^64 up: after the Miller-Rabin test with the first 20 primes it runs a
+  strong Lucas test, as the Baillie-PSW test does. A crafted 131-digit Carmichael number passed the old test and
+  now returns `False`. Below 2^64 the answer is unchanged and exact. The behavior above 3.3 * 10^24 is not frozen (P67).
 
 ### Breaking changes
 

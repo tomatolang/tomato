@@ -12,3 +12,11 @@ def main():
     print(is_prime(9223372036854775783), is_prime(18446744073709551557), is_prime(18446744073709551615))
     print(is_prime(3825123056546413051), is_prime(4759123141), is_prime(1000000007 * 998244353))
     print(is_prime(2 ** 89 - 1), is_prime(2 ** 89 + 1), is_prime(2 ** 127 - 1), is_prime((2 ** 61 - 1) * (2 ** 31 - 1)))
+    # a 131-digit Carmichael number p1 * p2 * p3 (p2 = 73 (p1 - 1) + 1, p3 = 101 (p1 - 1) + 1) that passes Miller-Rabin
+    # with every one of the first 20 primes as the witness; only the strong Lucas test refuses it
+    p1 = 2315507347001729394087274701360232470948043
+    p2 = 169032036331126245768371053199296970379207067
+    p3 = 233866242047174668802814744837383479565752243
+    print(is_prime(p1), is_prime(p2), is_prime(p3), is_prime(p1 * p2 * p3))
+    print(is_prime(91534059565278937251179554766693197276918562563059072885628925619426568169952167860203296284224333336496317270688511177450702543083))
+    print(is_prime(18446744073709551629 ** 2), is_prime(18446744073709551629 * 18446744073709551653), is_prime(2 ** 521 - 1))
