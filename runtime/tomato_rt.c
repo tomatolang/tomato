@@ -9241,9 +9241,12 @@ void tomato_collect_cycles(void) {
         gc->freed++;
     }
     gc->roots_n = 0;
-    /* Tracing costs time in proportion to the graph reached, so wait for roots in proportion to it too: a big live
-     * graph is not rescanned every 10000 roots. */
-    gc->threshold = gc->work / 8 > 10000 ? gc->work / 8 : 10000;
+    /* Tracing costs time in proportion to the graph reached, so wait for roots in proportion to the part of it that stayed
+     * alive: a big live graph is not rescanned every 10000 roots. The freed objects are left out: scaling the whole trace
+     * grows the wait geometrically for a program that makes only cyclic garbage (it traces more than one object per root),
+     * and the garbage piles up with it. */
+    int64_t live = gc->work - gc->garbage_n;
+    gc->threshold = 2 * live > 10000 ? 2 * live : 10000;
 #ifdef THREADED_NATIVE
     if (running_island() == &main_island) event_gc_due = 1;
 #endif
