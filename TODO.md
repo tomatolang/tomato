@@ -10,3 +10,6 @@
 - Let callbacks passed through nested starts run on worker islands
   Carry the worker start-site proof through a callback parameter into nested starts (`start _connection(hub, conn, handle)` inside `serve(handle)`), and let `start handle(req)` through a proven value run on a worker, for both `fn` and `async fn` callbacks, so the std HTTP server can spread connections across cores (today both are pinned, correctly, on one island).
   Source: [Async function values](byre-app://task/tskJ0zFSfAPVNZ?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Add a repeat-one instruction to std/re's matcher
+  Add a repeat-one instruction to std/re's `_run` for greedy and lazy repeats of a single-character item. It would count the run natively and only backtrack to positions where the next literal can match, as Python's REPEAT_ONE does. findall `[0-9]+\.[0-9][0-9]` on the 17 MB CSV is 5.02 s against Python's 0.335 s, and `\d+` is 2.12 s against 0.555 s.
+  Source: [Regex first-char filter](byre-app://task/tskBbhyhHgOCZR?server=https://byre-biggie-davis.tailcecab.ts.net)

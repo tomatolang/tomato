@@ -631,19 +631,25 @@ def _word(c: str, flags: int) -> bool:
         return False
     return c == '_' or c.isalpha() or c.isdigit()
 
-def _category(c: str, category: int, flags: int) -> bool:
-    if c == '':
-        return False
-    ch = chr(category)
-    lower = ch.lower()
+# \d \w \s for a code point; category is the escape letter, and an upper-case one (D W S) is the complement. ASCII code points
+# are decided without making a one-character text.
+def _category(code: int, category: int, flags: int) -> bool:
+    complement = category < 97
+    letter = category + 32 if complement else category
     test = False
-    if lower == 'w':
-        test = _word(c, flags)
-    elif lower == 'd':
-        test = c.isdigit() and ((flags & ASCII) == 0 or ord(c) < 128)
+    if letter == 119:
+        if code < 128:
+            test = code == 95 or (code >= 48 and code <= 57) or (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+        else:
+            test = _word(chr(code), flags)
+    elif letter == 100:
+        if code < 128:
+            test = code >= 48 and code <= 57
+        else:
+            test = (flags & ASCII) == 0 and chr(code).isdigit()
     else:
-        test = _space(ord(c), flags)
-    return not test if ch != lower else test
+        test = _space(code, flags)
+    return not test if complement else test
 
 # \s: the characters Python's str.isspace() accepts (tab to carriage return, U+001C to U+001F, space, U+0085, U+00A0, U+1680,
 # U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000); the ASCII flag keeps only tab to carriage return and space.
@@ -669,6 +675,8 @@ def _equal(a: int, b: int, flags: int) -> bool:
 # simple upper case is upper() when that is one letter, else the titlecase when that is, else the letter itself (U+1F80 has
 # the simple upper case U+1F88, which is also its titlecase).
 def _simple_lower(c: int) -> int:
+    if c < 128:
+        return c + 32 if c >= 65 and c <= 90 else c
     if c == 304:
         return 105
     s = chr(c).lower()
@@ -677,6 +685,8 @@ def _simple_lower(c: int) -> int:
     return c
 
 def _simple_upper(c: int) -> int:
+    if c < 128:
+        return c - 32 if c >= 97 and c <= 122 else c
     ch = chr(c)
     s = ch.upper()
     if len(s) == 1:
@@ -707,7 +717,7 @@ def _class_match(spec: list[int], c: int, flags: int) -> bool:
         found = found or _range_contains(spec, _simple_lower(c)) or _range_contains(spec, _simple_upper(c))
     i = 1
     while i < len(spec) and spec[i] < 0:
-        if _category(chr(c), -spec[i] - 1, flags):
+        if _category(c, -spec[i] - 1, flags):
             found = True
         i += 2
     return not found if spec[0] != 0 else found
@@ -855,7 +865,7 @@ def _run(code: list[int], classes: list[list[int]], entry: int, chars: list[int]
             elif op == 3:
                 valid = _class_match(classes[a], c, flags)
             elif op == 9:
-                valid = _category(chr(c), a, flags)
+                valid = _category(c, a, flags)
             if valid:
                 pos += 1
                 pc = b
@@ -902,7 +912,117 @@ def _find_prefix(chars: list[int], prefix: list[int], start: int, endpos: int) -
     return -1
 
 
+# The code points that can begin a match, read from the compiled program: table gets an entry for each ASCII code point that can,
+# and the result is 1 when a code point of 128 or more can as well, 0 when none can, and -1 when a match can begin without
+# consuming a character (it can be empty, or it begins with a group reference), so that no start position can be skipped.
+# Zero-width steps (group marks, loop guards, assertions and lookarounds) are passed over: they only narrow where a match starts.
+def _first_chars(code: list[int], classes: list[list[int]], entry: int, table: list[bool]) -> int:
+    high = False
+    seen: list[bool] = [False] * (len(code) // 4)
+    work: list[int] = [entry]
+    while len(work) > 0:
+        pc = work.pop()
+        if seen[pc]:
+            continue
+        seen[pc] = True
+        at = pc * 4
+        op = code[at]
+        a = code[at + 1]
+        b = code[at + 2]
+        flags = code[at + 3]
+        if op == 8 or op == 12 or op == 14 or op == 4 or op == 10:
+            work.append(b)
+        elif op == 6:
+            work.append(a)
+            work.append(b)
+        elif op == 1:
+            for c in range(128):
+                if _equal(c, a, flags):
+                    table[c] = True
+            # ignoring case, a letter of 128 or more can equal an ASCII one (U+212A KELVIN SIGN is k, U+017F is s)
+            if a >= 128 or ((flags & IGNORECASE) != 0 and (flags & ASCII) == 0):
+                high = True
+        elif op == 2:
+            for c in range(128):
+                if c != 10 or (flags & DOTALL) != 0:
+                    table[c] = True
+            high = True
+        elif op == 3:
+            spec = classes[a]
+            for c in range(128):
+                if _class_match(spec, c, flags):
+                    table[c] = True
+            if spec[0] != 0 or ((flags & IGNORECASE) != 0 and (flags & ASCII) == 0):
+                high = True
+            i = 1
+            while i < len(spec):
+                if spec[i] < 0 or spec[i + 1] >= 128:
+                    high = True
+                i += 2
+        elif op == 9:
+            for c in range(128):
+                if _category(c, a, flags):
+                    table[c] = True
+            if (flags & ASCII) == 0 or chr(a) != chr(a).lower():
+                high = True
+        else:
+            return -1
+    return 1 if high else 0
+
+# the first index in [start, endpos) whose code point can begin a match (see _first_chars), or -1
+def _find_first(chars: list[int], table: list[bool], high: bool, start: int, endpos: int) -> int:
+    i = start
+    while i < endpos:
+        c = chars[i]
+        if c < 128:
+            if table[c]:
+                return i
+        elif high:
+            return i
+        i += 1
+    return -1
+
+
+# The code points of the text, decoded from its UTF-8 bytes: copying bytes is several times faster than taking each character
+# (17 MB of ASCII: 0.06 s against 0.33 s). A text that is not well-formed UTF-8 (read from a file, it can hold any bytes) is
+# taken a character at a time, so that every code point is the one ord gives.
 def _codes(text: str) -> list[int]:
+    data = text.encode()
+    n = len(text)
+    size = len(data)
+    result: list[int] = [0] * n
+    if size == n:
+        # no continuation bytes: ASCII, unless a byte of 128 or more stands alone (malformed, like Latin-1 text read as UTF-8)
+        i = 0
+        for x in data:
+            if x >= 128:
+                return _codes_slow(text)
+            result[i] = x
+            i += 1
+        return result
+    k = 0
+    i = 0
+    while k < size:
+        x = data[k]
+        if x < 128:
+            result[i] = x
+            k += 1
+        else:
+            width = 2 if x < 224 else (3 if x < 240 else 4)
+            if x < 192 or x >= 248 or k + width > size:
+                return _codes_slow(text)
+            code = x & (31 if width == 2 else (15 if width == 3 else 7))
+            for j in range(1, width):
+                y = data[k + j]
+                if y < 128 or y >= 192:
+                    return _codes_slow(text)
+                code = code * 64 + (y & 63)
+            result[i] = code
+            k += width
+        i += 1
+    return result
+
+def _codes_slow(text: str) -> list[int]:
     result: list[int] = []
     for c in text:
         result.append(ord(c))
@@ -919,6 +1039,9 @@ export class Pattern:
     private entry: int = 0
     private guards: int = 0
     private prefix: list[int] = []
+    private literal: str = ''
+    private first: list[bool] = []
+    private first_kind: int = -1
     private cached_text: str = ''
     private cached_chars: list[int] = []
     private cached: bool = False
@@ -953,6 +1076,18 @@ export class Pattern:
             else:
                 break
         self.prefix = prefix
+        # a pattern that is only literal characters (no groups, not ignoring case) is found with str.find, which compares bytes and
+        # needs no list of code points; NUL and U+FFFD are left to the general path (in text that is not well-formed UTF-8, ord
+        # gives U+FFFD for bytes that are not its encoding)
+        if self.code[pc * 4] == 0 and len(prefix) != 0 and self.groups == 0 and 0 not in prefix and 65533 not in prefix:
+            chars: list[str] = []
+            for c in prefix:
+                chars.append(chr(c))
+            self.literal = ''.join(chars)
+        self.first = [False] * 128
+        self.first_kind = _first_chars(self.code, self.classes, self.entry, self.first)
+        if self.first_kind == 1 and False not in self.first:
+            self.first_kind = -1
 
     # match, search and fullmatch keep the code points of the last text they saw, so a loop that advances `pos` over one
     # text converts it once instead of once per call
@@ -972,6 +1107,12 @@ export class Pattern:
                 candidate = _find_prefix(chars, self.prefix, candidate, endpos)
                 if candidate < 0:
                     break
+            elif scan and self.first_kind >= 0:
+                # skip the positions whose code point cannot begin a match; the end of the text cannot either, since a match
+                # that can be empty turns the filter off
+                candidate = _find_first(chars, self.first, self.first_kind == 1, candidate, endpos)
+                if candidate < 0:
+                    break
             slots = _run(self.code, self.classes, self.entry, chars, candidate, endpos, self.groups, self.guards, full, nonempty, budget)
             if len(slots) != 0:
                 return Match(text, pos, endpos, self, slots)
@@ -987,6 +1128,14 @@ export class Pattern:
         return self.locate(text, chars, start, end, False, False, False, _budget(self.step_limit, end))
 
     def search(self, text: str, pos: int = 0, endpos: int = -1) -> Match | None:
+        if len(self.literal) != 0:
+            n = len(text)
+            end = n if endpos < 0 else min(endpos, n)
+            start = min(n, max(0, pos))
+            at = text.find(self.literal, start, end)
+            if at < 0:
+                return None
+            return Match(text, start, end, self, [at, at + len(self.literal)])
         chars = self.codes_of(text)
         end = len(chars) if endpos < 0 else min(endpos, len(chars))
         start = min(len(chars), max(0, pos))
@@ -1001,6 +1150,8 @@ export class Pattern:
     def private collect(self, text: str, limit: int) -> list[Match]:
         if limit < 0:
             return []
+        if len(self.literal) != 0:
+            return self.collect_literal(text, limit)
         chars = _codes(text)
         end = len(chars)
         budget = _budget(self.step_limit, end)
@@ -1022,6 +1173,21 @@ export class Pattern:
             start = found.start()
             cursor = found.end()
             after_empty = start == cursor
+        return result
+
+    def private collect_literal(self, text: str, limit: int) -> list[Match]:
+        result: list[Match] = []
+        end = len(text)
+        width = len(self.literal)
+        cursor = 0
+        while True:
+            at = text.find(self.literal, cursor)
+            if at < 0:
+                break
+            result.append(Match(text, 0, end, self, [at, at + width]))
+            if limit > 0 and len(result) >= limit:
+                break
+            cursor = at + width
         return result
 
     def finditer(self, text: str) -> list[Match]:

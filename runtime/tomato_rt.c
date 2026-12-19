@@ -993,24 +993,51 @@ void *tomato_str_slice3(void *a, int64_t lo, int64_t hi, int64_t step, int flags
 /* ---- text searching and splitting (bootstrap, D38a) ---- */
 void *tomato_list_new(int64_t type);
 void *tomato_list_push(void *l, int64_t elem_size);
+/* The character number at a byte offset that starts a character. All ASCII: the offset is the number. Long non-ASCII text
+ * counts from the last indexed chunk at or before the offset, so a find from a position (std/re's literal search) does not
+ * read the text from its start each time. */
 static int64_t byte_to_char(Str *s, int64_t byte) {
-    int64_t seen = 0;
-    for (int64_t k = 0; k < byte; k++)
+    if (s->bytes == s->chars) return byte;
+    int64_t seen = 0, from = 0;
+    if (s->chars >= CHUNK_MIN_CHARS) {
+        int64_t *offsets = chunk_index_of(s);
+        if (offsets) {
+            int64_t lo = 0, hi = (s->chars + CHUNK - 1) / CHUNK - 1;
+            while (lo < hi) {                     /* the last chunk that starts at or before the offset */
+                int64_t mid = (lo + hi + 1) / 2;
+                if (offsets[mid] <= byte) lo = mid; else hi = mid - 1;
+            }
+            seen = lo * CHUNK;
+            from = offsets[lo];
+        }
+    }
+    for (int64_t k = from; k < byte; k++)
         if (((unsigned char)s->data[k] & 0xC0) != 0x80) seen++;
     return seen;
 }
 
-static int64_t find_bytes(Str *h, Str *n, int64_t from) {
-    if (n->bytes == 0) return from <= h->bytes ? from : -1;
+/* The byte offset of the first occurrence of n that starts at or after `from` and ends by byte `end`, or -1. Bounding the search
+ * by `end` keeps a find in a window (str.find(sub, start, end), std/re's search with endpos) from reading the rest of the text. */
+static int64_t find_bytes_in(Str *h, Str *n, int64_t from, int64_t end) {
+    if (end > h->bytes) end = h->bytes;
+    if (n->bytes == 0) return from <= end ? from : -1;
+    if (from < 0 || from + n->bytes > end) return -1;
     if (n->bytes == 1) {                  /* one byte: memchr scans a word at a time */
-        if (from >= h->bytes) return -1;
-        const char *p = memchr(h->data + from, n->data[0], (size_t)(h->bytes - from));
+        const char *p = memchr(h->data + from, n->data[0], (size_t)(end - from));
         return p ? p - h->data : -1;
     }
-    for (int64_t i = from; i + n->bytes <= h->bytes; i++)
-        if (memcmp(h->data + i, n->data, (size_t)n->bytes) == 0) return i;
+    /* memchr finds each place the first byte occurs a word at a time; only those are compared */
+    const char *p = h->data + from, *last = h->data + end - n->bytes;
+    while (p <= last) {
+        p = memchr(p, n->data[0], (size_t)(last - p + 1));
+        if (!p) return -1;
+        if (memcmp(p + 1, n->data + 1, (size_t)n->bytes - 1) == 0) return p - h->data;
+        p++;
+    }
     return -1;
 }
+
+static int64_t find_bytes(Str *h, Str *n, int64_t from) { return find_bytes_in(h, n, from, h->bytes); }
 
 /* The character index of the first match, or -1. */
 int64_t tomato_str_find(void *hay, void *needle) {
@@ -1061,15 +1088,15 @@ int64_t tomato_str_search(void *hay, void *needle, int64_t start, int64_t end, i
         if (n->bytes == 0) return end - start + 1;
         int64_t seen = 0, at = bs;
         for (;;) {
-            int64_t hit = find_bytes(h, n, at);
-            if (hit < 0 || hit + n->bytes > be) return seen;
+            int64_t hit = find_bytes_in(h, n, at, be);
+            if (hit < 0) return seen;
             seen++;
             at = hit + n->bytes;
         }
     }
     if (mode == 0) {
-        int64_t hit = find_bytes(h, n, bs);
-        return (hit < 0 || hit + n->bytes > be) ? -1 : byte_to_char(h, hit);
+        int64_t hit = find_bytes_in(h, n, bs, be);
+        return hit < 0 ? -1 : byte_to_char(h, hit);
     }
     for (int64_t i = be - n->bytes; i >= bs; i--)
         if (memcmp(h->data + i, n->data, (size_t)n->bytes) == 0) return byte_to_char(h, i);

@@ -207,6 +207,7 @@ re_api
 re_errors
 re_limits
 re_corpus
+re_first
 re_fuzz
 re_scan
 wave2_bytes

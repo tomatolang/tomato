@@ -1,0 +1,42 @@
+# re: a search skips the start positions whose character cannot begin a match (the first-character set read from the compiled
+# program), and a pattern of plain literal characters is found with str.find. Each line must be what Python's re gives.
+from re import compile, findall, sub, split, IGNORECASE, ASCII, MULTILINE, DOTALL
+
+def spans(pattern: str, text: str, flags: int = 0) -> list[tuple[int, int]]:
+    result: list[tuple[int, int]] = []
+    for m in compile(pattern, flags).finditer(text):
+        result.append(m.span())
+    return result
+
+def at(pattern: str, text: str, pos: int = 0, endpos: int = -1, flags: int = 0) -> str:
+    m = compile(pattern, flags).search(text, pos, endpos) if endpos >= 0 else compile(pattern, flags).search(text, pos)
+    return 'None' if m is None else f'{m.start()}-{m.end()}'
+
+@main
+def main():
+    # ignoring case: U+212A KELVIN SIGN equals k and U+017F LONG S equals s, unless ASCII is given
+    print(findall('k', 'KkK!', IGNORECASE), findall('K', 'xkK', IGNORECASE), findall('s+', 'a sSſ', IGNORECASE))
+    print(findall('[k-m]', 'LK.', IGNORECASE), findall('k', 'KK', IGNORECASE | ASCII), findall('K', 'kK', IGNORECASE))
+    print(findall('(?i)é', 'É e é'), findall('[à-ÿ]', 'À a ÿ', IGNORECASE), at('ZZQ', 'zzzq', 0, -1, IGNORECASE))
+    # empty matches turn the filter off
+    print(spans('x*', 'axb'), spans('a?', 'bab'), spans('', 'ab'), spans('$', 'a\n'), spans('\\b', 'a b'))
+    print(sub('x*', '-', 'abc'), split('a|', 'bab'), spans('(?:)b', 'ab'), spans('ab|', 'xab'), spans('(a*)\\1b', 'aab b'))
+    # alternation
+    print(spans('ab|k|\\d', 'xxk ab 7'), spans('(?:zz|qq)q', 'zq zzq qqq'), spans('(?:a|)b', 'cab b'), spans('(a|b)c', 'acbc'))
+    # optional leading items
+    print(spans('a?b', 'xxabxbab'), spans('(a)?b', 'b ab'), spans('a{0,2}b', 'aaab'), spans('(?:a?)+b', 'cab'), spans('\\d?\\.', 'x. 1.'))
+    print(spans('a*b', 'ccaab'), spans('(?:ab|k)+', 'abkab k'), spans('.b', 'a\nb', DOTALL), spans('.b', '\nb'))
+    # assertions and lookarounds before the first character
+    print(spans('(?<=a)b', 'ab bb'), spans('(?<!a)b', 'ab bb'), spans('(?=a)\\w', 'ba'), spans('(?!a)\\w', 'ab'))
+    print(spans('\\bk', 'kk k'), spans('^a', 'a\na'), spans('^a', 'a\na', MULTILINE), spans('\\Ab', 'bb'), spans('b\\B', 'bbb'))
+    # classes and categories, ASCII and not
+    print(spans('\\d', '1٣x'), spans('\\d', '1٣x', ASCII), spans('\\D', '1٣é'), spans('\\w', 'é_', ASCII))
+    print(spans('[^a]b', 'ab éb'), spans('[^\\d]', '1é2'), spans('[\\s\\d]', 'a 1　', ASCII), spans('\\s', 'a　b'))
+    print(spans('é+', 'aéé é'), spans('ké', 'kéke'), spans('[^é]', 'éaé'), spans('[0-9]+\\.[0-9][0-9]', 'v 12.50, 3.1, 4.25'))
+    # a long text: the scan skips hundreds of positions, before and after characters of 128 or more
+    long = 'é' * 300 + 'xk' + 'a' * 300 + 'K'
+    print(at('[k]', long), at('[k]', long, 0, -1, IGNORECASE), at('\\d', long), at('k', long, 302), at('k', long, 302, -1, IGNORECASE))
+    # plain literals use str.find: pos and endpos, overlapping text, non-ASCII text past the index chunk, sub, split and count
+    print(at('zz', 'abczzd'), at('zz', 'abczzd', 4), at('zz', 'abczzd', 0, 4), at('zz', 'abczzd', 0, 5), at('zz', 'zz', 3))
+    print(spans('aa', 'aaaaa'), at('é', 'aaéé', 3), at('ab', long + 'ab', 500), len(findall('a', long)), spans(chr(128512), 'a' + chr(128512) + 'b'))
+    print(sub('ab', '<\\g<0>>', 'xabyab', 1), split('ab', 'xabyab'), compile('é').subn('e', 'éaé'), findall('a', ''))

@@ -8,6 +8,16 @@ def main():
     print(len(compile('\\w+').findall(text)))
     print(len(compile('\\d+x').findall(text)))
     print(compile('zzz').search(text) is None)
+    # a literal searched in a window [pos, endpos) reads only the window, so a loop over the lines of a long text stays linear
+    lines = 'hello world\n' * 100000
+    p = compile('zzz')
+    found = 0
+    start = 0
+    while start < len(lines):
+        if p.search(lines, start, start + 11) is not None:
+            found += 1
+        start += 12
+    print(found, compile('world').search(lines, 6, 11).span(), compile('world').search(lines, 6, 10) is None)
     try:
         compile('(a+)+$').search('a' * 40 + 'b')
         print('limit missed')
