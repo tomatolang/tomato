@@ -1,0 +1,34 @@
+# Worker placement through async function values (D185a, D182a): `start serve(name, handle)` is eligible for a worker island when the
+# callback is a named async function or an async lambda whose captures are sendable, and stays on the starter's island when a capture is
+# mutable. A start through the value itself (`start h(name)`) is placed on the island that runs it. The suite checks
+# `tomato build --explain-islands` and that the output is the same with one and two workers.
+
+class Box:
+    items: list[int]
+
+    @init
+    def make(self):
+        self.items = []
+
+async def handle(path: str) -> str:
+    total = 0
+    for i in range(20000):
+        total += i % 7
+    await sleep(0)
+    return path + '=' + str(total)
+
+async def serve(name: str, h: async fn(str) -> str) -> str:
+    t = start h(name)       # allow: unstable
+    first = await t
+    return first + ';' + await h(name + '2')
+
+@main
+async def main():
+    suffix = '!'
+    box = Box()
+    t1 = start serve('a', handle)       # allow: unstable
+    t2 = start serve('b', async p -> await handle(p + suffix))       # allow: unstable
+    t3 = start serve('c', async p -> await handle(p + str(len(box.items))))       # allow: unstable
+    print(await t1)
+    print(await t2)
+    print(await t3)

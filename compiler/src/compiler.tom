@@ -198,6 +198,17 @@ def fn_arrow(t: str) -> int:
 def fn_result(t: str) -> str:
     return t[fn_arrow(t) + 1:-1]
 
+# an async function value, async fn(A) -> R, is written 'fn[A>!R]': a call of it makes a task[R] (it must be awaited or started)
+def fn_async(t: str) -> bool:
+    return is_fn(t) and t[fn_arrow(t) + 1] == '!'
+
+# what awaiting a call of an async function value gives, or what calling a plain one gives
+def fn_value_result(t: str) -> str:
+    res = fn_result(t)
+    if res.startswith('!'):
+        return res[1:]
+    return res
+
 # the types in a list, splitting only at separators outside brackets ('' gives none)
 def split_types(inner: str, separator: str = ',') -> list[str]:
     parts: list[str] = []
@@ -427,6 +438,8 @@ def task_status(t: str) -> str:
 def contains_await(n: Node) -> bool:
     if n.kind == 'Await':
         return True
+    if n.kind == 'Lambda':
+        return False        # an async lambda's awaits are its own (D185a)
     for f in n.fields:
         if val_has_await(f):
             return True
@@ -498,10 +511,11 @@ def shown(t: str) -> str:
     # a type as the user writes it
     if is_fn(t):
         shown_params: list[str] = [shown(p) for p in fn_params(t)]
-        res = fn_result(t)
+        res = fn_value_result(t)
+        head = 'async fn(' if fn_async(t) else 'fn('
         if res == 'None':
-            return 'fn(' + ', '.join(shown_params) + ')'
-        return 'fn(' + ', '.join(shown_params) + ') -> ' + shown(res)
+            return head + ', '.join(shown_params) + ')'
+        return head + ', '.join(shown_params) + ') -> ' + shown(res)
     if is_task(t):
         if task_status(t) != '':
             return f'task[{shown(task_result(t))}, {shown(task_status(t))}]'
@@ -2826,6 +2840,7 @@ class Mod:
 
     # fn(A, B) -> R is written fn[A,B>R] inside the compiler, with None for no result (a function value is a plain pointer)
     def fn_type(self, t: Node) -> str:
+        mark = '!' if t.fields[0].text == 'async fn' else ''
         parts: list[str] = []
         for p in val_nodes(t.fields[2]):
             pt = self.type_name(vn(p))
@@ -2839,7 +2854,7 @@ class Mod:
                 if val_node(t.fields[3]).fields[0].text != 'None':
                     return ''
                 res = 'None'
-        return 'fn[' + ','.join(parts) + '>' + res + ']'
+        return 'fn[' + ','.join(parts) + '>' + mark + res + ']'
 
     def type_name(self, v: Val) -> str:
         # the name of a type the compiler knows: int, bool, str, a declared class ('@Name') or a list of those; '' otherwise
@@ -2856,7 +2871,7 @@ class Mod:
             if name == 'int':
                 return f'i{length.fields[0].num}'
             return f'u{length.fields[0].num}'
-        if name == 'fn' and t.fields[1].tag == 'z' and t.fields[2].tag != 'n' and t.fields[2].tag != 'z':
+        if (name == 'fn' or name == 'async fn') and t.fields[1].tag == 'z' and t.fields[2].tag != 'n' and t.fields[2].tag != 'z':
             return self.fn_type(t)
         if name == 'union':
             members = val_nodes(t.fields[2])
@@ -6614,7 +6629,7 @@ class Gen:
         if kname == 'cmp':
             want_fn = 'fn[' + elem + ',' + elem + '>int]'
         fv = self.expr(val_node(keywords[0].items[1]), want_fn)
-        if not is_fn(fv.ty):
+        if not is_fn(fv.ty) or fn_async(fv.ty):
             raise CompileError(f'{kname}= needs a function, but this is {shown(fv.ty)}', line)
         if kname == 'cmp':
             if fv.ty != want_fn:
@@ -6679,7 +6694,7 @@ class Gen:
         if name == 'filter':
             want_fn = 'fn[' + elem + '>bool]'
         fv = self.expr(args[0], want_fn)
-        if not is_fn(fv.ty):
+        if not is_fn(fv.ty) or fn_async(fv.ty):
             raise CompileError(f'the first argument of {name}() must be a function, but this is {shown(fv.ty)}', line)
         params = fn_params(fv.ty)
         if len(params) != 1 or params[0] != elem:
@@ -8226,11 +8241,12 @@ class Gen:
         if f.kind == 'Index' and val_node(f.fields[0]).kind == 'Name' and val_node(f.fields[0]).fields[0].text not in self.slots and self.mod.resolve(val_node(f.fields[0]).fields[0].text) in self.mod.generics:
             return self.explicit_call(self.mod.resolve(val_node(f.fields[0]).fields[0].text), n, f, val_nodes(n.fields[1]))
         if f.kind == 'Index' or f.kind == 'Call':
+            outer_ok = self.async_ok
             self.async_ok = False
             self.kw = n.fields[2].items
             callee = self.expr(f)
             if is_fn(callee.ty):
-                return self.call_value(callee, val_nodes(n.fields[1]), n.line, 'this function value')
+                return self.call_value(callee, val_nodes(n.fields[1]), n.line, 'this function value', outer_ok)
             self.kw = []
             raise CompileError(f'this is {shown(callee.ty)}, not a function, so it cannot be called', n.line)
         if f.kind != 'Name':
@@ -8243,9 +8259,10 @@ class Gen:
         if name in self.slots and not f.core:
             if not is_fn(self.types[name]):
                 raise CompileError(self.unknown_function(name), n.line)
+            outer_ok = self.async_ok
             self.async_ok = False
             self.kw = n.fields[2].items
-            return self.call_value(self.expr_b(f, val_nodes(n.fields[1])), val_nodes(n.fields[1]), n.line, "the function value '" + name + "'")
+            return self.call_value(self.expr_b(f, val_nodes(n.fields[1])), val_nodes(n.fields[1]), n.line, "the function value '" + name + "'", outer_ok)
         # a function or class the module defines or imports under a built-in's name wins over the built-in (D108a): `own`
         own = name in ['print', 'open', 'len', 'range'] and not f.core and self.mod.shadows(name)
         res = self.mod.resolve_core(name) if f.core else self.mod.resolve(name)
@@ -8866,11 +8883,14 @@ class Gen:
         if key in self.mod.generics:
             raise CompileError(f"'{name}' is generic, so it cannot be used as a value yet\nwrite a plain function that calls it", line)
         info = self.mod.find(key, line)
-        if info.is_async or info.is_gen or info.has_varargs or info.has_kwargs:
-            raise CompileError(f"'{name}' cannot be used as a value: an async function, a generator and a function with *args or **kwargs have no function type", line)
+        if info.is_gen or info.has_varargs or info.has_kwargs or (info.is_async and info.yields != ''):
+            # E110's first line is frozen (docs/releasing.md); since D185a an async function without yields is a value
+            raise CompileError(f"'{name}' cannot be used as a value: an async function, a generator and a function with *args or **kwargs have no function type\nan async def that does not yield statuses can be: its type is async fn(...) -> R", line)
         res = info.ret
         if res == '':
             res = 'None'
+        if info.is_async:
+            res = '!' + res           # async fn(...) -> R: the wrapper's code makes the task (D185a)
         target = function_symbol(self.mod, info)
         value = ex(self.mod.fn_static(target, key), 'fn[' + ','.join(info.ptypes) + '>' + res + ']')
         if self.mod.check_workers:
@@ -8886,8 +8906,16 @@ class Gen:
     def lambda_value(self, n: Node, expected: str) -> Ex:
         names: list[str] = [v.text for v in n.fields[0].items]
         body = val_node(n.fields[1])
+        is_async = len(n.fields) > 2 and n.fields[2].flag
         if not is_fn(expected):
+            if is_async:
+                raise CompileError('a lambda needs to know its parameter types\nuse it where an async function is expected, or give the variable a type: f: async fn(int) -> int = async x -> await work(x)', n.line)
             raise CompileError('a lambda needs to know its parameter types\nuse it where a function is expected, such as sorted(xs, key=x -> x.age), or give the variable a type: f: fn(int) -> int = x -> x + 1', n.line)
+        if is_async and not fn_async(expected):
+            wanted = 'a plain function' if fn_result(expected) == '?' else shown(expected)
+            raise CompileError(f'this lambda is async, but {wanted} is expected\na plain function value cannot make a task; remove async, or take an async fn(...)', n.line)
+        if fn_async(expected) and not is_async:
+            raise CompileError(f'{shown(expected)} is expected, so the lambda must be async\nwrite: async x -> await work(x)', n.line)
         ptypes = fn_params(expected)
         if len(ptypes) != len(names):
             raise CompileError('this lambda takes ' + plural(len(names), 'parameter') + ', but ' + shown(expected) + ' takes ' + str(len(ptypes)), n.line)
@@ -8898,7 +8926,7 @@ class Gen:
         free: list[str] = []
         lambda_free(body, bound, free)
         caps: list[str] = [u for u in free if u in self.slots]
-        res = fn_result(expected)
+        res = fn_value_result(expected)
         if res == '?':
             mark = len(self.lines)
             saved_slots: dict[str, str] = {}
@@ -8962,7 +8990,11 @@ class Gen:
             params.append(mk('Param', n.line, [vs(nm), vn(mk('TypeRef', n.line, [vs(f'__p{k}'), vz(), vz(), vz()])), vz(), vz()]))
         binds['__r'] = res
         ret_stmt = mk('Return', n.line, [vn(body)])
-        item = mk('FuncDef', n.line, [vs(fname), vnodes(params), vn(mk('TypeRef', n.line, [vs('__r'), vz(), vz(), vz()])), vnodes([ret_stmt]), vb(False), vb(False), vz(), vb(False), vb(False), vz()])
+        ret_ref = vn(mk('TypeRef', n.line, [vs('__r'), vz(), vz(), vz()]))
+        if is_async and res == 'None':
+            ret_stmt = mk('ExprStmt', n.line, [vn(body)])        # async x -> await tick(x): a task that gives nothing
+            ret_ref = vz()
+        item = mk('FuncDef', n.line, [vs(fname), vnodes(params), ret_ref, vnodes([ret_stmt]), vb(False), vb(False), vz(), vb(False), vb(is_async), vz()])
         saved_vars = self.mod.tvars
         self.mod.tvars = binds
         info = function_info(item, self.mod, '')
@@ -8972,7 +9004,7 @@ class Gen:
         self.mod.infos.append(info)
         self.mod.func_nodes.append(item)
         self.mod.extra_funcs.append(item)
-        fty = 'fn[' + ','.join(ptypes) + '>' + res + ']'
+        fty = 'fn[' + ','.join(ptypes) + '>' + ('!' if is_async else '') + res + ']'
         target = function_symbol(self.mod, info)
         value = ex('', fty)
         if self.mod.check_workers:
@@ -9077,11 +9109,14 @@ class Gen:
             raise CompileError(f"'{base.fields[0].text}' is a constant, so it cannot be changed: {what}\nassign it to a variable first: items = {base.fields[0].text} gives a copy of it, which can be changed", line)
 
     # call a function value: the callee only borrows its arguments, like any call
-    def call_value(self, fv: Ex, args: list[Node], line: int, what: str) -> Ex:
+    def call_value(self, fv: Ex, args: list[Node], line: int, what: str, async_ok: bool = False) -> Ex:
         self.async_ok = False
         if len(self.kw) > 0:
             self.kw = []
             raise CompileError('a function value does not take keyword arguments\npass the arguments by position', line)
+        is_async = fn_async(fv.ty)
+        if is_async and not async_ok:
+            raise CompileError(f"{what} is async, so a call of it must be awaited or started\nwrite: await f(...)   or   start f(...)", line)
         ptypes = fn_params(fv.ty)
         res = fn_result(fv.ty)
         if len(args) != len(ptypes):
@@ -9105,6 +9140,22 @@ class Gen:
             callee = actual
         if fv.closure is not None:
             self.callbacks[callee] = fv.closure
+        if is_async:
+            # the code makes the task's frame from the arguments (it keeps its own references), as an async call by name does
+            fr = self.tmp('frame')
+            self.emit(f'{fr} = call ptr {callee}(' + ', '.join(parts) + ')')
+            for v4 in values:
+                self.release(v4)
+            self.release(fv)
+            self.emit(f'store i64 {line}, ptr {self.frame_field(fr, 4, "u64")}')
+            self.fresh_frame = True
+            self.fresh_reg = fr
+            self.fresh_target = ''
+            self.fresh_callbacks = []
+            if self.mod.explain_islands:
+                self.fresh_reason = 'the call target is selected at runtime'
+            result_ty = fn_value_result(fv.ty)
+            return ex(fr, f'task[{result_ty}]')
         result = ex('', '')
         if res == 'None':
             self.emit('call void ' + callee + '(' + ', '.join(parts) + ')')
@@ -9476,7 +9527,7 @@ class Gen:
             callback = ex(fv, fvt)
             if obj.ty + '.' + name in self.mod.capture_sources:
                 callback.closure = self.mod.capture_sources[obj.ty + '.' + name]
-            return self.call_value(callback, args, n.line, "the function value '" + name + "'")
+            return self.call_value(callback, args, n.line, "the function value '" + name + "'", self.async_ok)
         if is_class(obj.ty):
             info = self.mod.find_method(obj.ty[1:], name, n.line)
             if info.is_private and self.owner != info.owner:
@@ -10093,6 +10144,8 @@ class Gen:
 
     def need_async(self, what: str, line: int):
         if not self.is_async:
+            if self.fname.split('.')[-1].startswith('_lambda'):
+                raise CompileError(f"'{what}' can only be used inside an async function\nmake the lambda async, where an async fn(...) is expected: async x -> await work(x)", line)
             raise CompileError(f"'{what}' can only be used inside an async function\nwrite async def instead of def", line)
 
     def check_unread(self):
@@ -10725,6 +10778,8 @@ class Gen:
             cname = f'_await{self.lifted}'
             out.append(mk('Assign', e.line, [vn(mk('Name', e.line, [vs(cname)])), vn(comp)]))
             return mk('Name', e.line, [vs(cname)])
+        if e.kind == 'Lambda':
+            return e            # an async lambda's awaits run in its own task, not here (D185a)
         if e.kind == 'Start':
             # start f(await g()): the awaits among its arguments are moved out like any other
             return mk('Start', e.line, [vn(self.lift(val_node(e.fields[0]), out, False))])
@@ -15378,6 +15433,8 @@ def fn_statics(mod: Mod) -> str:
             info = mod.find(key, 0)
             target = '@tomato.fvw.' + key
             ret = 'void' if info.ret == '' else llvm_type(info.ret)
+            if info.is_async:
+                ret = 'ptr'                   # the new task's frame
             sig: list[str] = ['ptr %env']
             args: list[str] = []
             for k, t in enumerate(info.ptypes):

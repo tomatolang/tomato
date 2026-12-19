@@ -297,7 +297,7 @@ Size **M**: layer 1 S, layer 2 S, layer 3 M. Order: layer 1+2 can land together;
 3. **B-Q3 `assert_raises`.** Class name as text, returns the error (recommended); catch-any-and-inspect; or wait for `with`.
 4. **B-Q4 Output and exit.** The repo-style `ok`/`FAIL` lines with a summary, failures on standard output, status 1 on any failure (recommended); or TAP, or Python `unittest`'s `.F` style.
 5. **B-Q5 `AssertionError`.** Direct `Error` subclass (recommended) or under `RuntimeError`.
-6. **B-Q6 Async tests.** Out of v1 (recommended; needs async function values or a task-taking runner) — or does this wait for the async task's API?
+6. **B-Q6 Async tests.** Out of v1 (recommended; needs async function values or a task-taking runner) — or does this wait for the async task's API? *(Since D185a, async function values `async fn()` exist, so an async test callback can be passed by name or as an async lambda.)*
 
 ---
 

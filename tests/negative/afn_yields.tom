@@ -1,0 +1,7 @@
+async def work(n: int) -> int yields str:
+    yield 'x'
+    return n
+
+@main
+async def main():
+    f: async fn(int) -> int = work

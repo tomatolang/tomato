@@ -1,0 +1,174 @@
+# Async function values (D185a): the type async fn(A) -> R, named async functions and async lambdas as values, calls that are
+# awaited or started, errors, cancelling, capturing by value, and values held in fields, lists and closures.
+
+class Request:
+    path: str
+
+    @init
+    def make(self, path: str):
+        self.path = path
+
+class Response:
+    status: int
+    body: str
+
+    @init
+    def make(self, status: int, body: str):
+        self.status = status
+        self.body = body
+
+class Pool:
+    name: str
+    hits: list[str]
+
+    @init
+    def make(self, name: str):
+        self.name = name
+        self.hits = []
+
+async def hello(req: Request) -> Response:
+    await sleep(0)
+    return Response(200, 'hello ' + req.path)
+
+async def missing(req: Request) -> Response:
+    await sleep(0)
+    raise ValueError('no page ' + req.path)
+
+async def route(pool: Pool, req: Request) -> Response:
+    await sleep(0)
+    pool.hits.append(req.path)
+    return Response(200, pool.name + req.path)
+
+async def serve(paths: list[str], handle: async fn(Request) -> Response) -> int:
+    total = 0
+    for p in paths:
+        try:
+            r = await handle(Request(p))
+            print(r.status, r.body)
+            total += r.status
+        catch ValueError as e:
+            print('handler failed:', e)
+    return total
+
+async def tick(n: int):
+    await sleep(0)
+    print('tick', n)
+
+async def double(n: int) -> int:
+    return n * 2
+
+async def slow(log: list[str]) -> int:
+    try:
+        await sleep(10)
+        log.append('slow finished')
+    finally:
+        log.append('slow cleaned up')
+    return 1
+
+async def run_slow(f: async fn(list[str]) -> int, log: list[str]) -> int:
+    return await f(log)
+
+async def fails() -> int:
+    raise RuntimeError('lost task')
+
+# a sync function can make an async lambda: it is only called later, by an async function
+def prefixed(pool: Pool, prefix: str) -> async fn(Request) -> Response:
+    return async req -> await route(pool, Request(prefix + req.path))
+
+class Server:
+    name: str
+    handler: async fn(Request) -> Response
+    served: int
+
+    @init
+    def make(self, name: str):
+        self.name = name
+        self.served = 0
+        # a closure that holds the object that holds it: a cycle the collector frees (D29d)
+        self.handler = async req -> await self.respond(req)
+
+    async def respond(self, req: Request) -> Response:
+        await sleep(0)
+        self.served += 1
+        return Response(200, self.name + ' served ' + req.path)
+
+async def run_tests(tests: list[tuple[str, async fn()]]):
+    for name, test in tests:
+        print('test', name)
+        await test()
+
+async def check_double():
+    print('double 21 =', await double(21))
+
+@main
+async def main():
+    # named async functions as values
+    print('total', await serve(['/a', '/b'], hello))
+    print('total', await serve(['/c'], missing))
+    h: async fn(Request) -> Response = hello
+    t = start h(Request('/started'))      # allow: unstable
+    print('started, not run yet')
+    print((await t).body)
+    fs: list[async fn(int)] = [tick, tick]
+    for k, f in enumerate(fs):
+        await f(k)
+    ds: list[async fn(int) -> int] = [double]
+    print(await ds[0](4))
+    ts = [start ds[0](i) for i in range(3)]       # allow: unstable
+    for t2 in ts:
+        print('task gave', await t2)
+
+    # async lambdas capture by value (D180a)
+    pool = Pool('db')
+    print('total', await serve(['/x', '/y'], async req -> await route(pool, req)))
+    print(pool.hits)
+    k = 10
+    add: async fn(int, int) -> int = async (a, b) -> a + b + k
+    k = 20
+    print('add', await add(1, 2))
+    gs: list[async fn() -> int] = []
+    for i in range(3):
+        gs.append(async () -> i * 100)
+    for g in gs:
+        print('loop capture', await g())
+    outer: async fn(int) -> int = async x -> await add(x, await (ds[0])(x)) + k
+    print('outer', await outer(5))
+    nothing: async fn(int) = async n -> await tick(n + k)
+    await nothing(1)
+    print('total', await serve(['/p'], prefixed(pool, '/api')))
+    print(pool.hits)
+
+    # errors raised inside an async lambda reach the await
+    bad: async fn(Request) -> Response = async req -> await missing(Request(req.path + '!'))
+    print('total', await serve(['/q'], bad))
+
+    # a cancel of the awaiting task reaches into a call made through a value (D76b)
+    log: list[str] = []
+    waiter = start run_slow(slow, log)      # allow: unstable
+    await sleep(0)
+    waiter.cancel()
+    try:
+        await waiter
+    catch CancelledError:
+        print('waiter cancelled')
+    print(log)
+
+    # an error in a task started through a value, which nobody awaits, is raised at the next await (D58a)
+    lost: async fn() -> int = fails
+    try:
+        start lost()       # allow: unstable
+        await sleep(0)
+        await sleep(0)
+        print('not reached')
+    catch RuntimeError as e:
+        print('unread:', e)
+
+    # a field that holds an async lambda capturing self
+    srv = Server('main')
+    r1 = await srv.handler(Request('/one'))
+    r2 = await srv.handler(Request('/two'))
+    print(r1.body, '|', r2.body, '|', srv.served)
+
+    # async test callbacks (B-Q6)
+    await run_tests([('double', check_double), ('lambda', async () -> await tick(99))])
+    print('done')

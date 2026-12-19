@@ -1,0 +1,6 @@
+async def work(n: int) -> int:
+    return n
+
+@main
+def main():
+    print(sorted([3, 1], key=work))

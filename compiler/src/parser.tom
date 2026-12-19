@@ -627,6 +627,11 @@ export class Parser:
         return base
 
     def base_type(self) -> Node:
+        kind = 'fn'
+        if self.is_kw('async') and self.peek(1).kind == 'NAME' and self.peek(1).text == 'fn' and self.peek(2).kind == 'OP' and self.peek(2).text == '(':
+            # an async function value's type: async fn(Request) -> Response
+            self.adv()
+            kind = 'async fn'
         if self.cur().kind != 'NAME':
             self.err('expected a type name')
         t = self.expect('NAME')
@@ -642,7 +647,7 @@ export class Parser:
             res = vz()
             if self.accept_op('->'):
                 res = vn(self.type())
-            return mk('TypeRef', t.line, [vs('fn'), vz(), vnodes(ptypes), res])
+            return mk('TypeRef', t.line, [vs(kind), vz(), vnodes(ptypes), res])
         if t.text == 'list' or t.text == 'set' or t.text == 'tuple' or (t.text == 'Iterable' and self.is_op('[')):
             self.expect_op('[')
             arg = self.type()
@@ -1260,8 +1265,16 @@ export class Parser:
             return self.span(mk('Cond', ln, [vn(cond), vn(e), vn(self.expr())]), first)
         return e
 
-    # a lambda: x -> expression, or (a, b) -> expression; its body is one expression
+    # a lambda: x -> expression, or (a, b) -> expression; its body is one expression. `async x -> await f(x)` is an async lambda
+    # (D185a): its body may await, and calling it makes a task
     def lambda_expr(self) -> Node | None:
+        if self.is_kw('async') and ((self.peek(1).kind == 'NAME' and self.peek_is(2, 'OP', '->')) or self.peek_is(1, 'OP', '(')):
+            self.adv()
+            lam = self.lambda_expr()
+            if lam is None:
+                self.err('expected a lambda after async, such as async x -> await f(x)')
+            lam.fields[2] = vb(True)
+            return lam
         line = self.cur().line
         names: list[Val] = []
         if self.cur().kind == 'NAME' and self.peek_is(1, 'OP', '->'):
@@ -1290,7 +1303,7 @@ export class Parser:
             return None
         self.expect_op('->')
         body = self.expr()
-        return mk('Lambda', line, [vlist(names), vn(body)])
+        return mk('Lambda', line, [vlist(names), vn(body), vb(False)])
 
     def binop(self, op: str, line: int, left: Node, right: Node, first: Token, at: Token) -> Node:
         n = mk('BinOp', line, [vs(op), vn(left), vn(right)])

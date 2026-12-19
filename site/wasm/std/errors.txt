@@ -723,3 +723,7 @@ CompileError an internal lock wait takes a signal, holder cell and call site
 CompileError wrong argument count for an internal queue operation
 CompileError wrong argument count for an internal synchronization operation
 RuntimeError TOMATO_THREADS must be a positive worker count
+CompileError {} is async, so a call of it must be awaited or started
+CompileError this lambda is async, but {} is expected
+CompileError {} is expected, so the lambda must be async
+CompileError expected a lambda after async, such as async x -> await f(x)

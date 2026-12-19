@@ -1,0 +1,37 @@
+200 hello /a
+200 hello /b
+total 400
+handler failed: no page /c
+total 0
+started, not run yet
+hello /started
+tick 0
+tick 1
+8
+task gave 0
+task gave 2
+task gave 4
+200 db/x
+200 db/y
+total 400
+['/x', '/y']
+add 13
+loop capture 0
+loop capture 100
+loop capture 200
+outer 45
+tick 21
+200 db/api/p
+total 200
+['/x', '/y', '/api/p']
+handler failed: no page /q!
+total 0
+waiter cancelled
+['slow cleaned up']
+unread: lost task
+main served /one | main served /two | 2
+test double
+double 21 = 42
+test lambda
+tick 99
+done

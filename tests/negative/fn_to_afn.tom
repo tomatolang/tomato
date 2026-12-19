@@ -1,0 +1,6 @@
+def plain(n: int) -> int:
+    return n
+
+@main
+def main():
+    f: async fn(int) -> int = plain

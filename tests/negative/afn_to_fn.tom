@@ -1,0 +1,6 @@
+async def work(n: int) -> int:
+    return n
+
+@main
+def main():
+    f: fn(int) -> int = work

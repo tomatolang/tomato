@@ -10,7 +10,7 @@ from tests_cli import tom, head
 
 # the tests (t_NAME) that this module has
 export def names() -> list[str]:
-    return ['t_fd_wait', 't_island_runtime', 't_island_scheduler', 't_tty_slots', 't_socket_many', 't_socket_lookup_async', 't_sqlite3', 't_sqlite3_detach', 't_input_concurrent', 't_input_timer', 't_input_fair', 't_sleep_clock', 't_pkg_scripts', 't_release_versions', 't_release_resume', 't_release_build', 't_benchmark', 't_requests', 't_release_pkg']
+    return ['t_fd_wait', 't_island_runtime', 't_island_scheduler', 't_async_value_islands', 't_tty_slots', 't_socket_many', 't_socket_lookup_async', 't_sqlite3', 't_sqlite3_detach', 't_input_concurrent', 't_input_timer', 't_input_fair', 't_sleep_clock', 't_pkg_scripts', 't_release_versions', 't_release_resume', 't_release_build', 't_benchmark', 't_requests', 't_release_pkg']
 
 export async def run(r: Run, t: Test, rt_o: str) -> bool:
     if t.func == 't_fd_wait':
@@ -19,6 +19,8 @@ export async def run(r: Run, t: Test, rt_o: str) -> bool:
         await c_program(r, t, 'tests/island_runtime.c', 'island_runtime', 'island runtime builds', 'island queues and cycle collection', 'island runtime', True)
     elif t.func == 't_island_scheduler':
         await island_scheduler(r, t)
+    elif t.func == 't_async_value_islands':
+        await async_value_islands(r, t)
     elif t.func == 't_tty_slots':
         await c_program(r, t, 'tests/tty_slots.c', 'tty_slots', 'terminal raw slots build', 'terminal raw slots: a reused descriptor number is not taken for the raw terminal it was', 'terminal raw slots', True)
     elif t.func == 't_socket_many':
@@ -110,6 +112,23 @@ async def island_scheduler(r: Run, t: Test):
         t.ok('report a detached child failure after its island root finishes')
     else:
         t.bad('report a detached child failure after its island root finishes', orphan.stderr)
+
+# placement through async function values (D185a): which starts may run on a worker island, and the same output with one or two workers
+async def async_value_islands(r: Run, t: Test):
+    exe = t.work + '/islands'
+    if not await need_install(r, t):
+        return
+    built = await tom(r, t, ['build', '--explain-islands', 'tests/async_value_islands.tom', '-o', exe])
+    if built.status != 0:
+        t.bad('build with --explain-islands', built.text)
+        return
+    places = [line[line.find(':') + 1:] for line in built.text.split('\n') if line.startswith('tests/async_value_islands.tom:')]
+    want = ['21 pinned (the call target is selected at runtime)', '29 free (eligible for an independent native island)', '30 free (eligible for an independent native island)', '31 pinned (the callback target or a captured value cannot cross islands)']
+    t.check('placement of starts with async function values', '\n'.join(want), '\n'.join(places))
+    expected = 'a=59997;a2=59997\nb!=59997;b2!=59997\nc0=59997;c20=59997'
+    for count in ['1', '2']:
+        ran = await host.run([exe], r.root, {'TOMATO_THREADS': count}, r.cpu_of(t))
+        t.check(f'async function values across islands (TOMATO_THREADS={count})', expected, ran.stdout.rstrip('\n') + ran.stderr)
 
 # more waiting tasks than descriptors the process may open
 async def socket_many(r: Run, t: Test, rt_o: str):
