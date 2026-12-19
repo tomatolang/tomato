@@ -1,0 +1,156 @@
+# std/httpserver against malformed and hostile requests: request smuggling, bad framing, oversized parts, slow clients and paths
+# that try to climb out. Each case sends raw bytes to a server on 127.0.0.1 and prints the status line the server answered (or
+# 'closed' when it answered nothing). No case reaches the handler unless it says so.
+import asyncio
+import httpserver
+import socket
+import time
+from httpserver import Request, Response
+
+@frozen                                                      # allow: unstable
+class App:
+    async def handle(self, req: Request) -> Response:
+        return httpserver.text(f'handler {req.method} {req.path} body={len(req.body)}\n')
+
+# everything the server sends until it closes (or until the guard runs out)
+async def read_all(c: socket.Socket) -> str:
+    out = b''
+    while True:
+        got = await c.recv(65536)
+        if len(got) == 0:
+            break
+        out = out + got
+    return out.decode(errors='replace')
+
+async def exchange(port: int, data: bytes) -> str:
+    c = await socket.connect('127.0.0.1', port)
+    try:
+        await c.send(data)
+        return await asyncio.wait_for(start read_all(c), 5)   # allow: unstable
+    catch socket.SocketError:
+        return ''
+    finally:
+        c.close()
+
+# the status line of every response in the reply, and the handler's lines
+def summary(reply: str) -> str:
+    if reply == '':
+        return 'closed'
+    parts: list[str] = []
+    for each in reply.split('\n'):
+        line = each[:len(each) - 1] if each.endswith('\r') else each
+        if line.startswith('HTTP/1.1 '):
+            parts.append(line[9:])
+        elif line.startswith('handler '):
+            parts.append(line)
+    return ' / '.join(parts)
+
+async def case(port: int, name: str, raw: str):
+    print(f'{name}: {summary(await exchange(port, raw.encode()))}')
+
+const H = 'Host: a\r\n'
+const C = 'Connection: close\r\n'
+
+@main
+async def main():
+    server = await httpserver.listen('127.0.0.1', 0, max_request_line=200, max_header_bytes=600, max_headers=10,
+                                     max_body_bytes=100, header_timeout=0.5, body_timeout=0.5, idle_timeout=0.5,
+                                     log_errors=False)
+    serving = start httpserver.serve(server, App())   # allow: unstable
+    p = server.port
+
+    print('-- framing (request smuggling)')
+    await case(p, 'TE and CL', f'POST / HTTP/1.1\r\n{H}Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n')
+    await case(p, 'two different CL', f'POST / HTTP/1.1\r\n{H}Content-Length: 4\r\nContent-Length: 5\r\n\r\nabcde')
+    await case(p, 'same CL twice', f'POST / HTTP/1.1\r\n{H}{C}Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc')
+    await case(p, 'CL list', f'POST / HTTP/1.1\r\n{H}{C}Content-Length: 3, 4\r\n\r\nabcd')
+    await case(p, 'CL plus sign', f'POST / HTTP/1.1\r\n{H}Content-Length: +3\r\n\r\nabc')
+    await case(p, 'CL negative', f'POST / HTTP/1.1\r\n{H}Content-Length: -1\r\n\r\n')
+    await case(p, 'CL hex', f'POST / HTTP/1.1\r\n{H}Content-Length: 0x3\r\n\r\nabc')
+    await case(p, 'CL huge', f'POST / HTTP/1.1\r\n{H}Content-Length: 99999999999999999999999\r\n\r\n')
+    await case(p, 'TE gzip', f'POST / HTTP/1.1\r\n{H}Transfer-Encoding: gzip\r\n\r\n')
+    await case(p, 'TE chunked not last', f'POST / HTTP/1.1\r\n{H}Transfer-Encoding: chunked, gzip\r\n\r\n')
+    await case(p, 'TE twice', f'POST / HTTP/1.1\r\n{H}Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n0\r\n\r\n')
+    await case(p, 'TE xchunked', f'POST / HTTP/1.1\r\n{H}Transfer-Encoding: xchunked\r\n\r\n')
+    await case(p, 'TE with space before colon', f'POST / HTTP/1.1\r\n{H}Transfer-Encoding : chunked\r\n\r\n0\r\n\r\n')
+    await case(p, 'TE in HTTP/1.0', 'POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n')
+    await case(p, 'TE upper case', f'POST / HTTP/1.1\r\n{H}{C}Transfer-Encoding: CHUNKED\r\n\r\n3\r\nabc\r\n0\r\n\r\n')
+    await case(p, 'chunk size not hex', f'POST / HTTP/1.1\r\n{H}Transfer-Encoding: chunked\r\n\r\nzz\r\nabc\r\n0\r\n\r\n')
+    await case(p, 'chunk size 17 digits', f'POST / HTTP/1.1\r\n{H}Transfer-Encoding: chunked\r\n\r\n00000000000000003\r\nabc\r\n0\r\n\r\n')
+    await case(p, 'chunk without CRLF', f'POST / HTTP/1.1\r\n{H}Transfer-Encoding: chunked\r\n\r\n3\r\nabcX\r\n0\r\n\r\n')
+    await case(p, 'chunk extension', f'POST / HTTP/1.1\r\n{H}{C}Transfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\n0\r\nTrailer: 1\r\n\r\n')
+    await case(p, 'a request after a zero-length body', f'POST / HTTP/1.1\r\n{H}Content-Length: 0\r\n\r\nGET /admin HTTP/1.1\r\n{H}{C}\r\n')
+
+    print('-- the head')
+    await case(p, 'no Host', f'GET / HTTP/1.1\r\n{C}\r\n')
+    await case(p, 'two Hosts', f'GET / HTTP/1.1\r\n{H}Host: b\r\n{C}\r\n')
+    await case(p, 'HTTP/1.0 without Host', 'GET /old HTTP/1.0\r\n\r\n')
+    await case(p, 'folded header', f'GET / HTTP/1.1\r\n{H}X-A: 1\r\n  2\r\n{C}\r\n')
+    await case(p, 'space before colon', f'GET / HTTP/1.1\r\n{H}X-A : 1\r\n{C}\r\n')
+    await case(p, 'bare CR in a header', f'GET / HTTP/1.1\r\n{H}X-A: 1\r2\r\n{C}\r\n')
+    await case(p, 'NUL in a header', f'GET / HTTP/1.1\r\n{H}X-A: 1{chr(0)}2\r\n{C}\r\n')
+    await case(p, 'header without colon', f'GET / HTTP/1.1\r\n{H}nonsense\r\n{C}\r\n')
+    await case(p, 'bad method', f'G(T / HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'lower-case method reaches the handler', f'get / HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'two spaces in the request line', f'GET  / HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'HTTP/1.2', f'GET / HTTP/1.2\r\n{H}{C}\r\n')
+    await case(p, 'HTTP/11', f'GET / HTTP/11\r\n{H}{C}\r\n')
+    await case(p, 'CONNECT', f'CONNECT a:443 HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'bare LF line ends', 'GET /lf HTTP/1.1\nHost: a\nConnection: close\n\n')
+    await case(p, 'empty lines before a request', f'\r\n\r\nGET /after HTTP/1.1\r\n{H}{C}\r\n')
+
+    print('-- targets and paths')
+    await case(p, 'no leading slash', f'GET x HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'fragment', f'GET /a#b HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'raw UTF-8', f'GET /é HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'encoded NUL', f'GET /a%00b HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'bad escape', f'GET /a%zz HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'cut escape', f'GET /a%2 HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'escape not UTF-8', f'GET /a%ff HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'dot segments', f'GET /a/./b/../../../../etc/passwd HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'encoded dot segments', f'GET /a/%2e%2E/%2e%2e/etc HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'encoded slash stays', f'GET /a%2Fb/%c3%a9 HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'absolute form', f'GET http://example.com/abs?q=1 HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'asterisk for OPTIONS', f'OPTIONS * HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'asterisk for GET', f'GET * HTTP/1.1\r\n{H}{C}\r\n')
+
+    print('-- sizes')
+    await case(p, 'request line too long', f'GET /{"a" * 300} HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'too many headers', f'GET / HTTP/1.1\r\n{H}{"X-A: 1\r\n" * 12}{C}\r\n')
+    await case(p, 'headers too large', f'GET / HTTP/1.1\r\n{H}X-A: {"b" * 700}\r\n{C}\r\n')
+    await case(p, 'head without end, too large', f'GET / HTTP/1.1\r\n{H}X-A: {"b" * 2000}')
+    await case(p, 'body too large', f'POST / HTTP/1.1\r\n{H}Content-Length: 101\r\n\r\n')
+    await case(p, 'body at the limit', f'POST / HTTP/1.1\r\n{H}{C}Content-Length: 100\r\n\r\n{"x" * 100}')
+    await case(p, 'chunked body too large', f'POST / HTTP/1.1\r\n{H}Transfer-Encoding: chunked\r\n\r\n40\r\n{"x" * 64}\r\n40\r\n{"x" * 64}\r\n0\r\n\r\n')
+
+    print('-- slow and silent clients')
+    t0 = time.monotonic()
+    await case(p, 'slow head (408 after header_timeout)', f'GET / HTTP/1.1\r\n{H}X-Slow: 1\r\n')
+    print('  within a second:', time.monotonic() - t0 < 1.5)
+    await case(p, 'slow body (408 after body_timeout)', f'POST / HTTP/1.1\r\n{H}Content-Length: 10\r\n\r\nabc')
+    await case(p, 'body cut short, client waits', f'POST / HTTP/1.1\r\n{H}Content-Length: 10\r\n\r\nabc')
+    t1 = time.monotonic()
+    await case(p, 'idle keep-alive closes', f'GET /keep HTTP/1.1\r\n{H}\r\n')
+    print('  idle close within a second:', time.monotonic() - t1 < 1.5)
+    await case(p, 'silent connection', '')
+
+    print('-- responses')
+    await case(p, 'HEAD has no body', f'HEAD /h HTTP/1.1\r\n{H}{C}\r\n')
+    reply = await exchange(p, f'HEAD /h HTTP/1.1\r\n{H}{C}\r\n'.encode())
+    print('  HEAD keeps Content-Length:', 'Content-Length: ' in reply, 'and ends at the head:', reply.endswith('\r\n\r\n'))
+    await case(p, 'HTTP/1.0 keep-alive', 'GET /k1 HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /k2 HTTP/1.0\r\n\r\n')
+    await case(p, 'pipelined', f'GET /p1 HTTP/1.1\r\n{H}\r\nGET /p2 HTTP/1.1\r\n{H}\r\nGET /p3 HTTP/1.1\r\n{H}{C}\r\n')
+    await case(p, 'expect 100-continue', f'POST /e HTTP/1.1\r\n{H}{C}Expect: 100-continue\r\nContent-Length: 2\r\n\r\nhi')
+
+    print('-- headers a program sets')
+    r = httpserver.text('x')
+    for name, value in [('X-Ok', 'fine'), ('X-Bad', 'a\r\nSet-Cookie: evil=1'), ('Bad Name', 'v'), ('Content-Length', '5')]:
+        try:
+            r.set_header(name, value)
+            print(f'set {name}: ok')
+        catch ValueError as e:
+            print(f'set {name}: {e.message} ({e.id})')
+
+    server.stop()
+    await serving
+    print('stopped; open connections:', server.connections())

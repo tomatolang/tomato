@@ -19,6 +19,7 @@ hashlib std
 hex std
 hmac std
 html std
+httpserver std
 io std
 itertools std
 json std

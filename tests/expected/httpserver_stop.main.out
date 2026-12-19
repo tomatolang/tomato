@@ -1,0 +1,5 @@
+serve returned after the drain: True open: 0
+idle: first answer True, closed by the stop True True
+slow: HTTP/1.1 200 OK, close=True, body=done /slow
+forever: closed without an answer
+no longer listening

@@ -727,3 +727,32 @@ CompileError {} is async, so a call of it must be awaited or started
 CompileError this lambda is async, but {} is expected
 CompileError {} is expected, so the lambda must be async
 CompileError expected a lambda after async, such as async x -> await f(x)
+ValueError {} must be a positive number of seconds, but got {}
+ValueError {} cannot be negative, but got {}
+ValueError an HTTP status is a number from 100 to 999, but got {}
+ValueError '{}' is not a valid header name
+ValueError the value of the header '{}' holds a line break or another control character
+ValueError the server sets the header '{}' itself
+HTTPError the request body is not JSON: {}
+IOError the file '{}' is {} bytes, more than max_bytes ({})
+HTTPError the file was not found, or it may not be served (httpserver.file)
+HTTPError the connection ended inside a request (the server answers 400)
+HTTPError a bare CR in the request head (the server answers 400)
+HTTPError the request line is longer than {} bytes (the server answers 414)
+HTTPError the request line is not METHOD TARGET VERSION with a token method and HTTP/x.y (the server answers 400)
+HTTPError {} is not supported (the server answers 505)
+HTTPError CONNECT is not supported (the server answers 501)
+HTTPError the request target is not a path, '*' for OPTIONS or an absolute URL, or holds a character that must be percent-encoded (the server answers 400)
+HTTPError the path has an invalid percent-escape, an encoded NUL or bytes that are not UTF-8 (the server answers 400)
+HTTPError a header line is malformed: folded, no name or colon, a name that is not a token, a bare CR or a control character (the server answers 400)
+HTTPError the request head or trailers are larger than the limit, or have too many headers (the server answers 431)
+HTTPError Content-Length is not a number, or two values differ (the server answers 400)
+HTTPError an HTTP/1.1 request needs exactly one Host header (the server answers 400)
+HTTPError Transfer-Encoding with Content-Length, in HTTP/1.0, or chunked not alone (the server answers 400)
+HTTPError the transfer coding '{}' is not supported (the server answers 501)
+HTTPError the body is larger than max_body_bytes (the server answers 413)
+HTTPError an invalid chunk size or a chunk that does not end with CRLF (the server answers 400)
+ValueError an event name or id cannot hold a line break
+ValueError the stream is done: write after done()
+ValueError this request already has a stream
+HTTPError the handler started a stream and then gave another response or failed (the server closes the connection)

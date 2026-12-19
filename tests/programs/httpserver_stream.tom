@@ -1,0 +1,102 @@
+# std/httpserver streaming responses and Server-Sent Events: chunked framing, event format, a client that goes away (closed() turns
+# True and the handler's loop ends), HTTP/1.0 and HEAD streams, and the mistakes a handler can make with a stream.
+import httpserver
+import socket
+from httpserver import Request, Response
+
+# not frozen: the list it fills is mutable, so its connections stay on one thread
+class App:
+    ended: list[str] = []
+
+    async def handle(self, req: Request) -> Response:
+        ended = self.ended
+        if req.path == '/events':
+            out = await httpserver.stream(req, 'text/event-stream')
+            for i in range(3):
+                await out.event(f'tick {i}\nsecond line', name='tick', id=str(i))
+            await out.event('plain')
+            return out.done()
+        if req.path == '/text':
+            out = await httpserver.stream(req, 'text/plain; charset=utf-8')
+            await out.write('hello ')
+            await out.write(b'bytes ')
+            await out.write('')
+            await out.write('é\n')
+            return out.done()
+        if req.path == '/forever':
+            out = await httpserver.stream(req, 'text/event-stream')
+            n = 0
+            while not out.closed():
+                await out.event(f'n={n}')
+                n += 1
+                await sleep(0.02)
+            ended.append('forever ended after the client left')
+            return out.done()
+        if req.path == '/mistakes':
+            out = await httpserver.stream(req, 'text/plain')
+            for name in ['a\nb']:
+                try:
+                    await out.event('x', name=name)
+                catch ValueError as e:
+                    await out.write(f'event: {e.message} ({e.id})\n')
+            try:
+                await httpserver.stream(req, 'text/plain')
+            catch ValueError as e:
+                await out.write(f'second stream: {e.message} ({e.id})\n')
+            r = out.done()
+            try:
+                await out.write('late')
+            catch ValueError as e:
+                ended.append(f'write after done: {e.message} ({e.id})')
+            return r
+        if req.path == '/broken':
+            out = await httpserver.stream(req, 'text/plain')
+            await out.write('partial\n')
+            raise ValueError('failed half way')
+        raise httpserver.HTTPError(404)
+
+async def raw(port: int, request: str) -> str:
+    c = await socket.connect('127.0.0.1', port)
+    await c.send_text(request)
+    out = b''
+    while True:
+        got = await c.recv(65536)
+        if len(got) == 0:
+            break
+        out = out + got
+    c.close()
+    lines: list[str] = []
+    for line in out.decode(errors='replace').split('\r\n'):
+        if not line.startswith('Date: '):
+            lines.append(line)
+    return '\n  '.join(lines).replace('\n\n', '\n  (blank)\n')
+
+# reads the start of an endless stream, then hangs up
+async def leave_early(port: int) -> str:
+    c = await socket.connect('127.0.0.1', port)
+    await c.send_text('GET /forever HTTP/1.1\r\nHost: t\r\n\r\n')
+    got = b''
+    while b'n=2' not in got:
+        got = got + await c.recv(65536)
+    c.close()
+    return 'read three events, then hung up'
+
+@main
+async def main():
+    app = App()
+    server = await httpserver.listen('127.0.0.1', 0, log_errors=False)
+    serving = start httpserver.serve(server, app)   # allow: unstable
+    p = server.port
+    print(await raw(p, 'GET /events HTTP/1.1\r\nHost: t\r\n\r\n'))
+    print(await raw(p, 'GET /text HTTP/1.1\r\nHost: t\r\n\r\n'))
+    print(await raw(p, 'GET /text HTTP/1.0\r\n\r\n'))
+    print(await raw(p, 'HEAD /text HTTP/1.1\r\nHost: t\r\n\r\n'))
+    print(await raw(p, 'GET /mistakes HTTP/1.1\r\nHost: t\r\n\r\n'))
+    print(await raw(p, 'GET /broken HTTP/1.1\r\nHost: t\r\n\r\n'))
+    print(await leave_early(p))
+    while len(app.ended) < 2:
+        await sleep(0.01)
+    for line in app.ended:
+        print(line)
+    server.stop()
+    await serving

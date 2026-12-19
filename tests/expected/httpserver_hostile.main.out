@@ -1,0 +1,80 @@
+-- framing (request smuggling)
+TE and CL: 400 Bad Request
+two different CL: 400 Bad Request
+same CL twice: 200 OK / handler POST / body=3
+CL list: 400 Bad Request
+CL plus sign: 400 Bad Request
+CL negative: 400 Bad Request
+CL hex: 400 Bad Request
+CL huge: 400 Bad Request
+TE gzip: 501 Not Implemented
+TE chunked not last: 400 Bad Request
+TE twice: 400 Bad Request
+TE xchunked: 501 Not Implemented
+TE with space before colon: 400 Bad Request
+TE in HTTP/1.0: 400 Bad Request
+TE upper case: 200 OK / handler POST / body=3
+chunk size not hex: 400 Bad Request
+chunk size 17 digits: 400 Bad Request
+chunk without CRLF: 400 Bad Request
+chunk extension: 200 OK / handler POST / body=3
+a request after a zero-length body: 200 OK / handler POST / body=0 / 200 OK / handler GET /admin body=0
+-- the head
+no Host: 400 Bad Request
+two Hosts: 400 Bad Request
+HTTP/1.0 without Host: 200 OK / handler GET /old body=0
+folded header: 400 Bad Request
+space before colon: 400 Bad Request
+bare CR in a header: 400 Bad Request
+NUL in a header: 400 Bad Request
+header without colon: 400 Bad Request
+bad method: 400 Bad Request
+lower-case method reaches the handler: 200 OK / handler get / body=0
+two spaces in the request line: 400 Bad Request
+HTTP/1.2: 505 HTTP Version Not Supported
+HTTP/11: 400 Bad Request
+CONNECT: 501 Not Implemented
+bare LF line ends: 200 OK / handler GET /lf body=0
+empty lines before a request: 200 OK / handler GET /after body=0
+-- targets and paths
+no leading slash: 400 Bad Request
+fragment: 400 Bad Request
+raw UTF-8: 400 Bad Request
+encoded NUL: 400 Bad Request
+bad escape: 400 Bad Request
+cut escape: 400 Bad Request
+escape not UTF-8: 400 Bad Request
+dot segments: 200 OK / handler GET /etc/passwd body=0
+encoded dot segments: 200 OK / handler GET /etc body=0
+encoded slash stays: 200 OK / handler GET /a%2Fb/é body=0
+absolute form: 200 OK / handler GET /abs body=0
+asterisk for OPTIONS: 200 OK / handler OPTIONS * body=0
+asterisk for GET: 400 Bad Request
+-- sizes
+request line too long: 414 URI Too Long
+too many headers: 431 Request Header Fields Too Large
+headers too large: 431 Request Header Fields Too Large
+head without end, too large: 431 Request Header Fields Too Large
+body too large: 413 Content Too Large
+body at the limit: 200 OK / handler POST / body=100
+chunked body too large: 413 Content Too Large
+-- slow and silent clients
+slow head (408 after header_timeout): 408 Request Timeout
+  within a second: True
+slow body (408 after body_timeout): 408 Request Timeout
+body cut short, client waits: 408 Request Timeout
+idle keep-alive closes: 200 OK / handler GET /keep body=0
+  idle close within a second: True
+silent connection: closed
+-- responses
+HEAD has no body: 200 OK
+  HEAD keeps Content-Length: True and ends at the head: True
+HTTP/1.0 keep-alive: 200 OK / handler GET /k1 body=0 / 200 OK / handler GET /k2 body=0
+pipelined: 200 OK / handler GET /p1 body=0 / 200 OK / handler GET /p2 body=0 / 200 OK / handler GET /p3 body=0
+expect 100-continue: 100 Continue / 200 OK / handler POST /e body=2
+-- headers a program sets
+set X-Ok: ok
+set X-Bad: the value of the header 'X-Bad' holds a line break or another control character (E734)
+set Bad Name: 'Bad Name' is not a valid header name (E733)
+set Content-Length: the server sets the header 'Content-Length' itself (E735)
+stopped; open connections: 0

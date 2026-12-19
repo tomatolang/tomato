@@ -8805,12 +8805,14 @@ class Gen:
         # Only the shipped modules can declare these symbols. Their individual
         # operations must also pass the runtime allowlist in worker_dependencies.
         module = self.mod.cur
-        trusted = module == 'builtin' and name.startswith('tomato_bytes_')
+        trusted = module == 'builtin' and (name.startswith('tomato_bytes_') or name in ['tomato_str_encode', 'tomato_str_nbytes'])
         if module != 'builtin' and module in self.mod.std_used:
             trusted = ((module == 'socket' and name.startswith('tomato_sock_')) or
                        (module == 'sqlite3' and name.startswith('tomato_sql_')) or
                        (module == 'utf8' and name in ['tomato_str_byte', 'tomato_str_nbytes']) or
-                       (module == 'math' and name == 'tomato_bf_math1'))
+                       (module == 'math' and name == 'tomato_bf_math1') or
+                       (module == 'time' and name == 'tomato_time') or
+                       (module in ['json', 'value'] and name in ['tomato_json_quote', 'tomato_json_scan', 'tomato_bf_is_boxed']))
         if not trusted:
             self.foreign_call = True
         check_reserved_llvm(self.mod, self.mod.cur, name, n.line)
@@ -15061,6 +15063,10 @@ def qualify_worker_starts(mod: Mod):
     runtime += ' bytes_search bytes_decode_problem bytes_decode bytes_slice3 str_lower str_replace'
     runtime += ' box_str list_remove_at list_extend list_reverse bytes_into_list bytes_list_problem bytes_of_list range_cut range_late int_pow'
     runtime += ' bf_math1 bf_neg bf_str bf_text bf_to_int str_byte str_chr str_contains str_nbytes str_startswith'
+    # Audited for the HTTP server (docs/http-server-design.md, section 6): each reads only its operands and writes only new objects
+    # (the long-text index cache they may use belongs to the running island); time and clock read the system clocks.
+    runtime += ' str_slice3 str_ord str_split str_split_next str_join str_isdigit str_find str_endswith str_search str_encode str_repeat'
+    runtime += ' int_str text_int dict_new dict_find dict_insert dict_keys list_slice bytes_join bytes_contains json_quote json_scan bf_is_boxed time clock key_message list_sorted'
     allowed: dict[str, bool] = {'@tomato.sched.step': True, '@tomato.task.raise': True, '@tomato_vtables': True}
     for fn in runtime.split(' '):
         allowed['@tomato_' + fn] = True

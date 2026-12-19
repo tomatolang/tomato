@@ -13,3 +13,12 @@
 - Add a repeat-one instruction to std/re's matcher
   Add a repeat-one instruction to std/re's `_run` for greedy and lazy repeats of a single-character item. It would count the run natively and only backtrack to positions where the next literal can match, as Python's REPEAT_ONE does. findall `[0-9]+\.[0-9][0-9]` on the 17 MB CSV is 5.02 s against Python's 0.335 s, and `\d+` is 2.12 s against 0.555 s.
   Source: [Regex first-char filter](byre-app://task/tskBbhyhHgOCZR?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Make the runtime's multi-worker socket path scale
+  Make the runtime's multi-worker socket path scale. The frozen-app server does 31k req/s on 1 thread, 18k on 2 and 40k on 8, where Go does 35k → 95k; even a bare socket echo server scales the same way. Profile the cross-island descriptor waits and socket locks, then measure against Go at 1, 2, 4 and 8.
+  Source: [HTTP server in std](byre-app://task/tskidsIE48JXTD?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Serve static files without blocking the scheduler
+  Serve static files without blocking the scheduler. `httpserver.file` reads the whole file with `os.read_bytes`, which blocks every task and keeps that connection on one thread. Move it to the blocking-call pool, and stream large files.
+  Source: [HTTP server in std](byre-app://task/tskidsIE48JXTD?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Log the call trace of a handler error that becomes a 500
+  Log the call trace of a handler error that becomes a 500, which needs a runtime hook that keeps the trace of a caught error across `await`.
+  Source: [HTTP server in std](byre-app://task/tskidsIE48JXTD?server=https://byre-biggie-davis.tailcecab.ts.net)

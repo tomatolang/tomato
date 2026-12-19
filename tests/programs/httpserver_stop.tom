@@ -1,0 +1,77 @@
+# std/httpserver stops cleanly on TERM: the listening socket closes, an idle keep-alive connection is closed at once, a request in
+# flight finishes (its answer says Connection: close), a request that outlives drain_timeout is cut off, and serve returns.
+import asyncio
+import httpserver
+import os                                                    # allow: unstable
+import signal                                                # allow: unstable
+import socket
+import time
+from httpserver import Request, Response
+
+@frozen                                                      # allow: unstable
+class App:
+    async def handle(self, req: Request) -> Response:
+        if req.path == '/slow':
+            await sleep(0.4)
+        if req.path == '/forever':
+            await sleep(30)
+        return httpserver.text(f'done {req.path}\n')
+
+async def read_all(c: socket.Socket) -> str:
+    out = b''
+    while True:
+        try:
+            got = await c.recv(65536)
+        catch socket.SocketError:
+            break
+        if len(got) == 0:
+            break
+        out = out + got
+    return out.decode(errors='replace')
+
+def status_and_close(reply: str) -> str:
+    if reply == '':
+        return 'closed without an answer'
+    first = reply[:reply.find('\r\n')]
+    return f"{first}, close={'Connection: close' in reply}, body={reply[reply.find('\r\n\r\n') + 4:].strip()}"
+
+async def client(port: int, path: str, label: str) -> str:
+    c = await socket.connect('127.0.0.1', port)
+    await c.send_text(f'GET {path} HTTP/1.1\r\nHost: t\r\n\r\n')
+    out = f'{label}: {status_and_close(await read_all(c))}'
+    c.close()
+    return out
+
+async def idle(port: int) -> str:
+    c = await socket.connect('127.0.0.1', port)
+    await c.send_text('GET /first HTTP/1.1\r\nHost: t\r\n\r\n')
+    first = await c.recv(65536)
+    t0 = time.monotonic()
+    rest = await read_all(c)                      # nothing more is sent: the stop closes it
+    out = f"idle: first answer {first.decode().startswith('HTTP/1.1 200')}, closed by the stop {rest == ''} {time.monotonic() - t0 < 2}"
+    c.close()
+    return out
+
+@main
+async def main():
+    server = await httpserver.listen('127.0.0.1', 0, drain_timeout=1, log_errors=False)
+    serving = start httpserver.serve(server, App())     # allow: unstable
+    p = server.port
+    k = start idle(p)                                       # allow: unstable
+    await sleep(0.1)
+    slow = start client(p, '/slow', 'slow')                 # allow: unstable
+    stuck = start client(p, '/forever', 'forever')          # allow: unstable
+    await sleep(0.1)
+    t0 = time.monotonic()
+    signal.send(os.getpid(), 'TERM')                        # allow: unstable
+    await serving
+    took = time.monotonic() - t0
+    print('serve returned after the drain:', took > 0.8 and took < 2.5, 'open:', server.connections())
+    for line in await asyncio.gather([k, slow, stuck]):
+        print(line)
+    try:
+        c = await socket.connect('127.0.0.1', p)
+        c.close()
+        print('still listening')
+    catch socket.ConnectionRefusedError:
+        print('no longer listening')

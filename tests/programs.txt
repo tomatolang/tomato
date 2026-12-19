@@ -298,3 +298,8 @@ tarfile_messages
 signal_notice
 math_gcd
 text_split_native
+httpserver_basic
+httpserver_hostile
+httpserver_stop
+httpserver_files
+httpserver_stream

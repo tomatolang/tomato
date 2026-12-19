@@ -1,0 +1,19 @@
+/static/index.html: 200 OK [text/html; charset=utf-8] <h1>hi</h1>
+/static/css/site.css: 200 OK [text/css; charset=utf-8] h1 { color: red }
+/static/data.bin: 200 OK [application/octet-stream] xyz
+/static/missing.txt: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/css: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/css/: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/../secret.txt: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/%2e%2e/secret.txt: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/css/../../secret.txt: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/.env: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/link.txt: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/up/secret.txt: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/css%2F..%2F..%2Fsecret.txt: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/css%5C..%5Csecret.txt: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+/static/big.txt: 500 Internal Server Error [text/plain; charset=utf-8] 500 Internal Server Error
+/secret.txt: 404 Not Found [text/plain; charset=utf-8] 404 Not Found
+Last-Modified ends in GMT: True
+If-Modified-Since: 304 Not Modified [] 
+older If-Modified-Since: 200 OK [text/html; charset=utf-8] <h1>hi</h1>

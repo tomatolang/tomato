@@ -1,0 +1,135 @@
+port chosen: True
+HTTP/1.1 200 OK
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 5
+  Connection: close
+  
+  home
+
+HTTP/1.1 200 OK
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 30
+  Connection: close
+  
+  hello ann, x=1 ids=['2', '3']
+
+HTTP/1.1 200 OK
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 15
+  Connection: close
+  
+  rest=a/b/c.txt
+
+HTTP/1.1 201 Created
+  Content-Type: application/json
+  Content-Length: 30
+  Connection: close
+  
+  {"got":{"a":[1,2]},"bytes":13}
+HTTP/1.1 400 Bad Request
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 71
+  Connection: close
+  
+  the request body is not JSON: Expecting value: line 1 column 1 (char 0)
+HTTP/1.1 200 OK
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 28
+  Connection: close
+  
+  name=Ann B tags=['x', 'y!']
+
+HTTP/1.1 200 OK
+  Content-Type: text/html; charset=utf-8
+  X-Reply: yes
+  Set-Cookie: a=1
+  Set-Cookie: b=2
+  Content-Length: 27
+  Connection: close
+  
+  <p>one, two one, two 4</p>
+
+HTTP/1.1 303 See Other
+  Location: /
+  Content-Length: 0
+  Connection: close
+  
+  
+HTTP/1.1 204 No Content
+  Connection: close
+  
+  
+HTTP/1.1 500 Internal Server Error
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 26
+  Connection: close
+  
+  500 Internal Server Error
+
+HTTP/1.1 418 
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 16
+  Connection: close
+  
+  short and stout
+
+HTTP/1.1 404 Not Found
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 14
+  Connection: close
+  
+  404 Not Found
+
+HTTP/1.1 405 Method Not Allowed
+  Content-Type: text/plain; charset=utf-8
+  Allow: POST, DELETE
+  Content-Length: 23
+  Connection: close
+  
+  405 Method Not Allowed
+
+HTTP/1.1 500 Internal Server Error
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 26
+  
+  500 Internal Server Error
+HTTP/1.1 200 OK
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 5
+  Connection: close
+  
+  home
+
+HTTP/1.1 200 OK
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 23
+  Connection: close
+  
+  frozen field /greeting
+
+HTTP/1.1 200 OK
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 8
+  Connection: close
+  
+  a=x b=y
+
+HTTP/1.1 200 OK
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 20
+  Connection: close
+  
+  
+HTTP/1.1 200 OK
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 21
+  
+  hello k1, x=- ids=[]
+HTTP/1.1 200 OK
+  Content-Type: text/plain; charset=utf-8
+  Content-Length: 21
+  Connection: close
+  
+  hello k2, x=- ids=[]
+
+stopped: True open: 0

@@ -1,0 +1,104 @@
+# std/httpserver: an app class routing with req.match, query arguments, JSON and form bodies, headers, keep-alive, errors and a graceful stop, with clients in the
+# same program over 127.0.0.1 (no network needed)
+import httpserver
+import socket
+from httpserver import Request, Response
+from value import Dict, Int
+
+@frozen                                                      # allow: unstable
+class App:
+    const greeting: str
+
+    @init
+    def make(self, greeting: str):
+        self.greeting = greeting
+
+    async def handle(self, req: Request) -> Response:
+        if req.match('GET', '/') is not None:
+            return httpserver.text('home\n')
+        if req.match('GET', '/hello/{name}') is not None:
+            return httpserver.text(f"hello {req.param('name')}, x={req.arg('x', '-')} ids={req.args('id')}\n")
+        if req.match('GET', '/files/{rest...}') is not None:
+            return httpserver.text(f"rest={req.param('rest')}\n")
+        if req.path == '/echo':
+            if req.method != 'POST' and req.method != 'DELETE':
+                r = httpserver.text('405 Method Not Allowed\n', 405)
+                r.set_header('Allow', 'POST, DELETE')
+                return r
+            j = req.json()
+            return httpserver.json(Dict({'got': j, 'bytes': Int(len(req.body))}), status=201)
+        if req.match('POST', '/form') is not None:
+            f = req.form()
+            return httpserver.text(f"name={f['name'][0]} tags={f['tags']}\n")
+        if req.match('GET', '/headers') is not None:
+            r = httpserver.html(f"<p>{req.header('x-thing', 'none')} {req.header('X-THING')} {len(req.headers())}</p>\n")
+            r.set_header('X-Reply', 'yes')
+            r.add_header('Set-Cookie', 'a=1')
+            r.add_header('Set-Cookie', 'b=2')
+            return r
+        if req.match('GET', '/go') is not None:
+            return httpserver.redirect('/')
+        if req.match('GET', '/empty') is not None:
+            return Response(204)
+        if req.match('GET', '/greeting') is not None:
+            return httpserver.text(f'{self.greeting} {req.path}\n')
+        if req.match('GET', '/boom') is not None:
+            raise ValueError('kaboom')
+        if req.match('GET', '/teapot') is not None:
+            raise httpserver.HTTPError(418, 'short and stout\n')
+        if req.match('GET', '/bad-status') is not None:
+            raise httpserver.HTTPError(4040, 'a typo')
+        p = req.match('GET', '/hand/{a}/{b}')
+        if p is not None:
+            return httpserver.text(f"a={p['a']} b={p['b']}\n")
+        raise httpserver.HTTPError(404)
+
+async def read_all(c: socket.Socket) -> str:
+    out = b''
+    while True:
+        got = await c.recv(65536)
+        if len(got) == 0:
+            break
+        out = out + got
+    return out.decode(errors='replace')
+
+# the reply without its Date lines (they change)
+async def ask(port: int, raw: str) -> str:
+    c = await socket.connect('127.0.0.1', port)
+    await c.send_text(raw)
+    reply = await read_all(c)
+    c.close()
+    lines: list[str] = []
+    for line in reply.split('\r\n'):
+        if not line.startswith('Date: '):
+            lines.append(line)
+    return '\n  '.join(lines)
+
+@main
+async def main():
+    server = await httpserver.listen('127.0.0.1', 0, log_errors=False)
+    print('port chosen:', server.port > 0)
+    serving = start httpserver.serve(server, App('frozen field'))   # allow: unstable
+    p = server.port
+    close = 'Host: t\r\nConnection: close\r\n'
+    print(await ask(p, f'GET / HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'GET /hello/ann?x=1&id=2&id=3 HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'GET /files/a/b/c.txt HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'POST /echo HTTP/1.1\r\n{close}Content-Type: application/json\r\nContent-Length: 13\r\n\r\n{{"a": [1, 2]}}'))
+    print(await ask(p, f'POST /echo HTTP/1.1\r\n{close}Content-Length: 5\r\n\r\nnot j'))
+    print(await ask(p, f'POST /form HTTP/1.1\r\n{close}Content-Length: 27\r\n\r\nname=Ann+B&tags=x&tags=y%21'))
+    print(await ask(p, f'GET /headers HTTP/1.1\r\n{close}X-Thing: one\r\nx-thing: two\r\n\r\n'))
+    print(await ask(p, f'GET /go HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'GET /empty HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'GET /boom HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'GET /teapot HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'GET /nothing HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'PUT /echo HTTP/1.1\r\n{close}Content-Length: 0\r\n\r\n'))
+    print(await ask(p, f'GET /bad-status HTTP/1.1\r\nHost: t\r\n\r\nGET / HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'GET /greeting HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'GET /hand/x/y HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'HEAD /hello/h HTTP/1.1\r\n{close}\r\n'))
+    print(await ask(p, f'GET /hello/k1 HTTP/1.1\r\nHost: t\r\n\r\nGET /hello/k2 HTTP/1.1\r\n{close}\r\n'))
+    server.stop()
+    await serving
+    print('stopped:', server.stopping(), 'open:', server.connections())

@@ -1,0 +1,1326 @@
+# An HTTP/1.1 server (unstable: docs/provisional.md U9; the design is docs/http-server-design.md). Use it with:
+#
+#     import httpserver
+#     from httpserver import Request, Response
+#
+#     @frozen                                                    # frozen: each connection can run on any worker
+#     class Flights:
+#         const db: sqlite3.Pool
+#
+#         async def handle(self, req: Request) -> Response:
+#             p = req.match('GET', '/flights/{id}')
+#             if p is not None:
+#                 return httpserver.json(...)
+#             raise httpserver.HTTPError(404)
+#
+#     server = await httpserver.listen('127.0.0.1', 8080)        # port 0 picks a free port: server.port says which
+#     await httpserver.serve(server, Flights(db))                # until stop() or Ctrl-C/TERM; then drains and returns
+#
+# The app is any object with `async def handle(self, req: Request) -> Response`. When its class is @frozen (every field const and
+# sendable: numbers, text, a sqlite3.Pool, asyncio's shared classes, other frozen objects), each connection is a task that can run
+# on any worker thread (D182a, TOMATO_THREADS); an app with mutable fields works too, with its connections on one thread. Keep state
+# that requests change in a database or a shared class, not in the app.
+#
+# Inside handle: req.method, req.path, req.match(method, pattern), req.param(name), req.header(name), req.arg(name), req.json();
+# answer with text(), html(), json(), redirect(), await file(root, relpath), or raise HTTPError(status, message). Any other error
+# is a 500 (logged, with no detail for the client). stream() sends a body piece by piece, and Server-Sent Events.
+#
+# The server speaks HTTP/1.1 (RFC 9112) and nothing else: no TLS (put a reverse proxy in front), no HTTP/2, no WebSockets. It is
+# strict where leniency would let two programs read one request differently (request smuggling): a body has one length, given by
+# Content-Length or by chunked framing and never both; header names are tokens with no space before the colon; folded header lines,
+# bare CRs and control characters are refused. Every size and time has a limit (keyword arguments of listen), and a request that
+# breaks one is answered by the server itself (400, 408, 413, 414, 431, 501, 505) without reaching the handler.
+#
+# The browser playground has no sockets: listen raises socket.SocketError there.
+
+import asyncio
+import os                                                      # allow: unstable
+import ospath                                                  # allow: unstable
+import signal                                                  # allow: unstable
+import socket
+import sys
+import time
+from json import dumps, loads
+from value import Value
+from urlparse import parse_qs
+
+# ---- errors -------------------------------------------------------------------------------------------------------------------------
+
+# Raise it in a handler to answer with that status; the message, if any, is the body (as text).
+export class HTTPError(Error):
+    status: int = 500
+
+    @init
+    def make_http(self, status: int, message: str = '', id: str = ''):
+        Error.start(self, message, id)
+        self.status = status
+
+# A request the server refused before it reached a handler. status is what the client was answered.
+class _Refused(Error):
+    status: int = 400
+
+    @init
+    def make_refused(self, status: int, message: str, id: str):
+        Error.start(self, message, id)
+        self.status = status
+
+def _refuse(status: int, message: str, id: str):
+    raise _Refused(status, message, id)
+
+# ---- small tables -------------------------------------------------------------------------------------------------------------------
+
+def _reason(status: int) -> str:
+    if status == 200:
+        return 'OK'
+    if status == 201:
+        return 'Created'
+    if status == 202:
+        return 'Accepted'
+    if status == 204:
+        return 'No Content'
+    if status == 206:
+        return 'Partial Content'
+    if status == 301:
+        return 'Moved Permanently'
+    if status == 302:
+        return 'Found'
+    if status == 303:
+        return 'See Other'
+    if status == 304:
+        return 'Not Modified'
+    if status == 307:
+        return 'Temporary Redirect'
+    if status == 308:
+        return 'Permanent Redirect'
+    if status == 400:
+        return 'Bad Request'
+    if status == 401:
+        return 'Unauthorized'
+    if status == 403:
+        return 'Forbidden'
+    if status == 404:
+        return 'Not Found'
+    if status == 405:
+        return 'Method Not Allowed'
+    if status == 408:
+        return 'Request Timeout'
+    if status == 409:
+        return 'Conflict'
+    if status == 410:
+        return 'Gone'
+    if status == 411:
+        return 'Length Required'
+    if status == 413:
+        return 'Content Too Large'
+    if status == 414:
+        return 'URI Too Long'
+    if status == 415:
+        return 'Unsupported Media Type'
+    if status == 417:
+        return 'Expectation Failed'
+    if status == 422:
+        return 'Unprocessable Content'
+    if status == 429:
+        return 'Too Many Requests'
+    if status == 431:
+        return 'Request Header Fields Too Large'
+    if status == 500:
+        return 'Internal Server Error'
+    if status == 501:
+        return 'Not Implemented'
+    if status == 502:
+        return 'Bad Gateway'
+    if status == 503:
+        return 'Service Unavailable'
+    if status == 504:
+        return 'Gateway Timeout'
+    if status == 505:
+        return 'HTTP Version Not Supported'
+    return ''
+
+# the token characters of RFC 9110 5.6.2, besides letters and digits
+const _tchar = "!#$%&'*+-.^_`|~"
+
+def _is_token(word: str) -> bool:
+    if word == '':
+        return False
+    for c in word:
+        n = ord(c)
+        if n >= 128:
+            return False
+        if not ((n >= 48 and n <= 57) or (n >= 65 and n <= 90) or (n >= 97 and n <= 122) or c in _tchar):
+            return False
+    return True
+
+# a header value may hold visible characters, spaces, tabs and bytes above 127; no other control character
+def _valid_value(value: str) -> bool:
+    for c in value:
+        n = ord(c)
+        if (n < 32 and n != 9) or n == 127:
+            return False
+    return True
+
+# a number in hexadecimal, lower case (a chunk size)
+def _hex(n: int) -> str:
+    if n == 0:
+        return '0'
+    digits = '0123456789abcdef'
+    out = ''
+    rest = n
+    while rest > 0:
+        out = digits[rest % 16] + out
+        rest = rest // 16
+    return out
+
+def _hex_value(c: str) -> int:
+    n = ord(c)
+    if n >= 48 and n <= 57:
+        return n - 48
+    if n >= 65 and n <= 70:
+        return n - 55
+    if n >= 97 and n <= 102:
+        return n - 87
+    return -1
+
+# ---- limits -------------------------------------------------------------------------------------------------------------------------
+
+# What listen was given. A size or count of 0 means no limit; every timeout is in seconds.
+@frozen                                                                       # allow: unstable
+class Limits:
+    const max_connections: int
+    const max_request_line: int
+    const max_header_bytes: int
+    const max_headers: int
+    const max_body_bytes: int
+    const header_timeout: float
+    const body_timeout: float
+    const idle_timeout: float
+    const write_timeout: float
+    const drain_timeout: float
+
+    @init
+    def make(self, max_connections: int, max_request_line: int, max_header_bytes: int, max_headers: int, max_body_bytes: int,
+             header_timeout: float, body_timeout: float, idle_timeout: float, write_timeout: float, drain_timeout: float):
+        self.max_connections = max_connections
+        self.max_request_line = max_request_line
+        self.max_header_bytes = max_header_bytes
+        self.max_headers = max_headers
+        self.max_body_bytes = max_body_bytes
+        self.header_timeout = header_timeout
+        self.body_timeout = body_timeout
+        self.idle_timeout = idle_timeout
+        self.write_timeout = write_timeout
+        self.drain_timeout = drain_timeout
+
+def _seconds(value: int | float, name: str) -> float:
+    secs = float(value) if value is int else value
+    if secs <= 0.0:
+        raise ValueError(f'{name} must be a positive number of seconds, but got {value}', 'E730')
+    return secs
+
+def _size(value: int, name: str) -> int:
+    if value < 0:
+        raise ValueError(f'{name} cannot be negative, but got {value}', 'E731')
+    return value
+
+# ---- requests -----------------------------------------------------------------------------------------------------------------------
+
+# The parts of a request head, as the parser finds them.
+class _Head:
+    method: str = ''
+    path: str = ''
+    raw_path: str = ''
+    query: str = ''
+    version: str = ''
+    fields: list[tuple[str, str]] = []
+    lower: dict[str, str] = {}
+
+# One request, as the handler sees it. The body is read in full before the handler runs.
+export class Request:
+    const method: str = ''
+    const path: str = ''         # percent-decoded, dot segments resolved ('/a/../b' is '/b'); an encoded slash stays '%2F'
+    const raw_path: str = ''     # the request target as it was sent, with its query
+    const query: str = ''        # the text after '?', as sent
+    const version: str = ''      # 'HTTP/1.1' or 'HTTP/1.0'
+    const peer_host: str = ''
+    const peer_port: int = 0
+    const body: bytes = b''
+    private fields: list[tuple[str, str]] = []   # (name as sent, value), in order
+    private lower: dict[str, str] = {}           # lower-case name -> the values of every header of that name, joined with ', '
+    private parsed: dict[str, list[str]] | None = None
+    private params: dict[str, str] = {}
+    private link: _Wire
+
+    @init
+    def make(self, head: _Head, body: bytes, peer_host: str, peer_port: int, link: _Wire):
+        self.link = link
+        self.method = head.method
+        self.path = head.path
+        self.raw_path = head.raw_path
+        self.query = head.query
+        self.version = head.version
+        self.fields = head.fields
+        self.lower = head.lower
+        self.body = body
+        self.peer_host = peer_host
+        self.peer_port = peer_port
+
+    # The value of a header (any case of its name), or default when it was not sent. Several headers of one name are joined
+    # with ', ' (RFC 9110 5.3).
+    def header(self, name: str, default: str = '') -> str:
+        found = self.lower.get(name.lower())
+        if found is None:
+            return default
+        return found
+
+    # the connection this request came on (internal: stream() writes to it)
+    def _wire(self) -> _Wire:
+        return self.link
+
+    # every header as it was sent, in order
+    def headers(self) -> list[tuple[str, str]]:
+        return self.fields[:]
+
+    def private query_fields(self) -> dict[str, list[str]]:
+        p = self.parsed
+        if p is None:
+            p = parse_qs(self.query)
+            self.parsed = p
+        return p
+
+    # The first value of a query argument (`?limit=10`), or default.
+    def arg(self, name: str, default: str = '') -> str:
+        values = self.query_fields().get(name)
+        if values is None or len(values) == 0:
+            return default
+        return values[0]
+
+    # Every value of a query argument, in order (`?id=1&id=2`).
+    def args(self, name: str) -> list[str]:
+        values = self.query_fields().get(name)
+        if values is None:
+            return []
+        return values[:]
+
+    # A path parameter of the last pattern this request matched (`{id}`), or default.
+    def param(self, name: str, default: str = '') -> str:
+        found = self.params.get(name)
+        if found is None:
+            return default
+        return found
+
+    # The body as text (UTF-8; bytes that are not UTF-8 become U+FFFD).
+    def text(self) -> str:
+        return self.body.decode(errors='replace')
+
+    # The body parsed as JSON. A body that is not JSON is HTTPError 400.
+    def json(self) -> Value:
+        try:
+            return loads(self.body.decode(errors='replace'))
+        catch ValueError as e:
+            raise HTTPError(400, f'the request body is not JSON: {e.message}', 'E736')
+
+    # The body as an HTML form (application/x-www-form-urlencoded), by field name.
+    def form(self) -> dict[str, list[str]]:
+        return parse_qs(self.body.decode(errors='replace'))
+
+    # The path parameters when this request's method and path match the pattern ('/flights/{id}', '/static/{rest...}'), else
+    # None. A GET pattern also matches HEAD.
+    def match(self, method: str, pattern: str) -> dict[str, str] | None:
+        if method != self.method and not (method == 'GET' and self.method == 'HEAD'):
+            return None
+        found = _match_path(pattern, self.path)
+        if found is not None:
+            self.params = found
+        return found
+
+# the parameters of a pattern that matches path, else None
+def _match_path(pattern: str, path: str) -> dict[str, str] | None:
+    want = pattern.split('/')
+    have = path.split('/')
+    out: dict[str, str] = {}
+    i = 0
+    while i < len(want):
+        w = want[i]
+        if w.startswith('{') and w.endswith('...}') and i == len(want) - 1:
+            if i >= len(have):
+                return None
+            rest = '/'.join(have[i:])
+            if rest == '':
+                return None
+            out[w[1:len(w) - 4]] = rest
+            return out
+        if i >= len(have):
+            return None
+        if w.startswith('{') and w.endswith('}'):
+            if have[i] == '':
+                return None
+            out[w[1:len(w) - 1]] = have[i]
+        elif w != have[i]:
+            return None
+        i += 1
+    if i != len(have):
+        return None
+    return out
+
+# ---- responses ----------------------------------------------------------------------------------------------------------------------
+
+# What a handler answers. Make one with text(), html(), json(), redirect() or Response(status, body, content_type).
+export class Response:
+    status: int = 200
+    body: bytes = b''
+    private names: list[str] = []
+    private values: list[str] = []
+    private streamed: bool = False
+
+    @init
+    def make(self, status: int = 200, body: bytes = b'', content_type: str = ''):
+        _check_status(status)
+        self.status = status
+        self.body = body
+        if content_type != '':
+            self.set_header('Content-Type', content_type)
+
+    # Sets a header, replacing any of the same name (any case).
+    def set_header(self, name: str, value: str):
+        _check_header(name, value)
+        key = name.lower()
+        i = 0
+        while i < len(self.names):
+            if self.names[i].lower() == key:
+                self.names.pop(i)
+                self.values.pop(i)
+            else:
+                i += 1
+        self.names.append(name)
+        self.values.append(value)
+
+    # Adds a header, keeping others of the same name (for Set-Cookie).
+    def add_header(self, name: str, value: str):
+        _check_header(name, value)
+        self.names.append(name)
+        self.values.append(value)
+
+    # The value of a header that was set (the first of that name), or default.
+    def header(self, name: str, default: str = '') -> str:
+        key = name.lower()
+        for i in range(len(self.names)):
+            if self.names[i].lower() == key:
+                return self.values[i]
+        return default
+
+    # whether this is the response Stream.done() gave (internal)
+    def _is_stream(self) -> bool:
+        return self.streamed
+
+    def _mark_stream(self):
+        self.streamed = True
+
+    # the headers as they are sent (internal)
+    def _lines(self) -> str:
+        parts: list[str] = []
+        for i in range(len(self.names)):
+            parts.append(f'{self.names[i]}: {self.values[i]}\r\n')
+        return ''.join(parts)
+
+def _check_status(status: int):
+    if status < 100 or status > 999:
+        raise ValueError(f'an HTTP status is a number from 100 to 999, but got {status}', 'E732')
+
+# Header names and values a program sets: a line break would let a value start a new header or a new response.
+def _check_header(name: str, value: str):
+    if not _is_token(name):
+        raise ValueError(f"'{name}' is not a valid header name", 'E733')
+    if not _valid_value(value):
+        raise ValueError(f"the value of the header '{name}' holds a line break or another control character", 'E734')
+    low = name.lower()
+    if low == 'content-length' or low == 'transfer-encoding' or low == 'connection':
+        raise ValueError(f"the server sets the header '{name}' itself", 'E735')
+
+export def text(body: str, status: int = 200, content_type: str = 'text/plain; charset=utf-8') -> Response:
+    return Response(status, body.encode(), content_type)
+
+export def html(body: str, status: int = 200) -> Response:
+    return Response(status, body.encode(), 'text/html; charset=utf-8')
+
+export def json(value: Value, status: int = 200) -> Response:
+    return Response(status, dumps(value).encode(), 'application/json')
+
+export def redirect(url: str, status: int = 303) -> Response:
+    r = Response(status)
+    r.set_header('Location', url)
+    return r
+
+# ---- static files -------------------------------------------------------------------------------------------------------------------
+
+def _content_type(name: str) -> str:
+    dot = name.rfind('.')
+    ext = '' if dot < 0 else name[dot + 1:].lower()
+    if ext == 'html' or ext == 'htm':
+        return 'text/html; charset=utf-8'
+    if ext == 'css':
+        return 'text/css; charset=utf-8'
+    if ext == 'js' or ext == 'mjs':
+        return 'text/javascript; charset=utf-8'
+    if ext == 'json':
+        return 'application/json'
+    if ext == 'txt' or ext == 'md':
+        return 'text/plain; charset=utf-8'
+    if ext == 'csv':
+        return 'text/csv; charset=utf-8'
+    if ext == 'xml':
+        return 'application/xml'
+    if ext == 'svg':
+        return 'image/svg+xml'
+    if ext == 'png':
+        return 'image/png'
+    if ext == 'jpg' or ext == 'jpeg':
+        return 'image/jpeg'
+    if ext == 'gif':
+        return 'image/gif'
+    if ext == 'webp':
+        return 'image/webp'
+    if ext == 'avif':
+        return 'image/avif'
+    if ext == 'ico':
+        return 'image/x-icon'
+    if ext == 'wasm':
+        return 'application/wasm'
+    if ext == 'pdf':
+        return 'application/pdf'
+    if ext == 'woff2':
+        return 'font/woff2'
+    if ext == 'woff':
+        return 'font/woff'
+    if ext == 'mp4':
+        return 'video/mp4'
+    if ext == 'webm':
+        return 'video/webm'
+    if ext == 'mp3':
+        return 'audio/mpeg'
+    return 'application/octet-stream'
+
+# The file `relpath` under the folder `root`, as a response with its content type and Last-Modified (a request whose
+# If-Modified-Since is that date is answered 304 by the server). relpath is a path such as req.param('rest'): a part that is empty,
+# '.', '..' or starts with a dot, a backslash or NUL, a symbolic link anywhere below root, a folder or a missing file is 404 (no
+# listings). A file larger than max_bytes is an IOError (so a 500). The file is read whole.
+export async def file(root: str, relpath: str, max_bytes: int = 67108864) -> Response:
+    if relpath == '' or '\\' in relpath or chr(0) in relpath or chr(0) in root:
+        raise HTTPError(404, '', 'E738')
+    path = root
+    for part in relpath.split('/'):
+        if part == '' or part.startswith('.'):
+            raise HTTPError(404, '', 'E738')
+        path = path + '/' + part
+        if ospath.islink(path):                                # allow: unstable
+            raise HTTPError(404, '', 'E738')
+    if not ospath.isfile(path):                                # allow: unstable
+        raise HTTPError(404, '', 'E738')
+    info = os.stat(path)                                       # allow: unstable
+    if max_bytes > 0 and info.size > max_bytes:
+        raise IOError(f"the file '{relpath}' is {info.size} bytes, more than max_bytes ({max_bytes})", 'E737')
+    data = os.read_bytes(path)                                 # allow: unstable
+    r = Response(200, data, _content_type(relpath))
+    r.set_header('Last-Modified', time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime(int(info.mtime))))
+    return r
+
+# ---- streaming responses ------------------------------------------------------------------------------------------------------------
+
+# A connection as a handler's stream sees it.
+class _Wire:
+    conn: socket.Socket
+    watch: _Watch
+    write_timeout: float = 60.0
+    old: bool = False            # an HTTP/1.0 request: no chunked framing, the body ends when the connection closes
+    head_only: bool = False      # a HEAD request: the head is sent, the writes are dropped
+    started: bool = False        # stream() sent the head
+    finished: bool = False       # done() was called
+    gone: bool = False           # the client went away (a write failed, or it closed its side)
+
+    @init
+    def make(self, conn: socket.Socket, watch: _Watch, write_timeout: float):
+        self.conn = conn
+        self.watch = watch
+        self.write_timeout = write_timeout
+
+    # send, within write_timeout; False when the client has gone
+    async def send(self, data: bytes) -> bool:
+        if self.gone:
+            return False
+        self.watch.phase = 5
+        self.watch.deadline = time.monotonic() + self.write_timeout
+        try:
+            await self.conn.send(data)
+        catch socket.SocketError:
+            self.gone = True
+        self.watch.phase = 4
+        self.watch.deadline = 0.0
+        return not self.gone
+
+# Watches the client's side of a streamed response: once it closes (or sends anything: a streaming connection takes no further
+# request), the stream is marked closed so the handler's loop ends.
+async def _until_gone(link: _Wire):
+    try:
+        while not link.gone:
+            got = await link.conn.recv(4096)
+            if len(got) == 0:
+                break
+    catch socket.SocketError:
+        pass
+    link.gone = True
+
+# A response whose body is written piece by piece: what stream() gives. The connection closes after it.
+export class Stream:
+    private link: _Wire
+    private reader: list[task[None]] = []
+
+    @init
+    def make(self, link: _Wire):
+        self.link = link
+
+    # Sends text (as UTF-8) or bytes to the client now, as one chunk. When the client has gone it does nothing and closed()
+    # turns True.
+    async def write(self, data: str | bytes):
+        if self.link.finished:
+            raise ValueError('the stream is done: write after done()', 'E756')
+        chunk = data.encode() if data is str else data
+        if len(chunk) == 0 or self.link.head_only:
+            return
+        if self.link.old:
+            await self.link.send(chunk)
+        else:
+            await self.link.send(f'{_hex(len(chunk))}\r\n'.encode() + chunk + b'\r\n')
+
+    # Sends one Server-Sent Event: `event: NAME` (when given), `id: ID` (when given), one `data:` line per line of data, and a
+    # blank line. A name or id with a line break is a ValueError.
+    async def event(self, data: str, name: str = '', id: str = ''):
+        if '\n' in name or '\r' in name or '\n' in id or '\r' in id:
+            raise ValueError('an event name or id cannot hold a line break', 'E755')
+        parts: list[str] = []
+        if name != '':
+            parts.append(f'event: {name}\n')
+        if id != '':
+            parts.append(f'id: {id}\n')
+        for line in data.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+            parts.append(f'data: {line}\n')
+        parts.append('\n')
+        await self.write(''.join(parts))
+
+    # True once the client has gone (it closed the connection, or a write failed).
+    def closed(self) -> bool:
+        return self.link.gone
+
+    # Ends the stream; the handler returns what this gives. The server then ends the body and closes the connection.
+    def done(self) -> Response:
+        self.link.finished = True
+        for t in self.reader:
+            t.cancel()
+        r = Response(200)
+        r._mark_stream()
+        return r
+
+    def _watch_client(self, reader: task[None]):
+        self.reader.append(reader)
+
+# Starts a streamed response for req: sends the status and headers now (Transfer-Encoding: chunked, Connection: close, and
+# Cache-Control: no-cache for text/event-stream). Write to what it gives, then `return out.done()`. A request can have one stream.
+export async def stream(req: Request, content_type: str, status: int = 200) -> Stream:
+    _check_status(status)
+    if not _valid_value(content_type):
+        raise ValueError(f"the value of the header 'Content-Type' holds a line break or another control character", 'E734')
+    link = req._wire()
+    if link.started:
+        raise ValueError('this request already has a stream', 'E757')
+    link.started = True
+    link.head_only = req.method == 'HEAD'
+    head = f'HTTP/1.1 {status} {_reason(status)}\r\nDate: {_http_date()}\r\nContent-Type: {content_type}\r\n'
+    if content_type.lower().startswith('text/event-stream'):
+        head += 'Cache-Control: no-cache\r\n'
+    if not link.old and not link.head_only:
+        head += 'Transfer-Encoding: chunked\r\n'
+    head += 'Connection: close\r\n\r\n'
+    await link.send(head.encode())
+    out = Stream(link)
+    out._watch_client(start _until_gone(link))               # allow: unstable
+    return out
+
+# ---- reading from a connection ------------------------------------------------------------------------------------------------------
+
+# A connection's bytes, read ahead in blocks. Every read is bounded: a line longer than its limit is refused without keeping it.
+class _Input:
+    conn: socket.Socket
+    buf: bytes = b''
+    pos: int = 0
+    eof: bool = False
+
+    @init
+    def make(self, conn: socket.Socket):
+        self.conn = conn
+
+    def available(self) -> int:
+        return len(self.buf) - self.pos
+
+    # read more: False at the end of the connection
+    async def more(self) -> bool:
+        if self.eof:
+            return False
+        got = await self.conn.recv(65536)
+        if len(got) == 0:
+            self.eof = True
+            return False
+        if self.pos >= len(self.buf):
+            self.buf = got
+        elif self.pos == 0:
+            self.buf = self.buf + got
+        else:
+            self.buf = self.buf[self.pos:] + got
+        self.pos = 0
+        return True
+
+    # The bytes up to the end of a header block (CRLF CRLF or LF LF, where a line ends in LF or CRLF), with the blank line. b'' at
+    # the end of the connection before any byte of a request. At most `limit` bytes (0: none).
+    async def head(self, limit: int, status: int, what: str, id: str) -> bytes:
+        looked = 0
+        while True:
+            at = self.buf.find(b'\n', self.pos + looked)
+            while at >= 0:
+                nxt = at + 1
+                if nxt < len(self.buf) and self.buf[nxt] == 10:
+                    return self.take(nxt + 1)
+                if nxt + 1 < len(self.buf) and self.buf[nxt] == 13 and self.buf[nxt + 1] == 10:
+                    return self.take(nxt + 2)
+                if nxt >= len(self.buf) or (self.buf[nxt] == 13 and nxt + 1 >= len(self.buf)):
+                    break                    # the next line has not arrived yet
+                at = self.buf.find(b'\n', nxt)
+            looked = max(0, self.available() - 2)
+            if limit > 0 and self.available() > limit:
+                _refuse(status, f'{what} larger than {limit} bytes', id)
+            if not await self.more():
+                if self.available() == 0:
+                    return b''
+                _refuse(400, 'the connection ended inside a request', 'E739')
+
+    # one line (with its line ending), at most limit bytes
+    async def line(self, limit: int, status: int, what: str, id: str) -> bytes:
+        while True:
+            at = self.buf.find(b'\n', self.pos)
+            if at >= 0:
+                if limit > 0 and at + 1 - self.pos > limit:
+                    _refuse(status, f'{what} longer than {limit} bytes', id)
+                return self.take(at + 1)
+            if limit > 0 and self.available() > limit:
+                _refuse(status, f'{what} longer than {limit} bytes', id)
+            if not await self.more():
+                _refuse(400, 'the connection ended inside a request', 'E739')
+
+    # exactly n bytes
+    async def exactly(self, n: int) -> bytes:
+        while self.available() < n:
+            if not await self.more():
+                _refuse(400, 'the connection ended inside a request body', 'E739')
+        return self.take(self.pos + n)
+
+    def take(self, end: int) -> bytes:
+        out = self.buf[self.pos:end]
+        self.pos = end
+        if self.pos >= len(self.buf):
+            self.buf = b''
+            self.pos = 0
+        return out
+
+# ---- parsing ------------------------------------------------------------------------------------------------------------------------
+
+# a line without its ending (CRLF or LF); a CR anywhere else is refused
+def _strip_line(line: str) -> str:
+    out = line
+    if out.endswith('\r\n'):
+        out = out[:len(out) - 2]
+    elif out.endswith('\n'):
+        out = out[:len(out) - 1]
+    if '\r' in out:
+        _refuse(400, 'a bare CR in the request head', 'E740')
+    return out
+
+# Fills method, raw_path, version from the request line.
+def _request_line(req: _Head, line: str, limit: int):
+    if limit > 0 and len(line) > limit:
+        _refuse(414, f'the request line is longer than {limit} bytes', 'E741')
+    parts = line.split(' ')
+    if len(parts) != 3:
+        _refuse(400, 'the request line is not METHOD TARGET VERSION', 'E742')
+    method = parts[0]
+    target = parts[1]
+    version = parts[2]
+    if not _is_token(method):
+        _refuse(400, 'the method is not a token', 'E742')
+    if not version.startswith('HTTP/') or len(version) != 8 or version[6] != '.' or not version[5].isdigit() or not version[7].isdigit():
+        _refuse(400, f'the version is not HTTP/x.y', 'E742')
+    if version != 'HTTP/1.1' and version != 'HTTP/1.0':
+        _refuse(505, f'{version} is not supported', 'E743')
+    if method == 'CONNECT':
+        _refuse(501, 'CONNECT is not supported', 'E744')
+    req.method = method
+    req.version = version
+    _target(req, target)
+
+# The request target: origin form '/path?query', '*' for OPTIONS, or absolute form 'http://host/path?query'.
+def _target(req: _Head, target: str):
+    for c in target:
+        n = ord(c)
+        if n <= 32 or n >= 127 or c == '#':
+            _refuse(400, 'the request target holds a character that must be percent-encoded', 'E745')
+    req.raw_path = target
+    if target == '*':
+        if req.method != 'OPTIONS':
+            _refuse(400, "the target '*' is only for OPTIONS", 'E745')
+        req.path = '*'
+        return
+    rest = target
+    if not target.startswith('/'):
+        low = target[:8].lower()
+        start = 0
+        if low.startswith('http://'):
+            start = 7
+        elif low.startswith('https://'):
+            start = 8
+        else:
+            _refuse(400, 'the request target is not a path', 'E745')
+        slash = target.find('/', start)
+        question = target.find('?', start)
+        if slash < 0 or (question >= 0 and question < slash):
+            rest = '/' + ('' if question < 0 else target[question:])
+        else:
+            rest = target[slash:]
+    q = rest.find('?')
+    raw = rest
+    if q >= 0:
+        req.query = rest[q + 1:]
+        raw = rest[:q]
+    req.path = _normalise(raw)
+
+# The path percent-decoded segment by segment ('%2F' stays as it is, so it never splits a segment), with '.' and '..' resolved
+# so that it never climbs above '/'. NUL and invalid escapes or UTF-8 are refused.
+def _normalise(raw: str) -> str:
+    out: list[str] = []
+    segments = raw.split('/')
+    for i in range(1, len(segments)):
+        seg = _decode_segment(segments[i])
+        if seg == '.':
+            if i == len(segments) - 1:
+                out.append('')
+        elif seg == '..':
+            if len(out) > 0:
+                out.pop()
+            if i == len(segments) - 1:
+                out.append('')
+        else:
+            out.append(seg)
+    return '/' + '/'.join(out)
+
+def _decode_segment(seg: str) -> str:
+    if '%' not in seg:
+        return seg
+    data: list[int] = []
+    i = 0
+    n = len(seg)
+    while i < n:
+        c = seg[i]
+        if c == '%':
+            if i + 2 >= n:
+                _refuse(400, 'an invalid percent-escape in the path', 'E746')
+            hi = _hex_value(seg[i + 1])
+            lo = _hex_value(seg[i + 2])
+            if hi < 0 or lo < 0:
+                _refuse(400, 'an invalid percent-escape in the path', 'E746')
+            b = hi * 16 + lo
+            if b == 0:
+                _refuse(400, 'an encoded NUL in the path', 'E746')
+            if b == 47:
+                data.extend([37, 50, 70])                 # %2F stays encoded
+            else:
+                data.append(b)
+            i += 3
+        else:
+            data.append(ord(c))
+            i += 1
+    raw = bytes(data)
+    decoded = raw.decode(errors='replace')
+    if chr(65533) in decoded and b'\xef\xbf\xbd' not in raw:
+        _refuse(400, 'the path is not UTF-8 after percent-decoding', 'E746')
+    return decoded
+
+# How the body of a request is framed: -1 none, -2 chunked, else a Content-Length.
+def _headers(req: _Head, block: str, limits: Limits) -> int:
+    fields: list[tuple[str, str]] = []
+    lower: dict[str, str] = {}
+    lines = block.split('\n')
+    hosts = 0
+    length = -1
+    lengths = 0
+    coding = ''
+    codings = 0
+    # lines[0] is the request line; the last two are the blank line and what follows it
+    for k in range(1, len(lines)):
+        line = lines[k]
+        if line.endswith('\r'):
+            line = line[:len(line) - 1]
+        if line == '':
+            continue
+        if '\r' in line:
+            _refuse(400, 'a bare CR in a header', 'E747')
+        if line[0] == ' ' or line[0] == '\t':
+            _refuse(400, 'a folded header line (obsolete line folding)', 'E747')
+        colon = line.find(':')
+        if colon <= 0:
+            _refuse(400, 'a header line without a name and a colon', 'E747')
+        name = line[:colon]
+        if not _is_token(name):
+            _refuse(400, f'the header name is not a token', 'E747')
+        value = line[colon + 1:].strip(' \t')
+        if not _valid_value(value):
+            _refuse(400, f"the header '{name}' holds a control character", 'E747')
+        fields.append((name, value))
+        if limits.max_headers > 0 and len(fields) > limits.max_headers:
+            _refuse(431, f'more than {limits.max_headers} headers', 'E748')
+        key = name.lower()
+        old = lower.get(key)
+        lower[key] = value if old is None else old + ', ' + value
+        if key == 'host':
+            hosts += 1
+        elif key == 'content-length':
+            lengths += 1
+            for item in value.split(','):
+                v = item.strip(' \t')
+                if v == '' or not v.isdigit() or ord(v[0]) >= 128 or len(v) > 18:
+                    _refuse(400, 'Content-Length is not a number', 'E749')
+                for c in v:
+                    if ord(c) > 57 or ord(c) < 48:
+                        _refuse(400, 'Content-Length is not a number', 'E749')
+                n = int(v)
+                if length >= 0 and n != length:
+                    _refuse(400, 'two different Content-Length values', 'E749')
+                length = n
+        elif key == 'transfer-encoding':
+            codings += 1
+            coding = lower[key]
+    req.fields = fields
+    req.lower = lower
+    if req.version == 'HTTP/1.1' and hosts != 1:
+        _refuse(400, 'an HTTP/1.1 request needs exactly one Host header', 'E750')
+    if hosts > 1:
+        _refuse(400, 'more than one Host header', 'E750')
+    if codings > 0:
+        if lengths > 0:
+            _refuse(400, 'both Transfer-Encoding and Content-Length', 'E751')
+        if req.version != 'HTTP/1.1':
+            _refuse(400, 'Transfer-Encoding in an HTTP/1.0 request', 'E751')
+        if coding.lower() != 'chunked':
+            for item in coding.split(','):
+                if item.strip(' \t').lower() == 'chunked':
+                    _refuse(400, 'chunked is not the only transfer coding', 'E751')
+            _refuse(501, f"the transfer coding '{coding}' is not supported", 'E752')
+        return -2
+    return length
+
+# ---- the connection -----------------------------------------------------------------------------------------------------------------
+
+# What a connection's watchdog watches: when the current phase must end by (monotonic seconds; 0: no deadline), and whether it
+# had to close the connection.
+class _Watch:
+    deadline: float = 0.0
+    phase: int = 0               # 1 waiting for a request, 2 reading its head, 3 reading its body, 4 handler, 5 writing
+    fired: bool = False
+    done: bool = False
+    handler: list[task[Response]] = []    # the handler that is running, so a stop that runs out of time can cancel it
+
+# Closes the connection when its phase runs out of time, sending 408 first while a request is being read. Once the server stops,
+# an idle connection is closed at once and a busy one gets drain_timeout to finish.
+async def _watchdog(server: _Hub, conn: socket.Socket, w: _Watch):
+    limits = server.limits
+    drain_by = 0.0
+    while not w.done:
+        now = time.monotonic()
+        if server.stopping() and drain_by == 0.0:
+            drain_by = now + limits.drain_timeout
+            if w.phase == 1:
+                conn.close()
+                return
+        deadline = w.deadline
+        if drain_by > 0.0 and (deadline == 0.0 or drain_by < deadline):
+            deadline = drain_by
+        if deadline > 0.0 and now >= deadline:
+            w.fired = True
+            for t in w.handler:
+                t.cancel()
+            if w.phase == 2 or w.phase == 3:
+                try:
+                    await conn.send_text('HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+                catch socket.SocketError:
+                    pass
+            conn.close()
+            return
+        wait = limits.idle_timeout
+        if deadline > 0.0:
+            wait = deadline - now
+        if drain_by > 0.0:
+            await sleep(wait)
+        else:
+            await server._until_stop(wait)
+
+# a 304 for a response whose Last-Modified the client already has
+def _not_modified(resp: Response) -> Response:
+    r = Response(304)
+    r.set_header('Last-Modified', resp.header('Last-Modified'))
+    return r
+
+def _http_date() -> str:
+    return time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime(time.time()))
+
+# Head and body of one answer. A HEAD request, 1xx, 204 and 304 send no body.
+def _encode(resp: Response, method: str, close: bool, old: bool, date: str) -> bytes:
+    reason = _reason(resp.status)
+    head = f'HTTP/1.1 {resp.status} {reason}\r\nDate: {date}\r\n' + resp._lines()
+    no_body = resp.status < 200 or resp.status == 204 or resp.status == 304
+    if not no_body:
+        head += f'Content-Length: {len(resp.body)}\r\n'
+    if close:
+        head += 'Connection: close\r\n'
+    elif old:
+        head += 'Connection: keep-alive\r\n'
+    head += '\r\n'
+    if no_body or method == 'HEAD':
+        return head.encode()
+    return head.encode() + resp.body
+
+def _refusal(status: int, date: str) -> bytes:
+    say = f'{status} {_reason(status)}\n'
+    return (f'HTTP/1.1 {status} {_reason(status)}\r\nDate: {date}\r\nContent-Type: text/plain; charset=utf-8\r\n' +
+            f'Content-Length: {len(say.encode())}\r\nConnection: close\r\n\r\n{say}').encode()
+
+# A line for standard error. Connections hand it to the one logger task of the server (a queue is shared between workers; writing
+# to the process's standard error from any of them would not be).
+async def _log(server: _Hub, line: str):
+    if server.log_errors:
+        await server.logs.put(f'httpserver: {line}\n')
+
+async def _logger(server: _Hub):
+    while True:
+        sys.write_stderr(await server.logs.get())
+
+
+# Reads a whole body: a Content-Length one, or a chunked one (chunk extensions and trailers read, bounded and dropped).
+async def _body(inp: _Input, framing: int, limits: Limits) -> bytes:
+    if framing == -1:
+        return b''
+    if framing >= 0:
+        if limits.max_body_bytes > 0 and framing > limits.max_body_bytes:
+            _refuse(413, f'a body of {framing} bytes is larger than {limits.max_body_bytes}', 'E753')
+        if framing == 0:
+            return b''
+        return await inp.exactly(framing)
+    parts: list[bytes] = []
+    total = 0
+    while True:
+        line = _strip_line((await inp.line(limits.max_request_line, 400, 'a chunk size line', 'E754')).decode(errors='replace'))
+        semi = line.find(';')
+        size_text = line if semi < 0 else line[:semi]
+        size_text = size_text.strip(' \t')
+        if size_text == '' or len(size_text) > 16:
+            _refuse(400, 'an invalid chunk size', 'E754')
+        size = 0
+        for c in size_text:
+            v = _hex_value(c)
+            if v < 0:
+                _refuse(400, 'an invalid chunk size', 'E754')
+            size = size * 16 + v
+        if size == 0:
+            break
+        total += size
+        if limits.max_body_bytes > 0 and total > limits.max_body_bytes:
+            _refuse(413, f'a chunked body larger than {limits.max_body_bytes} bytes', 'E753')
+        parts.append(await inp.exactly(size))
+        end = await inp.line(2, 400, 'the end of a chunk', 'E754')
+        if end != b'\r\n' and end != b'\n':
+            _refuse(400, 'a chunk does not end with CRLF', 'E754')
+    # trailers: header lines up to a blank line, within the header limit
+    seen = 0
+    while True:
+        t = await inp.line(limits.max_request_line, 431, 'a trailer line', 'E748')
+        seen += len(t)
+        if limits.max_header_bytes > 0 and seen > limits.max_header_bytes:
+            _refuse(431, f'trailers larger than {limits.max_header_bytes} bytes', 'E748')
+        if t == b'\r\n' or t == b'\n':
+            break
+    if len(parts) == 1:
+        return parts[0]
+    return b''.join(parts)
+
+# One connection: read a request, run the handler, answer; again while the connection is kept alive.
+async def _connection[A](server: _Hub, conn: socket.Socket, app: A):
+    limits = server.limits
+    w = _Watch()
+    w.phase = 1
+    w.deadline = time.monotonic() + limits.idle_timeout
+    dog = start _watchdog(server, conn, w)               # allow: unstable
+    inp = _Input(conn)
+    try:
+        while not server.stopping():
+            w.phase = 1
+            w.deadline = time.monotonic() + limits.idle_timeout
+            head = _Head()
+            body = b''
+            try:
+                # a request may be preceded by empty lines (RFC 9112 2.2)
+                while True:
+                    if inp.available() == 0 and not await inp.more():
+                        return
+                    if inp.buf[inp.pos] == 13 or inp.buf[inp.pos] == 10:
+                        inp.take(inp.pos + 1)
+                    else:
+                        break
+                w.phase = 2
+                w.deadline = time.monotonic() + limits.header_timeout
+                limit = 0
+                if limits.max_header_bytes > 0 and limits.max_request_line > 0:
+                    limit = limits.max_header_bytes + limits.max_request_line
+                raw = await inp.head(limit, 431, 'the request head', 'E748')
+                if len(raw) == 0:
+                    return
+                block = raw.decode(errors='replace')
+                first_end = block.find('\n')
+                _request_line(head, _strip_line(block[:first_end + 1]), limits.max_request_line)
+                if limits.max_header_bytes > 0 and len(raw) - first_end - 1 > limits.max_header_bytes:
+                    _refuse(431, f'headers larger than {limits.max_header_bytes} bytes', 'E748')
+                framing = _headers(head, block, limits)
+                expect = head.lower.get('expect')
+                if expect is not None and expect.lower() == '100-continue' and framing != -1 and framing != 0:
+                    await conn.send_text('HTTP/1.1 100 Continue\r\n\r\n')
+                w.phase = 3
+                w.deadline = time.monotonic() + limits.body_timeout
+                body = await _body(inp, framing, limits)
+            catch _Refused as r:
+                await _log(server, f'{r.status} from {conn.peer_host}:{conn.peer_port}: {r.message} ({r.id})')
+                w.phase = 5
+                w.deadline = time.monotonic() + limits.write_timeout
+                await conn.send(_refusal(r.status, _http_date()))
+                return
+            link = _Wire(conn, w, limits.write_timeout)
+            link.old = head.version == 'HTTP/1.0'
+            req = Request(head, body, conn.peer_host, conn.peer_port, link)
+            conn_header = req.header('connection').lower()
+            close = False
+            old = req.version == 'HTTP/1.0'
+            if old:
+                close = 'keep-alive' not in conn_header
+            else:
+                close = 'close' in conn_header
+            w.phase = 4
+            w.deadline = 0.0
+            running = start _answer(server, req, app)          # allow: unstable
+            w.handler.append(running)
+            resp = await running
+            w.handler.pop()
+            if link.started:
+                # a streamed response: end its body (unless the client has gone) and close the connection
+                if not resp._is_stream():
+                    await _log(server, f'{req.method} {req.raw_path}: the handler started a stream and then gave another response or failed (E758)')
+                elif not link.old and not link.head_only:
+                    await link.send(b'0\r\n\r\n')
+                return
+            if resp.status == 200 and (req.method == 'GET' or req.method == 'HEAD'):
+                modified = resp.header('Last-Modified')
+                if modified != '' and req.header('if-modified-since') == modified:
+                    resp = _not_modified(resp)
+            if server.stopping():
+                close = True
+            w.phase = 5
+            w.deadline = time.monotonic() + limits.write_timeout
+            data = _encode(resp, req.method, close, old, _http_date())
+            await conn.send(data)
+            if close:
+                return
+    catch socket.SocketError:
+        pass
+    catch CancelledError:
+        pass                                               # the stop ran out of time while the handler ran
+    catch Error as e:
+        # nothing a connection does may end the server: log it and close this connection
+        await _log(server, f'connection from {conn.peer_host}:{conn.peer_port} closed after an error: {e.message}')
+    finally:
+        w.done = True
+        dog.cancel()
+        conn.close()
+        await server._closed()
+
+async def _answer[A](server: _Hub, req: Request, app: A) -> Response:
+    try:
+        return await app.handle(req)
+    catch CancelledError as e:
+        raise e
+    catch HTTPError as e:
+        if e.status < 100 or e.status > 999:                   # a mistake in the handler, answered like any other
+            await _log(server, f'500 for {req.method} {req.raw_path}: HTTPError with the status {e.status}, which is not 100 to 999')
+            return text('500 Internal Server Error\n', 500)
+        return text(e.message if e.message != '' else f'{e.status} {_reason(e.status)}\n', e.status)
+    catch Error as e:
+        id = '' if e.id == '' else f' ({e.id})'
+        await _log(server, f'500 for {req.method} {req.raw_path}: {e.message}{id}')
+        return text('500 Internal Server Error\n', 500)
+
+# ---- the server ---------------------------------------------------------------------------------------------------------------------
+
+# What every connection of a server shares. It is frozen and its parts are std's shared classes (socket.Server, asyncio's Event,
+# Semaphore and Queue), so a connection task can run on any worker (D182a) while it reads and changes them.
+@frozen                                                                       # allow: unstable
+class _Hub:
+    const limits: Limits
+    const log_errors: bool
+    const sock: socket.Server
+    const stopped: asyncio.Event             # set by stop()
+    const emptied: asyncio.Event             # set once stopped with no connection open
+    const slots: asyncio.Semaphore           # one permit per connection, when max_connections is set
+    const open: asyncio.Queue[int]           # one item per open connection: qsize() is how many are open
+    const logs: asyncio.Queue[str]           # lines for standard error, written by one task (see _logger)
+
+    @init
+    def make(self, limits: Limits, log_errors: bool, sock: socket.Server):
+        self.limits = limits
+        self.log_errors = log_errors
+        self.sock = sock
+        self.stopped = asyncio.Event()
+        self.emptied = asyncio.Event()
+        self.slots = asyncio.Semaphore(limits.max_connections if limits.max_connections > 0 else 1)
+        self.open = asyncio.Queue[int]()
+        self.logs = asyncio.Queue[str]()
+
+    def stopping(self) -> bool:
+        return self.stopped.is_set()
+
+    def stop(self):
+        if self.stopped.is_set():
+            return
+        self.stopped.set()
+        self.sock.close()
+        if self.open.qsize() == 0:
+            self.emptied.set()
+
+    # take a connection slot (waiting while max_connections are open)
+    async def _slot(self):
+        if self.limits.max_connections > 0:
+            await self.slots.acquire()
+        await self.open.put(1)
+
+    async def _closed(self):
+        if self.open.qsize() > 0:
+            await self.open.get()
+        if self.limits.max_connections > 0:
+            self.slots.release()
+        if self.stopped.is_set() and self.open.qsize() == 0:
+            self.emptied.set()
+
+    # waits up to `seconds`, or less when the server stops
+    async def _until_stop(self, seconds: float):
+        if self.stopped.is_set():
+            return
+        try:
+            await asyncio.wait_for(start self.stopped.wait(), seconds)     # allow: unstable
+        catch asyncio.TimeoutError:
+            pass
+
+    # waits until every connection has closed after a stop, or `seconds`
+    async def _drained(self, seconds: float):
+        try:
+            await asyncio.wait_for(start self.emptied.wait(), seconds)     # allow: unstable
+        catch asyncio.TimeoutError:
+            pass
+
+# A listening server: what listen gives.
+export class Server:
+    const host: str = ''
+    const port: int = 0
+    const limits: Limits
+    const log_errors: bool = True
+    private hub: _Hub
+
+    @init
+    def make(self, sock: socket.Server, limits: Limits, log_errors: bool):
+        self.hub = _Hub(limits, log_errors, sock)
+        self.host = sock.host
+        self.port = sock.port
+        self.limits = limits
+        self.log_errors = log_errors
+
+    # Stop: accept no more connections. Idle connections close at once; a request in flight finishes (its answer says
+    # Connection: close) within drain_timeout, and then serve returns. Calling it again does nothing.
+    def stop(self):
+        self.hub.stop()
+
+    def stopping(self) -> bool:
+        return self.hub.stopping()
+
+    # how many connections are open
+    def connections(self) -> int:
+        return self.hub.open.qsize()
+
+    def _hub(self) -> _Hub:
+        return self.hub
+
+# Listens on host and port (port 0 picks a free one; server.port says which). The limits have defaults that ordinary programs
+# never reach; a size or count of 0 means no limit.
+export async def listen(host: str, port: int, max_connections: int = 10000, max_request_line: int = 16384,
+                        max_header_bytes: int = 65536, max_headers: int = 200, max_body_bytes: int = 16777216,
+                        header_timeout: int | float = 30, body_timeout: int | float = 60, idle_timeout: int | float = 75,
+                        write_timeout: int | float = 60, drain_timeout: int | float = 10, log_errors: bool = True,
+                        backlog: int = 511) -> Server:
+    limits = Limits(_size(max_connections, 'max_connections'), _size(max_request_line, 'max_request_line'),
+                    _size(max_header_bytes, 'max_header_bytes'), _size(max_headers, 'max_headers'),
+                    _size(max_body_bytes, 'max_body_bytes'), _seconds(header_timeout, 'header_timeout'),
+                    _seconds(body_timeout, 'body_timeout'), _seconds(idle_timeout, 'idle_timeout'),
+                    _seconds(write_timeout, 'write_timeout'), _seconds(drain_timeout, 'drain_timeout'))
+    sock = await socket.listen(host, port, backlog)
+    return Server(sock, limits, log_errors)
+
+# INT and TERM stop the server (see serve). A signal does not wake a task that waits on a socket, so this looks five times a second,
+# as the runtime's own waits do (every 100 ms); it is one timer for the whole server, not one per connection.
+async def _signals(server: _Hub):
+    try:
+        while not server.stopping():
+            await sleep(0.2)
+            signal.check()                                     # allow: unstable
+    catch sys.Interrupted as e:                                # allow: unstable
+        await _log(server, f'stopping: {e.message}')
+        server.stop()
+
+# Answers each request with app.handle(req) (app: an object with `async def handle(self, req: Request) -> Response`), until
+# server.stop() (or INT or TERM, unless signals is False). Then the requests in flight finish, for up to drain_timeout, and it
+# returns. A second Ctrl-C ends the program at once. A frozen app's connections can run on any worker (see the top of this file).
+export async def serve[A](server: Server, app: A, signals: bool = True):
+    hub = server._hub()
+    logger = start _logger(hub)                            # allow: unstable
+    watchers: list[task[None]] = []
+    if signals:
+        signal.watch(['INT', 'TERM'])                      # allow: unstable
+        watchers.append(start _signals(hub))               # allow: unstable
+    try:
+        while not hub.stopping():
+            await hub._slot()                              # waits while max_connections are open
+            if hub.stopping():
+                await hub._closed()
+                break
+            try:
+                c = await hub.sock.accept()
+            catch socket.SocketError as e:
+                await hub._closed()
+                if hub.stopping():
+                    break
+                await _log(hub, f'accept failed: {e.message}')
+                continue
+            start _connection(hub, c, app)                     # allow: unstable
+        await hub._drained(hub.limits.drain_timeout + 1.0)
+    finally:
+        for watcher in watchers:
+            watcher.cancel()
+            signal.unwatch(['INT', 'TERM'])                # allow: unstable: a second Ctrl-C ends the program at once
+        logger.cancel()
+        while hub.logs.qsize() > 0:                        # what the logger had not written yet
+            sys.write_stderr(await hub.logs.get())

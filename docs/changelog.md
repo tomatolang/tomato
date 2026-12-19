@@ -44,6 +44,14 @@ From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays 
   strong Lucas test, as the Baillie-PSW test does. A crafted 131-digit Carmichael number passed the old test and
   now returns `False`. Below 2^64 the answer is unchanged and exact. The behavior above 3.3 * 10^24 is not frozen (P67).
 
+- `import httpserver` serves HTTP/1.1 from a Tomato program (D186a, unstable under U9), in pure Tomato over `socket`.
+  An app is a class with `async def handle(self, req: Request) -> Response`; route in it with `req.match('GET',
+  '/flights/{id}')`, answer with `text`, `json`, `html`, `redirect`, `file` or `raise HTTPError(404)`, and serve it with
+  `server = await httpserver.listen('127.0.0.1', 8080)` then `await httpserver.serve(server, app)`. Mark the class
+  `@frozen` and each connection can run on any worker (`TOMATO_THREADS`). `stream(req, ...)` sends a body piece by piece,
+  and Server-Sent Events. Keep-alive, chunked bodies, strict framing against request smuggling, limits on every size and
+  time with generous defaults, and a graceful stop on Ctrl-C or TERM. For TLS, put it behind a reverse proxy. Native only.
+
 ### Breaking changes
 
 - A REPL cell that relied on earlier statements running again must repeat those statements explicitly.
