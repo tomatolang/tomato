@@ -25,6 +25,14 @@
 - Reject an @init path that leaves a field unset (D12x), so an unset str or list cannot crash and an unset int cannot read as 0
   D12x requires a compile error when `@init` sets a field on only some paths. `tests/known_gaps/should_reject_init_unset_field` is still accepted, and it only prints a field that was set. On a debug build of current main, an unset `int` field reads as 0, and reading an unset `str` or taking `len` of an unset `list` exits 139 with empty stdout and stderr. Implement the flow check, and make the gap program read the skipped field so a crash fails the suite.
   Source: [Tomato analysis: Grok](byre-app://task/tskIkRRaeORDHC?server=https://byre-biggie-davis.tailcecab.ts.net)
+  Until the flow check lands, null-check reference field reads the way locals already are (E658), so the crash becomes a catchable error; the release build exits 133 on the same program.
+  Source: [Tomato analysis: Opus](byre-app://task/tskJgfgisEgOHp?server=https://byre-biggie-davis.tailcecab.ts.net)
 - Reject int|None used as int at compile time, matching str|None, including dict.get of a missing int
   `str | None` used as `str` is compile-time E190, including a field inside `if b.s is not None` (fields stay un-narrowed, D102a). `int | None` used as `int` compiles and dies at runtime with E10, including `d.get('missing') + 1` on a `dict[str, int]`. Reject the `int`, `float`, and `bool` cases at compile time with the same copy-to-a-variable help.
   Source: [Tomato analysis: Grok](byre-app://task/tskIkRRaeORDHC?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Warn where a T | None value is used as T without a narrowing test
+  Add an `optional` warning wherever a `T | None` value reaches a `T` position without a narrowing test, with an opt-in strict mode, as the path to compile-checked optionals in 2.0 (the language is frozen in 1.x). Today `len(x)` on a `str | None` parameter and `d.get(k) + 1` on a `dict[str, int]` both compile and fail at run time with E10, while the guide says an optional is a plain `T` only where a test shows it is not None.
+  Source: [Tomato analysis: Opus](byre-app://task/tskJgfgisEgOHp?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Fix the specification contradictions about bytes, float range and hidden defaults
+  `docs/specification.md` contradicts itself: D64a (line 82) says there is no `bytes` type, which D17e built; D05af and D05aj (lines 351 and 359) say integer `/` overflows and `float` has a fixed range, while D77 made floats unbounded and `10 ** 400 / 1` prints `1e+400`; D12x (line 215) says there are no hidden type-default values, while D153a (line 94) gives unread `bool` slots `False`, and unset `int` locals and fields read as 0.
+  Source: [Tomato analysis: Opus](byre-app://task/tskJgfgisEgOHp?server=https://byre-biggie-davis.tailcecab.ts.net)
