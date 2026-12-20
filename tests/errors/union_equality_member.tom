@@ -1,0 +1,9 @@
+class Opaque:
+    n: int = 0
+
+def compare(a: int | Opaque, b: int | Opaque) -> bool:
+    return a == b
+
+@main
+def main():
+    print(compare(1, 1))

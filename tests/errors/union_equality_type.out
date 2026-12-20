@@ -1,0 +1,6 @@
+error[E190]: cannot use '==' with int | str and bool | str
+ --> tests/errors/union_equality_type.tom:2:14
+  |
+2 |     return a == b
+  |              ^^
+  = help: compare a union with the same union type or with one of its members

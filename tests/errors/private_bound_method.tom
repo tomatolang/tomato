@@ -1,0 +1,8 @@
+class Box:
+    def private twice(self, n: int) -> int:
+        return n * 2
+
+@main
+def main():
+    secret = Box().twice
+    print(secret(3))

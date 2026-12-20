@@ -1,0 +1,6 @@
+class Opaque:
+    n: int = 0
+
+@main
+def main():
+    print({1: Opaque()} == {1: Opaque()})

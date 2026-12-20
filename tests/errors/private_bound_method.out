@@ -1,0 +1,6 @@
+error[E280]: the method 'twice' is private to class 'Box'
+ --> tests/errors/private_bound_method.tom:7:20
+  |
+7 |     secret = Box().twice
+  |                    ^^^^^
+  = help: only its own methods can use it

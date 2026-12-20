@@ -1,0 +1,6 @@
+def compare(a: int | str, b: bool | str) -> bool:
+    return a == b
+
+@main
+def main():
+    print(compare(1, True))

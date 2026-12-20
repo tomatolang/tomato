@@ -1,0 +1,5 @@
+error[E257]: the argument 'x' of 'make' is given twice
+  --> tests/errors/constructor_keyword_duplicate.tom:10:20
+   |
+10 |     print(Point(3, x=4).x)
+   |                    ^

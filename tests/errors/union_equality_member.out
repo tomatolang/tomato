@@ -1,0 +1,6 @@
+error[E190]: cannot use '==' with Opaque | int and Opaque | int
+ --> tests/errors/union_equality_member.tom:5:14
+  |
+5 |     return a == b
+  |              ^^
+  = help: its member Opaque cannot be compared with ==

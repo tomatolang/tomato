@@ -68,7 +68,7 @@ This numbered list records open and historical questions. Question numbers stay 
 ## Syntax the (retired) Python prototype needed (see `docs/provisional.md`)
 
 46. Function and class header syntax, `if` and `while` forms, scoping, and local declaration. (`for name in x:` is settled by D18a.)
-46a. ~~The iteration protocol~~ is settled by D48a (`@iter` and `yield`); `range` is a class in `std/builtin/range.tom`. Open: iterators as values (a generator you store or pass), `yield` inside `try`, recursive generators, and a run-time choice of a subclass's `@iter`.
+46a. ~~The iteration protocol~~ is settled by D48a (`@iter` and `yield`); `range` is a class in `std/builtin/range.tom`. Synchronous generator calls give storable single-pass iterators. Open: `yield` inside `try`, the format of recursive generator diagnostics, and a run-time choice of a subclass's `@iter`.
 46b. `range` forms and bounds, the loop variable's scope and type, `break` and `continue`, and loops over collections.
 47. Boolean operators, truthiness, comparison rules between types, and the `%` result type for fixed-width integers (P9; the sign rule is settled by D05au).
 48. String operations and syntax (D17c settles character units), whether a character means code point or grapheme, escapes, multi-line literals, float literals, `print` and other standard-library I/O.
@@ -94,9 +94,9 @@ Davis asked to grow the prototype toward a real, full language. These are not de
 60. ~~Errors~~ exist with try/catch/finally/else (D22a); `raise` and the runtime error classes with ids are built (P29, P88). The final error class tree and the rethrow (a bare `raise` in a `catch`) are decided: D114a (2026-11-27).
 61. ~~Modules~~: import and export exist (D24a), `import module` with `module.name` is built (D62a). Aliases are built (`import m as n`, `from m import a as b`, D115a). Open: re-exports (items 8-9), search paths.
 62. ~~A standard library~~ exists (D24a). Open: its contents, its names, and where `range` lives (D18a).
-63. Input and output: `open` exists (D26a) and `await input()` reads a line (D50a). Open: environment, line-by-line file reading, file modes.
+63. Input and output: `open` exists (D26a). `input()` reads a line in a plain function, and `await input()` reads a line in an async function (D50a). Open: environment, line-by-line file reading, file modes.
 64. Web servers: how a Tomato program listens, routes and answers requests (R09); and concurrency, which web servers need.
-65. Functions as values: lambdas, closures, passing functions. Function values, named functions and lambdas are decided (D63a), and lambdas capture variables by value (D180a). Open: bound methods as values, generic functions as values, inner `def` (E149), sharing a mutable variable with a lambda, optional function values, comparing functions.
+65. Functions as values: lambdas, closures, passing functions. Function values, named functions and lambdas are decided (D63a), and lambdas capture variables by value (D180a). Instance methods are available as bound values. Open: generic functions as values, inner `def` (E149), sharing a mutable variable with a lambda, optional function values, comparing functions.
 66. ~~Other data kinds~~: classes model data (D21a). Open: enums and variants later if wanted, type aliases.
 67. String formatting: f-strings exist (D53a). Open: format options, multi-line string literals.
 68. ~~`break`, `continue`~~ exist (D25a), and the `if` expression is `a if c else b` (D53b). Open: `match`/`switch`, loop `else`.

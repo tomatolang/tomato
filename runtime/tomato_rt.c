@@ -3162,6 +3162,7 @@ static int input_ask_mode(void) {
     return tomato_input_ask;
 }
 
+#if defined(TOMATO_WASM) || defined(__wasi__)
 /* input(prompt): shows the prompt, then reads one line from standard input without its line end. Returns NULL when
  * there is nothing left to read (the compiled code raises EOFError). */
 void *tomato_input(void *prompt) {
@@ -3190,6 +3191,8 @@ void *tomato_input(void *prompt) {
     free(out);
     return r;
 }
+
+#endif
 
 /* ---- tasks (async). A task is a frame object made by the compiler (see compile_async_function in the compiler): the sixteen-byte
  * object header, then eight-byte fields. The ones the runtime touches: the tasks waiting for it at byte 40, the text input
@@ -4486,37 +4489,31 @@ static int input_eof;
 static int input_waiting(void) {
     return in_head < in_n && !input_ask_mode() && !input_eof && !memchr(input_buf ? input_buf : "", '\n', input_len);
 }
-/* may_ask: nothing else was just made ready. In ask mode (the repl) a missing line ends the run with exit 75, and the
- * host shows the output so far before asking, so that must wait until every woken task has run. */
-static int input_step(int may_ask) {
-    if (in_head >= in_n) return 0;
-    if (input_ask_mode() && !may_ask) return 0;
-    if (!input_prompted) {
-        Str *prompt = in_q[in_head].prompt;
-        fwrite(prompt->data, 1, (size_t)prompt->bytes, stdout);
-        fflush(stdout);
-        input_prompted = 1;
-    }
-    char *end = memchr(input_buf ? input_buf : "", '\n', input_len);
-    if (!end && !input_eof) {
-        struct pollfd p = { 0, POLLIN, 0 };
-        if (poll(&p, 1, 0) > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
-            char chunk[4096];
-            ssize_t n = read(0, chunk, sizeof chunk);
-            if (n > 0) {
-                if (input_len + (size_t)n > input_cap) {
-                    size_t cap = input_cap ? input_cap : 4096;
-                    while (cap < input_len + (size_t)n) cap *= 2;
-                    input_buf = realloc(input_buf, cap);
-                    if (!input_buf) out_of_memory();
-                    input_cap = cap;
-                }
-                memcpy(input_buf + input_len, chunk, (size_t)n); input_len += (size_t)n;
-            } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) input_eof = 1;
-            end = memchr(input_buf ? input_buf : "", '\n', input_len);
+
+static void input_fill(int timeout) {
+    struct pollfd p = { 0, POLLIN, 0 };
+    int ready = poll(&p, 1, timeout);
+    if (ready < 0 && errno != EINTR) input_eof = 1;
+    if (ready <= 0 || !(p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) return;
+    char chunk[4096];
+    ssize_t n = read(0, chunk, sizeof chunk);
+    if (n > 0) {
+        if (input_len + (size_t)n > input_cap) {
+            size_t cap = input_cap ? input_cap : 4096;
+            while (cap < input_len + (size_t)n) cap *= 2;
+            char *buffer = realloc(input_buf, cap);
+            if (!buffer) out_of_memory();
+            input_buf = buffer;
+            input_cap = cap;
         }
+        memcpy(input_buf + input_len, chunk, (size_t)n);
+        input_len += (size_t)n;
+    } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+        input_eof = 1;
     }
-    if (!end && !input_eof) return 0;
+}
+
+static void *input_take_line(const char *end) {
     size_t used = end ? (size_t)(end - input_buf) + 1 : input_len;
     size_t len = end ? used - 1 : used;
     if (len && input_buf[len - 1] == '\r') len--;
@@ -4524,10 +4521,49 @@ static int input_step(int may_ask) {
     void *line = used ? str_new(input_buf, (int64_t)len) : NULL;
     if (line && tomato_input_ask) { fwrite(input_buf, 1, len, stdout); putchar('\n'); }
     if (used) { memmove(input_buf, input_buf + used, input_len - used); input_len -= used; }
+    return line;
+}
+
+static void input_show_prompt(Str *prompt) {
+    fwrite(prompt->data, 1, (size_t)prompt->bytes, stdout);
+    fflush(stdout);
+}
+
+/* may_ask: nothing else was just made ready. In ask mode (the repl) a missing line ends the run with exit 75, and the
+ * host shows the output so far before asking, so that must wait until every woken task has run. */
+static int input_step(int may_ask) {
+    if (in_head >= in_n) return 0;
+    if (input_ask_mode() && !may_ask) return 0;
+    if (!input_prompted) {
+        input_show_prompt(in_q[in_head].prompt);
+        input_prompted = 1;
+    }
+    char *end = memchr(input_buf ? input_buf : "", '\n', input_len);
+    if (!end && !input_eof) {
+        input_fill(0);
+        end = memchr(input_buf ? input_buf : "", '\n', input_len);
+    }
+    if (!end && !input_eof) return 0;
+    void *line = input_take_line(end);
     InputWait w = in_q[in_head++]; input_prompted = 0;
     *(void **)((char *)w.frame + 88) = line;
     tomato_release(w.prompt); tomato_q_push(w.frame); tomato_release(w.frame);
     return 1;
+}
+
+/* Read from the same buffer as the scheduler: either kind of read may have already received the next line from the OS. */
+void *tomato_input(void *prompt) {
+    input_ask_mode();
+    while (in_head < in_n) {
+        if (!input_step(1)) input_fill(-1);
+    }
+    input_show_prompt(prompt);
+    char *end = memchr(input_buf ? input_buf : "", '\n', input_len);
+    while (!end && !input_eof) {
+        input_fill(-1);
+        end = memchr(input_buf ? input_buf : "", '\n', input_len);
+    }
+    return input_take_line(end);
 }
 #else
 static void io_block(int ms) { (void)ms; }

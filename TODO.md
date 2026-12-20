@@ -19,6 +19,12 @@
 - Log the call trace of a handler error that becomes a 500
   Log the call trace of a handler error that becomes a 500, which needs a runtime hook that keeps the trace of a caught error across `await`.
   Source: [HTTP server in std](byre-app://task/tskidsIE48JXTD?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Spread positional arguments from a list or variable-length tuple
+  Fixed-length tuples can expand into direct calls with `f(*pair)`. Support runtime-length operands once the rules for argument counts, default parameters and variadic calls are decided.
+  Source: [Add missing Python lookalikes](byre-app://task/tsknNvnrvmWxib?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Let any and all consume boolean iterators
+  Generator expressions now produce iterators for `for` and `list()`. The review's `any(x < 0 for x in xs)` example still needs `any(list(x < 0 for x in xs))` because `any` and `all` take boolean lists. Extend these built-ins with short-circuit iterator consumption as its own API decision.
+  Source: [Add missing Python lookalikes](byre-app://task/tsknNvnrvmWxib?server=https://byre-biggie-davis.tailcecab.ts.net)
 - Reject an @init path that leaves a field unset (D12x), so an unset str or list cannot crash and an unset int cannot read as 0
   D12x requires a compile error when `@init` sets a field on only some paths. `tests/known_gaps/should_reject_init_unset_field` is still accepted, and it only prints a field that was set. On a debug build of current main, an unset `int` field reads as 0, and reading an unset `str` or taking `len` of an unset `list` exits 139 with empty stdout and stderr. Implement the flow check, and make the gap program read the skipped field so a crash fails the suite.
   Source: [Tomato analysis: Grok](byre-app://task/tskIkRRaeORDHC?server=https://byre-biggie-davis.tailcecab.ts.net)

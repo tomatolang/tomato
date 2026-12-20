@@ -1,0 +1,5 @@
+error[E116]: 'print' has no parameter named 'ending'
+ --> tests/errors/print_unknown_option.tom:3:5
+  |
+3 |     print('a', ending='!')
+  |     ^^^^^

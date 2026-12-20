@@ -1,0 +1,111 @@
+def count(n: int) -> Iterator[int]:
+    print('start', n)
+    for i in range(n):
+        yield i
+    print('done', n)
+
+def squares(n: int) -> int:
+    for i in range(n):
+        yield i * i
+
+def between(start: int, stop: int) -> Iterator[int]:
+    for i in range(start, stop):
+        yield i
+
+def large() -> Iterator[int]:
+    yield 10 ** 60
+
+def wide() -> Iterator[float]:
+    yield 1e400
+
+def collect(g: Iterator[int]) -> list[int]:
+    return list(g)
+
+def traced(xs: list[int]) -> list[int]:
+    print('source')
+    return xs
+
+def scale(n: int, factor: int) -> int:
+    print('scale', n)
+    return n * factor
+
+def broken() -> Iterator[str]:
+    yield 'first'
+    raise ValueError('broken iterator')
+
+class Letters:
+    @iter
+    def chars(self) -> Iterator[str]:
+        yield 'a'
+        yield 'b'
+
+def indexed_pairs(d: dict[int | str, str] | None):
+    for i, label in enumerate(d):
+        print(i, label)
+    for left, right in zip(d, d):
+        print(left, right)
+
+@main
+def main():
+    g = count(3)
+    alias = g
+    print('made')
+    for i in g:
+        print(i)
+        break
+    print(collect(alias), collect(g))
+    print(list(squares(3)))
+    for i in squares(2):
+        print('direct', i)
+    limits: tuple[int, int] = (3, 5)
+    for i in between(*limits):
+        print('spread', i)
+    for n in large():
+        print(n == 10 ** 60)
+    numbers = large()
+    for n in numbers:
+        print(n == 10 ** 60)
+    real = wide()
+    for f in real:
+        print(f == 1e400)
+
+    factor = 2
+    xs = [-1, 1, 3]
+    doubled = (scale(x, factor) for x in traced(xs) if x > 0)
+    factor = 100
+    print('made expression')
+    print(list(doubled), list(doubled))
+    x = 5
+    print(list(x * x for x in range(3)), x)
+    pairs = [(3, 'A'), (4, 'B')]
+    print(list(s for i, s in pairs if i > 3))
+
+    mixed = zip([1, 2], ['x'])
+    print(list(mixed), list(mixed))
+    print(list(zip(squares(4), 'ab', Letters())))
+    print(list(enumerate(['x'], start=1)))
+    print(list(enumerate('yz')))
+    print(list(enumerate(['z'], 10000000000000000000000000)))
+    print(list(enumerate({'k': 4})))
+    print(list(enumerate(b'\xff')))
+    print(list(zip(range(1000000000), '')))
+    for i, letter in enumerate(Letters(), start=4):
+        print(i, letter)
+    for i, j in zip(squares(3), squares(2)):
+        print(i, j)
+
+    d: dict[int | str, str] = {1: 'b', 0: 'a'}
+    indexed_pairs(d)
+    print(list(enumerate(d)))
+
+    method = Letters().chars()
+    print(list(method))
+    bad = broken()
+    for word in bad:
+        print(word)
+        break
+    try:
+        print(list(bad))
+    catch ValueError:
+        print('caught')
+    print(list(bad))

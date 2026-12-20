@@ -32,6 +32,8 @@ described as what you cannot do and what to do instead ("`reduce` is not availab
 An argument of the wrong type names the function and the parameter: `argument 1 of 'f' (the parameter
 'a') has type str, but int is expected`.
 
+A call of a synchronous generator constructs an iterator. An error raised by its body reaches the caller when `for` or `list()` pulls from the iterator. If the error escapes the generator, the iterator is exhausted.
+
 ## Warnings
 
 A warning has the same layout with `warning:` in place of `error[ID]:` (a warning has no ID). It is about code that runs but is probably wrong or
@@ -88,6 +90,12 @@ expected is E728, an async lambda where a plain `fn(...)` is expected is E727, `
 expression is E729, and `await` inside a plain lambda is E109 with a help line that says to make the lambda async. An
 `async def` that yields statuses still has no function type (E110, whose help line now says which async functions are
 values). E324 explains the mismatch between `fn(...)` and `async fn(...)`: use a plain callback for callers that invoke it directly, or use an async callback for callers that await it. An async lambda such as `async x -> f(x)` can call a plain function to satisfy an async callback parameter. E207 shows how to make the enclosing function async when a plain function calls `input()`.
+
+A read such as `f = box.double` can bind an instance method into a function value. A private method can only be bound inside
+its own class (E280). A missing member still produces E114, and generators, variadic methods and async methods with `yields`
+give E110 when used as values.
+
+Constructor keyword errors use the argument diagnostics of ordinary calls. An unknown keyword is E116, including an unknown option to `print()`. Spreading a list or a variable-length tuple gives E324. Write a fixed-length type such as `tuple[int, int]` for the values you want to pass with `f(*pair)`. E207 applies to bare `input()` in an async function. In a plain function, the same call blocks and raises `EOFError` when input runs out.
 
 A module constant (D181a) is checked where it is written: one that uses a call, a comprehension or a lambda (E697), a name that is not a constant (E700), or a type a constant cannot have (E701) is a compile error, and so are constants that use each other (E698, naming them) and a change to a constant or an item of it (E699). The constants of the program's own file are checked even when nothing reads them. An error while a constant is worked out, before the entry point runs, is reported like an uncaught error, at the line of the constant.
 
@@ -184,6 +192,8 @@ type that was already written. `tomato explain` shows the id and text of each.
 | `x: None` | `this parameter type is not supported` (E313; a return type and a field say "return type" and "field type", with ids of their own) with the help `None alone is not a type` | write the type that can be None, such as `int \| None` |
 
 These point at the type that is wrong (the caret is under the start of the union, or under `None`), not at the whole `def`.
+Equality on dicts and sets of different types gives E190, as does comparing dicts whose values do not support equality. A boxed union can compare with the same union type if all members support equality, or directly with one comparable member type. E190 identifies an incompatible union type or the member that lacks equality.
+
 Other smoothed messages: `self.s + 'x'` where `s` is a field of type `str | None` (E190) adds that a field is not narrowed by
 `is not None`, so to copy it to a variable first; `xs = [1, None]` (E324) says to write the type of the list, `xs: list[int | None] = ...`;
 `helper.f()` where `helper.tom` has `f` but not `export def f` is E225 ("module 'helper' does not export 'f'", with the help to put
@@ -234,8 +244,9 @@ Other messages that used to be rough:
 | `n[0]` with `n: int` | `a value of type int cannot be indexed` (E692) with the help `only a text, a list, a tuple, a dict, bytes, or an object with a @get method can` (it said `the value being indexed has type int, but str is expected`) |
 | `os.chmod('x', 0o755)`, `0xFF`, `0b101` | E154 as before, and the help says that Tomato has no `0o`, `0x` or `0b` literals and gives the decimal value (`0o755 is 493`) |
 | `1.`, `1_000` | E154 explains that a decimal point needs a digit on both sides (`1.0`) and that digits cannot be separated by underscores (`1000`) |
-| `pairs = enumerate(items)` | E340 shows the loop syntax `for i, x in enumerate(items):` and suggests collecting the pairs in the loop |
-| `"""hi"""`, `f(*xs)` | E335 suggests ordinary quoted text with escapes or concatenation, or passing the arguments to the call explicitly |
+| `print(enumerate(items))` | E167 names the iterator type. Use `print(list(enumerate(items)))` to collect and print the pairs |
+| `"""hi"""` | E335 suggests ordinary quoted text with escapes or concatenation |
+| `f(**xs)` | E335 suggests passing the keyword arguments explicitly, for example `f(a=1, b=2)` |
 | `private override def name` | E335 shows where the modifiers go: `override def private name`. For fields the order is `private const` (E321 for `const private`) |
 | `A.hi()` for an `@static` method when `A` needs constructor arguments | E128 explains that the class-qualified call constructs a receiver with zero arguments. Give the constructor defaults or call the method on an explicitly constructed object |
 | `math.sin(1.0)` | E324 suggests `math.deg(x)` for degrees or `math.rad(x)` for radians |

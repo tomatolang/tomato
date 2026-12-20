@@ -1,0 +1,58 @@
+import asyncio
+
+class Point:
+    x: int
+    y: int
+
+    @init
+    def place(self, x: int, y: int = 2):
+        self.x = x
+        self.y = y
+
+class Child(Point):
+    pass
+
+class Box[T]:
+    item: T
+    n: int
+
+    @init
+    def fill(self, item: T, n: int = 0):
+        self.item = item
+        self.n = n
+
+def note(label: str) -> str:
+    print(label, end=':')
+    return label
+
+def make_pair() -> tuple[str, int]:
+    print('pair', end=':')
+    return 'a', 42
+
+def describe(before: str, label: str, count: int, after: str = 'done') -> str:
+    return f'{before}/{label}/{count}/{after}'
+
+def choose[T](first: T, _second: int) -> T:
+    return first
+
+@main
+def main():
+    p = Point(y=4, x=3)
+    c = Child(x=8)
+    box = Box(item='inferred')
+    explicit_box = Box[int](1, n=2)
+    q = asyncio.Queue[int](maxsize=1)
+    print(p.x, p.y, c.x, c.y, box.item, q.maxsize, sep='-', end='!\n')
+    print(explicit_box.item, explicit_box.n)
+    print(end='empty\n')
+    print(note('value'), 2, end=note('end'), sep=note('sep'))
+    print()
+
+    text = describe(note('before'), *make_pair(), after=note('after'))
+    print(text)
+    nums: tuple[int, int] = (3, 4)
+    print(choose(*('first', 9)))
+    legacy: tuple[int] = (1, 2, 3)
+    variadic: tuple[int, ...] = legacy
+    many = Box[tuple[int, ...]](item=variadic)
+    print(many.item, nums[0], nums[1])

@@ -1,0 +1,4 @@
+@main
+def main():
+    name = input('name? ')
+    print('hi', name)

@@ -458,7 +458,7 @@ def fstring_text(raw: str, a: int, b: int) -> str:
 # the length of the operator at raw[i]: 3, 2 or 1 characters, or 0 when no operator starts there
 def op_len(raw: str, i: int) -> int:
     n = len(raw)
-    if i + 2 < n and raw[i:i + 3] in ['//=', '**=', '<<=', '>>=']:
+    if i + 2 < n and raw[i:i + 3] in ['//=', '**=', '<<=', '>>=', '...']:
         return 3
     if i + 1 < n and raw[i:i + 2] in ['==', '!=', '<=', '>=', '->', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<', '>>', '//', '**']:
         return 2

@@ -1,0 +1,10 @@
+class Point:
+    x: int
+
+    @init
+    def make(self, x: int):
+        self.x = x
+
+@main
+def main():
+    print(Point(3, x=4).x)

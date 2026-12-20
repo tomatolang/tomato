@@ -1,0 +1,91 @@
+class Box:
+    scale: int
+
+    @init
+    def make(self, scale: int):
+        self.scale = scale
+
+    def multiply(self, n: int = 1) -> int:
+        return self.scale * n
+
+    async def multiply_later(self, n: int) -> int:
+        await sleep(0)
+        return self.multiply(n)
+
+    async def reset(self):
+        self.scale = 2
+
+    def private subtract(self, n: int) -> int:
+        return self.scale - n
+
+    def subtraction(self) -> fn(int) -> int:
+        return self.subtract
+
+class Offset(Box):
+    override def multiply(self, n: int = 1) -> int:
+        return self.scale * n + 1
+
+    override async def multiply_later(self, n: int) -> int:
+        return self.multiply(n) + 1
+
+class GenericBox[T]:
+    value: T
+
+    @init
+    def make(self, value: T):
+        self.value = value
+
+    def read(self) -> T:
+        return self.value
+
+class Holder:
+    box: Box
+    callback: fn(int) -> int
+
+    @init
+    def make(self):
+        self.box = Box(7)
+        self.callback = self.box.multiply
+
+def make_box(log: list[int]) -> Box:
+    log.append(1)
+    return Box(2)
+
+def from_base(box: Box) -> fn(int) -> int:
+    return box.multiply
+
+def pass_through(f: fn(int) -> int) -> int:
+    return f(3)
+
+async def from_async_base(box: Box) -> int:
+    deferred = box.multiply_later
+    box = Box(100)
+    return await deferred(3)
+
+@main
+async def main():
+    b = Box(2)
+    f = b.multiply
+    print(f(3), pass_through(b.multiply), b.multiply())
+    b.scale = 3
+    b = Box(100)
+    print(f(3))
+    log: list[int] = []
+    once = make_box(log).multiply
+    print(once(4), once(5), log)
+    print(from_base(Offset(2))(3))
+    print(Holder().callback(3))
+    private_value = Box(9).subtraction()
+    print(private_value(2))
+    text_value = GenericBox[str]('generic').read
+    print(text_value())
+    print(await from_async_base(Offset(2)))
+    b2 = Box(3)
+    later = b2.multiply_later
+    task = start later(4)   # allow: unstable
+    b2 = Box(100)
+    print(await task)
+    b3 = Box(100)
+    reset = b3.reset
+    await reset()
+    print(b3.multiply(3))

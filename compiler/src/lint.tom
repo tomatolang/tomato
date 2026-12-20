@@ -70,7 +70,16 @@ def reads(v: Val, out: list[Node]):
                         is_param = True
                 if not is_param:
                     out.append(r)
-        elif n.kind == 'ListComp':
+        elif n.kind == 'GeneratorExpr':
+            reads(n.fields[0], out)
+            inner: list[Node] = []
+            reads(n.fields[1], inner)
+            bound: list[str] = []
+            comp_bound(n.fields[1], bound)
+            for r in inner:
+                if r.fields[0].text != '.source' and r.fields[0].text not in bound:
+                    out.append(r)
+        elif n.kind == 'ListComp' or n.kind == 'DictComp':
             # the names a comprehension binds (its loop variable, and the names of `for k, v in ...` that its unpack assigns)
             # have a value wherever the comprehension reads them
             inner: list[Node] = []
@@ -92,6 +101,9 @@ def comp_bound(v: Val, bound: list[str], skip_lambdas: bool = False):
     if v.tag == 'n':
         n = val_node(v)
         if skip_lambdas and n.kind == 'Lambda':
+            return
+        if n.kind == 'GeneratorExpr':
+            comp_bound(n.fields[0], bound, skip_lambdas)
             return
         if n.kind == 'For':
             bound.append(n.fields[0].text)
@@ -438,6 +450,8 @@ def unset_stmt(s: Node, assigned: list[str], tracked: list[str]) -> list[str]:
     if k == 'For' or k == 'AsyncFor':
         mark_reads(s.fields[1], tracked, assigned)
         unset_flow(val_nodes(s.fields[2]), assigned + [s.fields[0].text], tracked)
+        if len(s.fields) > 3 and s.fields[3].tag == 'n':
+            unset_stmt(val_node(s.fields[3]), assigned, tracked)
         return assigned
     if k == 'Try':
         body = val_nodes(s.fields[0])

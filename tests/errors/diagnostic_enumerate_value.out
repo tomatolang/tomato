@@ -1,6 +1,5 @@
-error[E340]: the function 'enumerate' is not defined
- --> tests/errors/diagnostic_enumerate_value.tom:4:13
+error[E167]: a value of type Iterator[tuple[int, int]] cannot be printed
+ --> tests/errors/diagnostic_enumerate_value.tom:5:5
   |
-4 |     pairs = enumerate(xs)
-  |             ^^^^^^^^^
-  = help: write 'for i, x in enumerate(items):' with a variable holding the list; to keep the pairs as a value, collect them in the loop
+5 |     print(pairs)
+  |     ^^^^^^^^^^^^

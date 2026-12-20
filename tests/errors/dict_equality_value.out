@@ -1,0 +1,6 @@
+error[E190]: cannot use '==' with dict[int, Opaque] and dict[int, Opaque]
+ --> tests/errors/dict_equality_value.tom:6:25
+  |
+6 |     print({1: Opaque()} == {1: Opaque()})
+  |                         ^^
+  = help: its values cannot be compared with ==

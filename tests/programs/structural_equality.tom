@@ -1,0 +1,155 @@
+# Equality through table lookup and union tags, with the usual element and value protocols.
+
+class Key:
+    n: int
+    reject: bool
+    reject_eq: bool
+
+    @init
+    def make(self, n: int):
+        self.n = n
+        self.reject = False
+        self.reject_eq = False
+
+    @hash  # allow: unstable
+    def h(self) -> int:
+        if self.reject:
+            raise KeyError('hash failed')
+        return 0
+
+    @eq  # allow: unstable
+    def equals(self, other: Key) -> bool:
+        if self.reject_eq:
+            raise KeyError('key comparison failed')
+        return self.n == other.n
+
+class IdentityKey:
+    @hash  # allow: unstable
+    def h(self) -> int:
+        return 1
+
+class Value:
+    n: int
+
+    @init
+    def make(self, n: int):
+        self.n = n
+
+    @eq  # allow: unstable
+    def equals(self, other: Value) -> bool:
+        if self.n < 0:
+            raise ValueError('value comparison failed')
+        return self.n == other.n
+
+class MutatingValue:
+    number: int
+    table: dict[int, MutatingValue]
+
+    @init
+    def make(self, table: dict[int, MutatingValue], number: int):
+        self.table = table
+        self.number = number
+
+    @eq  # allow: unstable
+    def equals(self, other: MutatingValue) -> bool:
+        self.table.remove(1)
+        return self.number == other.number
+
+class Opaque:
+    n: int = 0
+
+class UnionArgument:
+    @eq  # allow: unstable
+    def equals(self, other: int | str) -> bool:
+        return other is int
+
+def compare_objects(left: Value | str, right: Value | str) -> bool:
+    return left == right
+
+def compare_union(left: bool | int | float | str, right: bool | int | float | str):
+    print(left == right, left != right, left == 1, 1 == left, left != 1.0)
+
+def compare_dicts(left: dict[str, list[int]], right: dict[str, list[int]]):
+    print(left == right, left != right)
+
+def operand(trace: list[int], n: int) -> int | str:
+    trace.append(n)
+    return 1
+
+@main
+def main():
+    compare_dicts({'x': [1, 2], 'y': [3]}, {'y': [3], 'x': [1, 2]})
+    compare_dicts({'x': [1]}, {'x': [2]})
+    compare_dicts({'x': [1]}, {'y': [1]})
+    left_empty: dict[str, list[int]] = {}
+    right_empty: dict[str, list[int]] = {}
+    compare_dicts(left_empty, right_empty)
+    compare_dicts(left_empty, {'x': [1]})
+
+    print({1, 2} == {2, 1}, {1, 2} != {2, 1}, {1, 2} == {2, 3}, {1, 2} == {1})
+    a: set[str | None] = {}
+    b: set[str | None] = {}
+    print(a == b)
+    a.add(None)
+    a.add('a')
+    b.add('a')
+    b.add(None)
+    print(a == b)
+
+    akey = Key(1)
+    left = {akey: Value(2), Key(3): Value(4)}
+    right = {Key(3): Value(4), Key(1): Value(2)}
+    print(left == right, {akey, Key(3)} == {Key(3), Key(1)})
+    akey.reject = True
+    try:
+        print(left == right)
+    catch KeyError as e:
+        print(e.message)
+    rkey = Key(1)
+    keyed = {rkey: Value(2)}
+    rkey.reject_eq = True
+    try:
+        print({Key(1): Value(2)} == keyed)
+    catch KeyError as e:
+        print(e.message)
+    print({Key(1): Value(2)} == {Key(2): Value(-1)})
+    try:
+        print({Key(1): Value(-1)} != {Key(1): Value(2)})
+    catch ValueError as e:
+        print(e.message)
+    empty: dict[int, MutatingValue] = {}
+    target = {1: MutatingValue(empty, 7)}
+    print({1: MutatingValue(target, 7)} == target, len(target))
+    print({1: float('1e900')} == {2: float('1e900')})
+    identity = IdentityKey()
+    print({identity} == {identity}, {IdentityKey()} == {IdentityKey()})
+
+    compare_union(1, 1)
+    compare_union(1, 1.0)
+    compare_union(True, 1)
+    compare_union(1.0, 1.0)
+    compare_union('a', 'b')
+    big: int | str = 1 << 200
+    print(big == 1 << 200)
+    precise: float | bool = float('1e900')
+    print(precise == float('1e900'))
+    flag: float | bool = False
+    print(flag == float('1e900'))
+    choice: int | Opaque = 7
+    print(choice == 7, 7 != choice)
+    print(compare_objects(Value(2), Value(2)), compare_objects(Value(-1), 'x'))
+    obj: Value | str = Value(-1)
+    print(Value(2) == obj)
+    try:
+        print(obj == Value(2))
+    catch ValueError as e:
+        print(e.message)
+    boxed: dict[str, int] | str = {'a': 1}
+    print(boxed == {'a': 1}, {'a': 2} == boxed)
+    boxed_values: list[int | str] = [1, 'a']
+    same_values: list[int | str] = [1, 'a']
+    print(boxed_values == same_values, [{'x': {1, 2}}] == [{'x': {2, 1}}])
+
+    trace: list[int] = []
+    print(operand(trace, 1) == operand(trace, 2), trace)
+    print(UnionArgument() == operand(trace, 3), trace)

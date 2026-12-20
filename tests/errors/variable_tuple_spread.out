@@ -1,0 +1,5 @@
+error[E324]: the spread argument has type tuple[int], but a fixed-length tuple is expected
+ --> tests/errors/variable_tuple_spread.tom:7:11
+  |
+7 |     print(add(*xs))
+  |           ^^^^^^^^

@@ -664,9 +664,12 @@ export class Parser:
         if t.text == 'list' or t.text == 'set' or t.text == 'tuple' or (t.text == 'Iterable' and self.is_op('[')):
             self.expect_op('[')
             arg = self.type()
-            if t.text == 'tuple' and self.is_op(','):
+            if t.text == 'tuple' and self.accept_op(','):
+                if self.accept_op('...'):
+                    self.expect_op(']')
+                    return mk('TypeRef', t.line, [vs('tuple'), vz(), vn(arg), vz()])
                 # tuple[str, int]: a tuple of a fixed length whose items have their own types (its item types are a list)
-                items: list[Node] = [arg]
+                items: list[Node] = [arg, self.type()]
                 while self.accept_op(','):
                     items.append(self.type())
                 self.expect_op(']')
@@ -967,23 +970,22 @@ export class Parser:
         which = self.pairing(it)
         if which == '':
             return self.tuple_for(line, names, it, body)
+        if len(names) == 1:
+            return mk('For', line, [vs(names[0]), vn(it), vnodes(body)])
         args = val_nodes(it.fields[1])
+        fallback = self.tuple_for(line, names, it, body)
+        if len(it.fields[2].items) > 0 or (which == 'enumerate' and (len(args) != 1 or len(names) != 2)) or (which == 'zip' and len(args) != len(names)):
+            return fallback
         paths: list[str] = []
         for a in args:
             p = path_text(a)
             if p == '':
-                raise ParseError(f'{which}() in a for loop needs plain variables or fields\nassign the list to a variable first, then loop over that variable', line)
+                return fallback
             paths.append(p)
-        if len(it.fields[2].items) > 0:
-            raise ParseError(f'{which}() takes no keyword arguments', line)
         text = ''
         if which == 'enumerate':
-            if len(args) != 1 or len(names) != 2:
-                raise ParseError('enumerate() takes one list and gives two variables\nwrite for i, x in enumerate(items):', line)
             text = f'for {names[0]} in range(len({paths[0]})):\n    {names[1]} = {paths[0]}[{names[0]}]\n    pass\n'
         else:
-            if len(args) < 2 or len(args) != len(names):
-                raise ParseError('zip() needs as many variables as lists\nwrite for a, b in zip(xs, ys):', line)
             idx = f'_zip_index{line}'
             text = f'for {idx} in range(len({paths[0]})):\n'
             for p in paths[1:]:
@@ -998,7 +1000,7 @@ export class Parser:
         stmts = [m for m in val_nodes(loop.fields[2]) if m.kind != 'Pass']
         for m in stmts:
             m.line = line
-        return mk('For', line, [loop.fields[0], loop.fields[1], vnodes(stmts + body)])
+        return mk('For', line, [loop.fields[0], loop.fields[1], vnodes(stmts + body), vn(fallback)])
 
     # statements
     def statement(self) -> Node:
@@ -1478,9 +1480,10 @@ export class Parser:
                 args: list[Node] = []
                 kwargs: list[Val] = []
                 names: list[str] = []
+                spread = False
                 while not self.is_op(')'):
-                    if self.is_op('*') or self.is_op('**'):
-                        self.err('expected a value or expression', 'a call cannot unpack * or ** arguments; pass the arguments explicitly, for example f(xs[0], xs[1])')
+                    if self.is_op('**'):
+                        self.err('expected a value or expression', 'a call cannot spread keyword arguments with **; pass them explicitly, for example f(a=1, b=2)')
                     if self.cur().kind == 'NAME' and self.peek_is(1, 'OP', '='):
                         kw = self.adv()
                         self.adv()
@@ -1491,17 +1494,36 @@ export class Parser:
                     else:
                         if len(kwargs) > 0:
                             raise ParseError('a positional argument cannot follow a keyword argument\nput all positional arguments first', self.cur().line, self.cur().col)
-                        args.append(self.expr())
+                        if self.is_op('*'):
+                            star = self.adv()
+                            if spread:
+                                raise ParseError('a call can spread only one fixed-length tuple', star.line, star.col)
+                            spread = True
+                            args.append(self.span(mk('Spread', star.line, [vn(self.expr())]), star))
+                        else:
+                            item = self.expr()
+                            if len(args) == 0 and self.is_kw('for'):
+                                args.append(self.generator_expression(item.line, item))
+                                break
+                            args.append(item)
                     if not self.accept_op(','):
                         break
                 self.expect_op(')')
-                e = self.span(mk('Call', ln, [vn(e), vnodes(args), vlist(kwargs)]), first)
+                fields: list[Val] = [vn(e), vnodes(args), vlist(kwargs)]
+                if spread:
+                    fields.append(vb(True))
+                e = self.span(mk('Call', ln, fields), first)
             elif self.is_op('['):
                 ln = self.adv().line
                 lo = vz()
                 if not self.is_op(':'):
                     lo = vn(self.expr())
-                if lo.tag == 'n' and self.is_op(','):
+                if lo.tag == 'n' and e.kind == 'Name' and e.fields[0].text == 'tuple' and self.peek_is(0, 'OP', ',') and self.peek_is(1, 'OP', '...'):
+                    self.adv()
+                    self.adv()
+                    self.expect_op(']')
+                    e = self.span(mk('Index', ln, [vn(e), lo]), first)
+                elif lo.tag == 'n' and self.is_op(','):
                     # several types in one index, as in tuple[str, int] or dict[str, int]: the index is a tuple of them
                     parts: list[Node] = [val_node(lo)]
                     while self.accept_op(','):
@@ -1527,22 +1549,39 @@ export class Parser:
             else:
                 return e
 
-    # [item for x in items if condition] after its first item: the loop is an ordinary For whose body adds the item
-    # to the list being built (a CompAppend statement), inside an If for the condition
-    def comprehension(self, line: int, item: Node) -> Node:
+    # The body of a comprehension is an ordinary loop with an insertion, optionally inside an If.
+    def comprehension(self, line: int, insert: Node, kind: str, close: str) -> Node:
         self.expect_kw('for')
         names = self.name_texts()
         self.expect_kw('in')
         it = self.or_()
-        body: list[Node] = [mk('CompAppend', line, [vn(item)])]
+        body: list[Node] = [insert]
         if self.is_kw('if'):
             ln = self.adv().line
             cond = self.or_()
             body = [mk('If', ln, [vlist([vtuple([vn(cond), vnodes(body)])]), vz()])]
-        self.expect_op(']')
+        self.expect_op(close)
         if len(names) > 1 or self.pairing(it) != '':
-            return mk('ListComp', line, [vn(self.pairs_for(line, names, it, body))])
-        return mk('ListComp', line, [vn(mk('For', line, [vs(names[0]), vn(it), vnodes(body)]))])
+            return mk(kind, line, [vn(self.pairs_for(line, names, it, body))])
+        return mk(kind, line, [vn(mk('For', line, [vs(names[0]), vn(it), vnodes(body)]))])
+
+    def generator_expression(self, line: int, item: Node) -> Node:
+        self.expect_kw('for')
+        names = self.name_texts()
+        self.expect_kw('in')
+        source = self.or_()
+        cond = vz()
+        if self.is_kw('if'):
+            self.adv()
+            cond = vn(self.or_())
+        target = mk('Name', line, [vs('.source')])
+        body: list[Node] = [mk('Yield', line, [vn(item)])]
+        if cond.tag != 'z':
+            body = [mk('If', line, [vlist([vtuple([cond, vnodes(body)])]), vz()])]
+        loop = mk('For', line, [vs(names[0]), vn(target), vnodes(body)])
+        if len(names) > 1:
+            loop = self.tuple_for(line, names, target, body)
+        return mk('GeneratorExpr', line, [vn(source), vn(loop)])
 
     def atom(self) -> Node:
         first = self.cur()
@@ -1586,6 +1625,10 @@ export class Parser:
             if self.accept_op(')'):
                 return mk('TupleLit', t.line, [vnodes([])])
             e = self.expr()
+            if self.is_kw('for'):
+                e = self.generator_expression(t.line, e)
+                self.expect_op(')')
+                return e
             if self.is_op(','):
                 # a tuple: (a, b), or (a,) for one item
                 parts: list[Node] = [e]
@@ -1607,7 +1650,11 @@ export class Parser:
                 return mk('MapLit', t.line, [vlist([])])
             first = self.expr()
             if self.accept_op(':'):
-                pairs: list[Val] = [vtuple([vn(first), vn(self.expr())])]
+                value = self.expr()
+                pair: list[Val] = [vn(first), vn(value)]
+                if self.is_kw('for'):
+                    return self.comprehension(t.line, mk('CompPut', t.line, pair), 'DictComp', '}')
+                pairs: list[Val] = [vtuple(pair)]
                 while self.accept_op(','):
                     if self.is_op('}'):
                         break
@@ -1629,7 +1676,7 @@ export class Parser:
             while not self.is_op(']'):
                 elems.append(self.expr())
                 if len(elems) == 1 and self.is_kw('for'):
-                    return self.comprehension(t.line, elems[0])
+                    return self.comprehension(t.line, mk('CompAppend', t.line, [vn(elems[0])]), 'ListComp', ']')
                 if not self.accept_op(','):
                     break
             self.expect_op(']')

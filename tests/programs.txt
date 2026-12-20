@@ -308,3 +308,8 @@ httpserver_hostile
 httpserver_stop
 httpserver_files
 httpserver_stream
+python_call_forms
+dict_comprehensions
+structural_equality
+bound_method_values
+iterator_values

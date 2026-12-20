@@ -416,6 +416,12 @@ def signed_cc(op: str) -> str:
 # Retained by split_ir so every native link selects the same runtime and inline paths.
 export const WORKER_ABI = '; tomato native worker ABI'
 
+def is_iterator(t: str) -> bool:
+    return t.startswith('Iterator[') and t.endswith(']')
+
+def iterator_item(t: str) -> str:
+    return t[9:-1]
+
 def is_task(t: str) -> bool:
     return t.startswith('task[')
 
@@ -486,7 +492,7 @@ def is_value_optional(t: str) -> bool:
 
 def is_rc(t: str) -> bool:
     # heap values are reference counted; None is the null pointer, which counting ignores (D23b)
-    return t == 'str' or t == 'bytes' or is_task(t) or is_list(t) or is_dict(t) or is_set(t) or is_class(t) or is_iface(t) or t == 'None' or is_optional(t) or is_union(t) or is_dyn(t) or is_mtuple(t) or t == 'File' or is_fn(t)
+    return t == 'str' or t == 'bytes' or is_task(t) or is_iterator(t) or is_list(t) or is_dict(t) or is_set(t) or is_class(t) or is_iface(t) or t == 'None' or is_optional(t) or is_union(t) or is_dyn(t) or is_mtuple(t) or t == 'File' or is_fn(t)
 
 def shown_generic(name: str) -> str:
     # a copy of a generic class, as Box[int]: its type arguments are kept in the internal form inside the name
@@ -529,6 +535,8 @@ def shown(t: str) -> str:
         if res == 'None':
             return head + ', '.join(shown_params) + ')'
         return head + ', '.join(shown_params) + ') -> ' + shown(res)
+    if is_iterator(t):
+        return f'Iterator[{shown(iterator_item(t))}]'
     if is_task(t):
         if task_status(t) != '':
             return f'task[{shown(task_result(t))}, {shown(task_status(t))}]'
@@ -774,6 +782,9 @@ def names_read_val(v: Val, out: list[str]):
 def comp_bound(n: Node, out: list[str]):
     if n.kind == 'Lambda':
         return
+    if n.kind == 'GeneratorExpr':
+        comp_bound(val_node(n.fields[0]), out)
+        return
     if (n.kind == 'For' or n.kind == 'AsyncFor' or n.kind == 'Declare') and n.fields[0].tag == 's':
         out.append(n.fields[0].text)
     elif n.kind == 'Assign' and n.fields[0].tag == 'n' and val_node(n.fields[0]).kind == 'Name':
@@ -794,6 +805,14 @@ def lambda_free(n: Node, bound: list[str], out: list[str]):
         t = n.fields[0].text
         if t not in bound and t not in out:
             out.append(t)
+        return
+    if n.kind == 'GeneratorExpr':
+        lambda_free(val_node(n.fields[0]), bound, out)
+        loop = val_node(n.fields[1])
+        nested = bound[:]
+        comp_bound(loop, nested)
+        nested.append('.source')
+        lambda_free(loop, nested, out)
         return
     if n.kind == 'Lambda':
         inner: list[str] = [it.text for it in n.fields[0].items]
@@ -843,6 +862,11 @@ def capture_rewrite(n: Node, caps: list[str]) -> Node:
     c.unset = n.unset
     c.core = n.core
     inner = caps
+    if n.kind == 'GeneratorExpr':
+        bound: list[str] = []
+        comp_bound(val_node(n.fields[1]), bound)
+        c.fields = [capture_rewrite_val(n.fields[0], caps), capture_rewrite_val(n.fields[1], [x for x in caps if x not in bound])]
+        return c
     if n.kind == 'Lambda':
         inner = [x for x in caps if x not in [it.text for it in n.fields[0].items]]
     c.fields = [capture_rewrite_val(f, inner) for f in n.fields]
@@ -1004,8 +1028,8 @@ def const_type_of(mod: Mod, key: str) -> str:
     return ty
 
 def has_comp(n: Node) -> bool:
-    # does this expression contain a list comprehension (the one expression that assigns to variables)?
-    if n.kind == 'ListComp':
+    # does this expression contain a comprehension that assigns to variables?
+    if n.kind == 'ListComp' or n.kind == 'DictComp':
         return True
     for f in n.fields:
         if val_has_comp(f):
@@ -1306,6 +1330,9 @@ def bound_names(n: Node, out: list[str]):
     k = n.kind
     if k == 'Lambda':
         return
+    if k == 'GeneratorExpr':
+        bound_names(val_node(n.fields[0]), out)
+        return
     if k == 'Assign':
         t = val_node(n.fields[0])
         if t.kind == 'Name':
@@ -1332,7 +1359,7 @@ def bound_names_val(v: Val, out: list[str]):
 
 def comp_names(n: Node, out: list[str]):
     # the loop variables of the list comprehensions in n, which the comprehension assigns while n runs
-    if n.kind == 'ListComp':
+    if n.kind == 'ListComp' or n.kind == 'DictComp':
         bound_names(n, out)
         return
     if n.kind == 'Lambda':
@@ -1352,7 +1379,7 @@ def loop_jump(n: Node) -> bool:
     k = n.kind
     if k == 'Break' or k == 'Continue':
         return True
-    if k == 'For' or k == 'While' or k == 'AsyncFor' or k == 'ListComp' or k == 'Lambda':
+    if k == 'For' or k == 'While' or k == 'AsyncFor' or k == 'ListComp' or k == 'DictComp' or k == 'Lambda':
         return False
     for f in n.fields:
         if loop_jump_val(f):
@@ -1414,7 +1441,7 @@ class FuncInfo:
     op: str = ''           # the operator a method implements (@add and the other operator markers), or ''
     is_override: bool = False
     is_private: bool = False
-    is_gen: bool = False     # the body has a yield: a generator, only usable as what a for loop loops over
+    is_gen: bool = False     # the body has a yield; ret is its yielded item type
     is_async: bool = False   # async def: calling it makes a task, which await or start runs
     yields: str = ''        # what an async function yields as status, or ''
     key: str = ''            # the program-wide name of a function (module.name outside the main program)
@@ -1489,7 +1516,7 @@ def range_for(s: Node) -> bool:
 
 def nest_expr(n: Node) -> bool:
     # no expression in a nest may hold a loop of its own, a lambda or an await
-    if n.kind == 'ListComp' or n.kind == 'Lambda' or n.kind == 'Await' or n.kind == 'Start':
+    if n.kind == 'ListComp' or n.kind == 'DictComp' or n.kind == 'Lambda' or n.kind == 'Await' or n.kind == 'Start':
         return False
     for f in n.fields:
         if not nest_expr_val(f):
@@ -1651,6 +1678,11 @@ class Mod:
     codes: list[str] = []         # the heap types the program uses; a type's code is 2 plus its place here
     code_index: dict[str, int] = {}
     classes: list[ClassInfo] = []
+    iterator_frames: list[ClassInfo] = []
+    iterator_requests: list[FuncInfo] = []
+    iterator_symbols: dict[str, bool] = {}
+    iterator_bodies: list[str] = []
+    iterator_count: int = 0
     frames: list[ClassInfo] = []  # the frames of the async functions
     ifaces: list[IfaceInfo] = []
     slots: list[str] = []         # method names, one vtable slot each
@@ -1665,6 +1697,7 @@ class Mod:
     helpers: dict[str, FuncInfo] = {}  # functions the compiler writes for itself (printing a list, sorted, ...), by kind and type
     extra_funcs: list[Node] = []
     lambda_count: int = 0
+    bound_method_wrappers: dict[str, bool] = {}
     fn_statics: list[str] = []    # the static objects of function values that capture nothing: global, code symbol, and the function's key when the code is a wrapper
     raise_count: int = 0          # the functions that raise statements were moved into (see Gen.outline_raise)
     fails: dict[str, str] = {}    # those of the runtime errors (see Gen.fail_call), by error and types
@@ -1879,8 +1912,8 @@ class Mod:
         return 'store i32 1, ptr @tomato_exc_seen'
 
     # A function value is a pointer to an object: the header, the address of its code at byte 16, then what a lambda captured (D180a).
-    # The code takes that object first, then the arguments. A lambda that captures something gets a class of its own, whose fields are
-    # what it captured; every other function value is a static object of the class def.fn, which is never counted or freed.
+    # The code takes that object first, then the arguments. Lambdas with captures and bound methods use classes whose fields
+    # hold those captures. Function values without captures use a static object of the class def.fn.
     def closure_class(self, name: str, fields: list[FieldInfo]) -> str:
         for c in self.classes:
             if c.name == name:
@@ -2933,6 +2966,9 @@ class Mod:
             return f'task[{res}]'
         if name == 'intersection':
             return self.dyn_intersection(val_nodes(t.fields[2]))
+        if name == 'Iterator' and t.fields[2].tag == 'n' and t.fields[3].tag == 'z' and self.resolve(name) == '':
+            item = self.type_name(t.fields[2])
+            return f'Iterator[{item}]' if item != '' else ''
         if name == 'Iterable' and t.fields[2].tag == 'n' and self.resolve(name) == '':
             item = self.type_name(t.fields[2])
             if item == '' or is_optional(item):
@@ -3183,6 +3219,8 @@ class Gen:
     ret: str = ''
     gens: list[GenCtx] = []   # the generators being compiled into for loops, innermost last (only the first gen_n count)
     gen_n: int = 0
+    is_generator: bool = False  # compiling a synchronous resumable frame
+    generator_item: str = ''
     is_async: bool = False     # compiling an async function: its variables live in a heap frame so it can stop and go on later
     frame_code: int = 0        # the type code of that frame
     frame_types: list[str] = []   # the type of each frame field after the fixed ones
@@ -3349,9 +3387,10 @@ class Gen:
 
     def make_slot(self, reg: str, ty: str):
         # a place for a value: a stack slot, or a field of the frame in an async function. A value that needs releasing starts out null.
-        if self.is_async:
+        if self.is_async or self.is_generator:
             self.frame_types.append(ty)
-            self.allocas.append(f'  {reg} = getelementptr %class.{self.frame_code}, ptr %frame, i32 0, i32 {str(self.mod.frame_result_index() + len(self.frame_types))}')
+            base = 3 if self.is_generator else self.mod.frame_result_index()
+            self.allocas.append(f'  {reg} = getelementptr %class.{self.frame_code}, ptr %frame, i32 0, i32 {base + len(self.frame_types)}')
             if is_rc(ty):
                 self.rc_slots.append(reg)
                 if self.mod.flat_type(ty):
@@ -3901,7 +3940,7 @@ class Gen:
         # called in front of a loop: loads the length and the address of the items of each local list that the loop reads items of
         # and, being calm, cannot change. Gives the names that it added; drop_lists takes them off again after the loop.
         added: list[str] = []
-        if self.is_async or self.gen_n > 0:
+        if self.is_async or self.is_generator or self.gen_n > 0:
             return added
         names: list[str] = []
         self.indexed_names(loop, names)
@@ -4389,7 +4428,7 @@ class Gen:
     # tagged words, with nothing but an overflow test per operation; a big number or an overflow leads to a slow copy
     # that does the whole expression again from the same leaves with the runtime's general operations. The operations
     # themselves cannot raise and run no user code, so working out the leaves first changes nothing a program can see.
-    def peek_type(self, n: Node) -> str:
+    def peek_type(self, n: Node, unwrap_fields: bool = False) -> str:
         # the type of a simple expression, without compiling it, or '' when it is not one of the simple cases known here
         k = n.kind
         if k == 'IntLit':
@@ -4422,7 +4461,9 @@ class Gen:
                 return const_type_of(self.mod, ck)
             return ''
         if k == 'Attr':
-            at = self.peek_type(val_node(n.fields[0]))
+            at = self.peek_type(val_node(n.fields[0]), unwrap_fields)
+            if unwrap_fields:
+                at = strip_optional(at)
             if not is_class(at) or not self.mod.has_class(at[1:]):
                 return ''
             c = self.mod.find_class(at[1:], n.line)
@@ -4467,13 +4508,17 @@ class Gen:
                 key = self.mod.resolve(f.fields[0].text)
                 if key != '' and key not in self.mod.generics and not self.mod.has_class(key) and self.mod.has_func(key):
                     info = self.mod.find(key, n.line)
-                    if not info.is_async and not info.is_gen:
+                    if info.is_gen and info.ret != '':
+                        return f'Iterator[{info.ret}]'
+                    if not info.is_async:
                         return info.ret
             elif f.kind == 'Attr':
                 rt = self.peek_type(val_node(f.fields[0]))
                 if is_class(rt) and self.mod.has_class(rt[1:]) and field_position(self.mod.find_class(rt[1:], n.line), f.fields[1].text) < 0:
                     found = self.mod.lookup_method(rt[1:], f.fields[1].text)
-                    if found is not None and not found.is_async and not found.is_gen:
+                    if found is not None and found.is_gen and found.ret != '':
+                        return f'Iterator[{found.ret}]'
+                    if found is not None and not found.is_async:
                         return found.ret
         return ''
 
@@ -6019,7 +6064,7 @@ class Gen:
         # is compiled here after all. Returns whether it was moved.
         if self.terminated:
             return False          # unreachable code (the statement before it left): the inline path starts a dead block for it
-        if self.mod.mode != 2 or self.is_async or self.nest_fast or (self.bail != '' and self.bail != 'restart') or len(self.held) > 0 or len(self.comps) > 0:
+        if self.mod.mode != 2 or self.is_async or self.is_generator or self.nest_fast or (self.bail != '' and self.bail != 'restart') or len(self.held) > 0 or len(self.comps) > 0:
             return False
         line = s.line
         saved_lines = self.lines
@@ -6300,8 +6345,10 @@ class Gen:
             return self.slice(n)
         if k == 'Cond':
             return self.conditional(n, expected)
-        if k == 'ListComp':
-            return self.list_comp(n)
+        if k == 'ListComp' or k == 'DictComp':
+            return self.comprehension(n, strip_optional(expected))
+        if k == 'GeneratorExpr':
+            return self.generator_expr(n, expected)
         if k == 'Lambda':
             return self.lambda_value(n, expected)
         if k == 'LlvmRef':
@@ -6388,13 +6435,15 @@ class Gen:
         self.retain(v)
         return v
 
-    def list_comp(self, n: Node) -> Ex:
-        # [item for x in items if cond]: the list is built by an ordinary for loop whose body is a CompAppend statement. The
-        # list's type is the type of the first item compiled, so the line that creates the list is filled in afterwards.
+    def comprehension(self, n: Node, expected: str) -> Ex:
+        # The loop body may infer the result type. Fill in the allocation before the loop once that type is known.
+        table = n.kind == 'DictComp'
         holder = self.hidden_rc_slot('comp')
         ctx = CompCtx()
         ctx.holder = holder
-        self.emit('; the new list goes here')
+        if table and is_dict(expected):
+            ctx.ty = expected
+        self.emit('; allocate the comprehension result')
         at = len(self.lines) - 1
         self.comps.append(ctx)
         if self.tracking():
@@ -6405,11 +6454,17 @@ class Gen:
         if ctx.ty == '':
             raise CompileError('the items of this list comprehension have no type', n.line)
         old = self.tmp('old')
-        fresh = self.tmp('list')
-        self.lines[at] = f'  {fresh} = call ptr @tomato_list_new(i64 {self.mod.code_of(ctx.ty)})\n  {old} = load ptr, ptr {holder}\n  store ptr {fresh}, ptr {holder}\n  call void @tomato_release(ptr {old})'
-        lst = self.tmp('comp')
-        self.emit(f'{lst} = load ptr, ptr {holder}')
-        v = ex(lst, ctx.ty)
+        fresh = self.tmp('comp')
+        alloc = ''
+        if table:
+            self.key_check(dict_key(ctx.ty), n.line)
+            alloc = self.dict_alloc(fresh, ctx.ty)
+        else:
+            alloc = f'{fresh} = call ptr @tomato_list_new(i64 {self.mod.code_of(ctx.ty)})'
+        self.lines[at] = f'  {alloc}\n  {old} = load ptr, ptr {holder}\n  store ptr {fresh}, ptr {holder}\n  call void @tomato_release(ptr {old})'
+        result = self.tmp('comp')
+        self.emit(f'{result} = load ptr, ptr {holder}')
+        v = ex(result, ctx.ty)
         self.retain(v)
         return v
 
@@ -6466,6 +6521,49 @@ class Gen:
             self.release(v2)
         return ret_ex(r, info.ret)
 
+    def comp_put(self, s: Node):
+        ctx = self.comps[-1]
+        key = val_node(s.fields[0])
+        item = val_node(s.fields[1])
+        held_before = len(self.held)
+        kt = dict_key(ctx.ty) if ctx.ty != '' else ''
+        vt = dict_value(ctx.ty) if ctx.ty != '' else ''
+        k = self.expr(key, kt)
+        if kt == '':
+            if k.ty == '' or k.ty == 'None' or key_form_problem(k.ty) != '':
+                raise CompileError('a dict key must be an int, bool, float, text, tuple of those, or an object with a method marked @hash', s.line)
+        else:
+            k = self.want(k, kt, s.line, 'a dict key')
+        if self.is_async and contains_await(item):
+            # The key is evaluated first, even when computing the value suspends this task.
+            key_slot = self.tmp('compkey')
+            self.make_slot(key_slot, k.ty)
+            self.store_owned(key_slot, k)
+            prep: list[Node] = []
+            item = self.lift(item, prep, False)
+            for stmt in prep:
+                self.stmt_now(stmt)
+            r = self.tmp('compkey')
+            ty = llvm_type(k.ty)
+            empty = 'null' if is_rc(k.ty) else '0'
+            self.emit(f'{r} = load {ty}, ptr {key_slot}')
+            self.emit(f'store {ty} {empty}, ptr {key_slot}')
+            k = ret_ex(r, k.ty)
+        self.hold(k)
+        v = self.expr(item, vt)
+        if vt == '':
+            if v.ty == '' or v.ty == 'None':
+                raise CompileError('a dict value needs a value that is not None\ndeclare the type, such as: m: dict[str, int] = {...}', s.line)
+            ctx.ty = dict_type(k.ty, v.ty)
+        else:
+            v = self.want(v, vt, s.line, 'a dict value')
+        self.drop_held(held_before)
+        r = self.tmp('dict')
+        self.emit(f'{r} = load ptr, ptr {ctx.holder}')
+        slot = self.dict_insert(ex(r, ctx.ty), k, 0, [k, v], s.line)
+        self.store_owned(slot, v)
+        self.release(k)
+
     def marker_call(self, a: Ex, info: FuncInfo, args: list[Ex], line: int) -> Ex:
         # run the method that a protocol marker (@len, @get, @slice, @contains, @reversed) names on the object a; a and the arguments are released
         parts: list[str] = ['ptr ' + a.reg]
@@ -6517,6 +6615,8 @@ class Gen:
         if len(args) != 1:
             raise CompileError('list() takes exactly one argument: a list or a range', line)
         v = self.unwrap(self.expr(args[0]), line)
+        if is_iterator(v.ty):
+            return self.iterator_list(v)
         if v.ty == 'bytes':
             return self.builtin_call('_bytes_list', [v], line)
         if is_class(v.ty) and self.mod.has_op(v.ty[1:], 'iter'):
@@ -6880,6 +6980,12 @@ class Gen:
                 raise CompileError(f"a file has no field '{name}'\nclosed is a method: write f.closed()", n.line)
             raise CompileError(f"a file has no field '{name}'\nthe methods it has are: " + ', '.join(file_methods()), n.line)
         if is_class(obj.ty):
+            cls = self.mod.find_class(obj.ty[1:], n.line)
+            if field_position(cls, name) < 0:
+                method = self.mod.lookup_method(cls.name, name)
+                if method is not None and not method.is_init and method.op != 'static':
+                    self.raw_float = raw
+                    return self.bound_method(obj, method, n.line)
             self.check_field_access(obj, name, False, n.line)
         if name == 'maxsize' and self.mod.native_queue_layout(obj.ty[1:]):
             self.mod.declare('declare i64 @tomato_queue_limit(ptr)')
@@ -7270,13 +7376,16 @@ class Gen:
         if why != '':
             raise CompileError(why, line)
 
+    def dict_alloc(self, reg: str, t: str) -> str:
+        kt = set_elem(t) if is_set(t) else dict_key(t)
+        size = '0' if is_set(t) else '8'
+        return f'{reg} = call ptr @tomato_dict_new(i64 {self.mod.code_of(t)}, i64 {size}, i32 {key_kind_of(kt)})'
+
     def dict_new(self, t: str, line: int) -> str:
         # a new empty table for a dict or set type
-        kt = set_elem(t) if is_set(t) else dict_key(t)
-        self.key_check(kt, line)
+        self.key_check(set_elem(t) if is_set(t) else dict_key(t), line)
         r = self.tmp('dict')
-        size = '0' if is_set(t) else '8'
-        self.emit(f'{r} = call ptr @tomato_dict_new(i64 {self.mod.code_of(t)}, i64 {size}, i32 {key_kind_of(kt)})')
+        self.emit(self.dict_alloc(r, t))
         return r
 
     def key_hash(self, k: Ex, live: list[Ex], line: int) -> str:
@@ -8245,8 +8354,17 @@ class Gen:
             self.release(a)
             self.release(b)
             return self.bool_of(c)
+        if (op == '==' or op == '!=') and (is_union(a.ty) or is_union(b.ty)):
+            # A pre-existing class operator can explicitly accept the union itself.
+            if is_class(a.ty):
+                f = self.mod.find_op(a.ty[1:], 'eq')
+                if f is not None and not f.is_async and self.mod.assignable(b.ty, f.ptypes[0]):
+                    return self.operator_call(a, b, op, n.line)
+            return self.union_equal(op, a, b, n.line)
         if is_class(a.ty) and operator_marker_of(op) != '' and (self.mod.has_op(a.ty[1:], operator_marker_of(op)) or not (op == '==' or op == '!=')):
             return self.operator_call(a, b, op, n.line)
+        if (op == '==' or op == '!=') and (is_dict(a.ty) or is_set(a.ty) or is_dict(b.ty) or is_set(b.ty)):
+            return self.table_equal(op, a, b, n.line)
         if op == '*' and is_class(b.ty) and not is_class(a.ty) and self.mod.has_op(b.ty[1:], 'rmul'):
             return self.operator_call(a, b, op, n.line, True)       # 3 * obj: the object's @rmul method gets the 3
         if op == '*' and is_class(b.ty) and not is_class(a.ty) and (is_numeric(a.ty) or is_float(a.ty)):
@@ -8330,7 +8448,7 @@ class Gen:
         # xs == ys: the same length and every pair of items equal (items compare by their own ==); both lists must have the same type
         if a.ty != b.ty:
             raise CompileError(f"cannot use '{op}' with {shown(a.ty)} and {shown(b.ty)}\nlists are equal only when they have the same type", line)
-        if not self.list_comparable(elem_of(a.ty)):
+        if not self.equality_comparable(elem_of(a.ty)):
             raise CompileError(f"cannot use '{op}' on {shown(a.ty)}\nits items cannot be compared with ==", line)
         r = ex('', 'bool')
         if item_width(a.ty) != 8:
@@ -8353,22 +8471,145 @@ class Gen:
         # (a, 1) == (b, 2) on two tuples of the same mixed item types: every pair of items equal, compared position by position
         if a.ty != b.ty:
             raise CompileError(f"cannot use '{op}' with {shown(a.ty)} and {shown(b.ty)}\ntuples are equal only when they have the same type", line)
-        if not self.list_comparable(a.ty):
+        if not self.equality_comparable(a.ty):
             raise CompileError(f"cannot use '{op}' on {shown(a.ty)}\nits items cannot be compared with ==", line)
         r = self.call_helper(self.mod.helper('eq', a.ty, line), [a, b])
         if op == '!=':
             return ex(self.arith('xor', r.reg, '1'), 'bool')
         return r
 
-    def list_comparable(self, t: str) -> bool:
-        if t.startswith('list['):
-            return self.list_comparable(elem_of(t))
-        if is_mtuple(t):
-            for m in mtuple_items(t):
-                if not self.list_comparable(m):
+    def table_equal(self, op: str, a: Ex, b: Ex, line: int) -> Ex:
+        if a.ty != b.ty:
+            raise self.cannot_use(op, a, b, '\ndicts and sets can be compared only with the same type', line)
+        if is_dict(a.ty) and not self.equality_comparable(dict_value(a.ty)):
+            raise self.cannot_use(op, a, b, '\nits values cannot be compared with ==', line)
+        r = self.call_helper(self.mod.helper('eq', a.ty, line), [a, b])
+        return ex(self.arith('xor', r.reg, '1'), 'bool') if op == '!=' else r
+
+    def union_equal(self, op: str, a: Ex, b: Ex, line: int) -> Ex:
+        r = ex('', 'bool')
+        if a.ty == b.ty:
+            for member in union_members(a.ty):
+                if not self.equality_comparable(member):
+                    raise self.cannot_use(op, a, b, f'\nits member {shown(member)} cannot be compared with ==', line)
+            r = self.call_helper(self.mod.helper('eq', a.ty, line), [a, b])
+        else:
+            box = a if is_union(a.ty) else b
+            value = b if is_union(a.ty) else a
+            if value.ty not in union_members(box.ty):
+                raise self.cannot_use(op, a, b, '\ncompare a union with the same union type or with one of its members', line)
+            if not self.equality_comparable(value.ty):
+                raise self.cannot_use(op, a, b, f'\nits member {shown(value.ty)} cannot be compared with ==', line)
+            hit = self.label('eqhit')
+            miss = self.label('eqmiss')
+            compared = self.label('eqcompared')
+            missed = self.label('eqmissed')
+            end = self.label('eqend')
+            self.cond_br(self.box_is(box, value.ty), hit, miss)
+            # Emit the miss cleanup before the comparator can mark value as consumed.
+            self.place(miss)
+            self.release(box)
+            self.release(value)
+            self.br(missed)
+            self.place(missed)
+            self.br(end)
+            self.place(hit)
+            inner = self.unbox_value(box, value.ty)
+            self.release(box)
+            equal = self.same_value(inner, value, line) if is_union(a.ty) else self.same_value(value, inner, line)
+            self.br(compared)
+            self.place(compared)
+            self.br(end)
+            self.place(end)
+            result = self.tmp('equal')
+            self.emit(f'{result} = phi i64 [{equal.reg}, %{compared}], [0, %{missed}]')
+            r = ex(result, 'bool')
+        return ex(self.arith('xor', r.reg, '1'), 'bool') if op == '!=' else r
+
+    def same_value(self, a: Ex, b: Ex, line: int) -> Ex:
+        # An equality comparison of two values already known to have the same comparable type.
+        t = a.ty
+        if is_dict(t) or is_set(t) or is_union(t) or is_mtuple(t):
+            return self.call_helper(self.mod.helper('eq', t, line), [a, b])
+        if is_list(t):
+            return self.list_equal('==', a, b, line)
+        if is_class(t):
+            return self.operator_call(a, b, '==', line)
+        if is_numeric(t):
+            return self.num_compare('==', a, b, line)
+        if t == 'float':
+            return self.bf_compare('==', a, b)
+        if t == 'str' or t == 'bytes':
+            return self.compare_text('==', a, b)
+        return self.icmp('eq', a.reg, b.reg)        # bool
+
+    def equality_comparable(self, t: str) -> bool:
+        if is_list(t):
+            return self.equality_comparable(elem_of(t))
+        if is_dict(t):
+            return self.equality_comparable(dict_value(t))
+        if is_set(t):
+            return True
+        if is_mtuple(t) or is_union(t):
+            parts = union_members(t) if is_union(t) else mtuple_items(t)
+            for m in parts:
+                if not self.equality_comparable(m):
                     return False
             return True
-        return t == 'str' or t == 'bytes' or t == 'bool' or is_float(t) or is_numeric(t) or (is_class(t) and self.mod.has_op(t[1:], 'eq'))
+        if is_class(t):
+            f = self.mod.find_op(t[1:], 'eq')
+            if f is None or f.is_async:
+                return False
+            param = f.ptypes[0]
+            if is_union(param):
+                return self.union_member_for(t, param) != ''
+            if is_dyn(param):
+                return self.mod.dyn_accepts(t, param)
+            if param == '@bitarray.bitarray' and self.mod.has_op(t[1:], 'bitarray'):
+                return True
+            return self.mod.assignable(t, param)
+        return t == 'str' or t == 'bytes' or t == 'bool' or is_float(t) or is_numeric(t)
+
+    def dict_matches(self, args: list[Node], line: int) -> Ex:
+        # The equality helper looks up each key once. A missing key gives False; errors from @hash or @eq propagate.
+        before = len(self.held)
+        d = self.expr(args[0])
+        self.hold(d)
+        key = self.expr(args[1])
+        self.hold(key)
+        left = self.expr(args[2])
+        self.drop_held(before)
+        slot = self.dict_find(d, key, [d, key, left], line)
+        self.release(key)
+        found = self.tmp('found')
+        self.emit(f'{found} = icmp ne ptr {slot}, null')
+        hit = self.label('matchhit')
+        miss = self.label('matchmiss')
+        compared = self.label('matchcompared')
+        missed = self.label('matchmissed')
+        end = self.label('matchend')
+        self.cond_br(found, hit, miss)
+        # Emit the miss cleanup before the comparator can mark left as consumed.
+        self.place(miss)
+        self.release(d)
+        self.release(left)
+        self.br(missed)
+        self.place(missed)
+        self.br(end)
+        self.place(hit)
+        loaded = self.tmp('matchvalue')
+        self.emit(f'{loaded} = load {llvm_type(left.ty)}, ptr {slot}')
+        right = ex(loaded, left.ty)
+        self.retain(right)
+        self.release(d)
+        equal = self.same_value(left, right, line)
+        self.br(compared)
+        self.place(compared)
+        self.br(end)
+        self.place(end)
+        r = self.tmp('match')
+        self.emit(f'{r} = phi i64 [{equal.reg}, %{compared}], [0, %{missed}]')
+        return ex(r, 'bool')
 
     def invert_op(self, n: Node) -> Ex:
         # ~x on an object whose class has a method marked @invert (taking nothing besides self)
@@ -8452,6 +8693,10 @@ class Gen:
 
     def call(self, n: Node, statement: bool) -> Ex:
         f = val_node(n.fields[0])
+        if len(n.fields) > 3:
+            target = val_node(f.fields[0]) if f.kind == 'Index' else f
+            if target.kind != 'Name' or target.fields[0].text in self.slots or self.mod.resolve(target.fields[0].text) == '':
+                raise CompileError('only a function name can be called here\npositional spread needs a direct call to a declared function or class', n.line)
         if f.kind == 'LlvmRef':
             if len(n.fields[2].items) > 0:
                 raise CompileError('an LLVM function cannot take keyword arguments', n.line)
@@ -8495,7 +8740,7 @@ class Gen:
         # a function or class the module defines or imports under a built-in's name wins over the built-in (D108a): `own`
         own = name in ['print', 'open', 'len', 'range'] and not f.core and self.mod.shadows(name)
         res = self.mod.resolve_core(name) if f.core else self.mod.resolve(name)
-        if len(n.fields[2].items) > 0 and name in ['print', 'open', 'len', 'str', 'int', 'input', 'sleep'] and not own:
+        if len(n.fields[2].items) > 0 and (name in ['open', 'len', 'str', 'int', 'sleep'] or (name == 'input' and res != '')) and not own:
             raise CompileError(f"'{name}' does not take keyword arguments", n.line)
         args = val_nodes(n.fields[1])
         if res == '':
@@ -8505,12 +8750,12 @@ class Gen:
         if name == 'print' and not own:
             if not statement:
                 raise CompileError("print() gives no value, so it cannot be used inside an expression", n.line)
-            self.print_call(args)
+            self.print_call(args, n.fields[2].items)
             return ex('', '')
         if name == 'open' and not own:
             return self.open_call(args, n.line)
         if name == 'input' and res == '':
-            return self.input_call(args, n.line)
+            return self.input_call(args, n.fields[2].items, n.line)
         if name == 'clock' and res == '':
             if len(args) > 0:
                 raise CompileError('clock() takes no arguments', n.line)
@@ -8557,7 +8802,9 @@ class Gen:
             if is_float(conv.ty):
                 return self.float_to_int(conv, n.line)
             return self.convert_explicit(conv, 'int', n.line)
-        # these do no type checks: only the compiler's own helpers (key_helper_source), which are compiled in the module builtin, may use them
+        if name == '_dict_matches' and self.mod.cur == 'builtin' and res == '' and len(args) == 3:
+            return self.dict_matches(args, n.line)
+        # these do no type checks: only the compiler's own helpers, which are compiled in the module builtin, may use them
         if name in ['_hash_mix', '_dict_next', '_dict_key', '_same', '_isa', '_cast'] and self.mod.cur == 'builtin' and res == '':
             return self.hash_intrinsic(name, args, n.line)
         key = res
@@ -8565,6 +8812,8 @@ class Gen:
             return self.hash_call(args, n.line)
         if key == '' and name in ['abs', 'chr', 'ord']:
             return self.number_text_builtin(name, args, n.line)
+        if (name == 'zip' or name == 'enumerate') and self.is_builtin(f, name):
+            return self.pairing_iterator(name, args, n.fields[2].items, n.line)
         if key == '' and name == 'round':
             return self.round_call(args, n.fields[2].items, n.line)
         if key == '' and name in ['divmod', 'any', 'all']:
@@ -8598,9 +8847,7 @@ class Gen:
             return self.generic_call(key, n, args)
         if self.mod.has_class(key):
             self.async_ok = False       # constructors are plain calls
-            if len(n.fields[2].items) > 0:
-                raise CompileError('keyword arguments are not supported when creating an object\npass the arguments by position', n.line)
-            return self.construct(self.mod.find_class(key, n.line), args, n.line)
+            return self.construct(self.mod.find_class(key, n.line), args, n.line, n.fields[2].items)
         if key in self.mod.consts or key in self.mod.cexprs:
             raise CompileError(f"'{name}' is a constant, not a function, so it cannot be called", n.line)
         if self.mod.mode == 2 and self.mod.late and len(n.fields[2].items) == 0 and len(args) > 0:
@@ -8638,7 +8885,7 @@ class Gen:
         return ty
 
     # what each type parameter of a generic class or function stands for, found from the types of the arguments
-    def infer_targs(self, gkey: str, params: list[Node], args: list[Node], line: int) -> list[str]:
+    def infer_targs(self, gkey: str, params: list[Node], args: list[Node], line: int, keywords: list[Val] = []) -> list[str]:
         saved = self.mod.cur
         saved_vars = self.mod.tvars
         self.mod.cur = self.mod.generic_mods[gkey]
@@ -8651,9 +8898,21 @@ class Gen:
         self.mod.cur = saved
         self.mod.tvars = saved_vars
         binds: dict[str, str] = {}
-        for k, a in enumerate(args):
-            if k < len(patterns) and '$' in patterns[k]:
-                self.mod.unify(patterns[k], self.arg_type(a), binds)
+        k = 0
+        for a in args:
+            if a.kind == 'Spread':
+                for ty in self.spread_types(self.arg_type(val_node(a.fields[0])), a.line):
+                    if k < len(patterns) and '$' in patterns[k]:
+                        self.mod.unify(patterns[k], ty, binds)
+                    k += 1
+            else:
+                if k < len(patterns) and '$' in patterns[k]:
+                    self.mod.unify(patterns[k], self.arg_type(a), binds)
+                k += 1
+        for kv in keywords:
+            for j, param in enumerate(params):
+                if param.fields[0].text == kv.items[0].text and '$' in patterns[j]:
+                    self.mod.unify(patterns[j], self.arg_type(val_node(kv.items[1])), binds)
         out: list[str] = []
         for tp in tparams:
             if tp not in binds:
@@ -8713,10 +8972,8 @@ class Gen:
         gkey = self.mod.pick_generic(gkey, len(targs), n.line)
         g = self.mod.generics[gkey]
         if g.kind == 'ClassDef':
-            if len(n.fields[2].items) > 0:
-                raise CompileError('keyword arguments are not supported when creating an object\npass the arguments by position', n.line)
             ckey = self.mod.instance_class(gkey, targs, n.line)
-            return self.construct(self.mod.find_class(ckey, n.line), args, n.line)
+            return self.construct(self.mod.find_class(ckey, n.line), args, n.line, n.fields[2].items)
         info = self.mod.instance_func(gkey, targs, n.line)
         self.kw = n.fields[2].items
         return self.call_function(info, '@tomato.' + info.key, ex('', ''), args, n.line)
@@ -8724,7 +8981,7 @@ class Gen:
     # the overload of a generic class or function that a call without written type arguments means, and its type arguments:
     # the first overload whose type parameters can all be found from the arguments (`Memo(f, 10)` with f taking two
     # parameters is the overload with three type parameters, `Memo[A, B, R]`)
-    def infer_overload(self, gkey: str, args: list[Node], line: int) -> list[str]:
+    def infer_overload(self, gkey: str, args: list[Node], line: int, keywords: list[Val] = []) -> list[str]:
         options = self.mod.overloads_of(gkey)
         problem = ''
         for k, option in enumerate(options):
@@ -8733,7 +8990,7 @@ class Gen:
             if len(options) > 1 and len(args) > len(params):
                 continue         # this overload takes fewer arguments than the call has
             try:
-                found = self.infer_targs(option, params, args, line)
+                found = self.infer_targs(option, params, args, line, keywords if g.kind == 'ClassDef' else [])
                 return [option] + found
             catch CompileError as e:
                 if k == 0:
@@ -8741,14 +8998,12 @@ class Gen:
         raise CompileError(problem, line)
 
     def generic_call(self, gkey: str, n: Node, args: list[Node]) -> Ex:
-        found = self.infer_overload(gkey, args, n.line)
+        found = self.infer_overload(gkey, args, n.line, n.fields[2].items)
         gkey = found[0]
         targs = found[1:]
         if self.mod.generics[gkey].kind == 'ClassDef':
-            if len(n.fields[2].items) > 0:
-                raise CompileError('keyword arguments are not supported when creating an object\npass the arguments by position', n.line)
             ckey = self.mod.instance_class(gkey, targs, n.line)
-            return self.construct(self.mod.find_class(ckey, n.line), args, n.line)
+            return self.construct(self.mod.find_class(ckey, n.line), args, n.line, n.fields[2].items)
         info = self.mod.instance_func(gkey, targs, n.line)
         self.kw = n.fields[2].items
         return self.call_function(info, '@tomato.' + info.key, ex('', ''), args, n.line)
@@ -9132,6 +9387,66 @@ class Gen:
                 self.mod.worker_value_targets.append(target)
         return value
 
+    def bound_method(self, receiver: Ex, info: FuncInfo, line: int) -> Ex:
+        if info.is_private and self.owner != info.owner:
+            raise CompileError(f"the method '{info.name}' is private to class '{info.owner}'\nonly its own methods can use it", line)
+        if info.is_gen or info.has_varargs or info.has_kwargs or (info.is_async and info.yields != ''):
+            raise CompileError(f"'{info.name}' cannot be used as a value: an async function, a generator and a function with *args or **kwargs have no function type\nan async method that does not yield statuses can be: its type is async fn(...) -> R", line)
+        recv_type = receiver.ty
+        recv_code = self.mod.code_of(recv_type)
+        cname = f'def.bound.{recv_code}'
+        field = FieldInfo()
+        field.name = '__receiver'
+        field.ty = recv_type
+        field.is_const = True
+        field.owner = cname
+        env_ty = self.mod.closure_class(cname, [field])
+        target = f'@tomato.bound.{recv_code}.{info.name}'
+        if target not in self.mod.bound_method_wrappers:
+            self.mod.bound_method_wrappers[target] = True
+            self.bound_method_wrapper(env_ty, recv_type, info, target, line)
+
+        res = info.ret if info.ret != '' else 'None'
+        fty = 'fn[' + ','.join(info.ptypes) + '>' + ('!' if info.is_async else '') + res + ']'
+        if receiver.reg.startswith('%bl.'):
+            self.retain(receiver)
+        value = ex(self.closure_object(env_ty, target, ['__receiver'], [receiver], line), fty)
+        if self.mod.check_workers:
+            source = ClosureSource()
+            source.target = target
+            source.known = self.mod.sendable_value(recv_type)
+            value.closure = source
+        return value
+
+    def bound_method_wrapper(self, env_ty: str, recv_type: str, info: FuncInfo, target: str, line: int):
+        # The caller owns the closure throughout the call. Forward to the ordinary method entry,
+        # returning its value or its original task frame without another layer of error handling.
+        g = Gen()
+        g.mod = self.mod
+        addr = g.field_addr(ex('%env', env_ty), '__receiver', line)
+        g.emit(f'%receiver = load ptr, ptr {addr}')
+        symbol = g.method_symbol(ex('%receiver', recv_type), info)
+        params = [f'{llvm_type(ty)} %a{k}' for k, ty in enumerate(info.ptypes)]
+        sig = ', '.join(['ptr %env'] + params)
+        args = ', '.join(['ptr %receiver'] + params)
+        ret = 'ptr' if info.is_async else g.ret_llvm(info)
+        call = f'call {ret} {symbol}({args})'
+        if ret == 'void':
+            g.emit(call)
+            g.emit('ret void')
+        else:
+            g.emit('%result = ' + call)
+            g.emit(f'ret {ret} %result')
+        body = Body()
+        body.symbol = target
+        body.head = f'define {ret} {target}({sig}) {{\nentry:\n'
+        body.lines = g.lines
+        body.virtual_methods = g.virtual_methods
+        body.raises = not symbol.startswith('@')
+        if not body.raises:
+            body.uses.append(symbol)
+        self.mod.bodies.append(body)
+
     # a lambda (x -> expression): it becomes a function of its own, whose first parameter is the function value's object. A variable of
     # the function around it that the body reads is captured: its value when the lambda is evaluated is kept in the object, and the body
     # reads it from there (D180a: by value, so a later assignment to the variable does not change what the lambda sees). The
@@ -9256,16 +9571,19 @@ class Gen:
         if len(caps) == 0:
             value.reg = self.mod.fn_static(target, '')
             return value
+        value.reg = self.closure_object(env_ty, target, caps, values, n.line)
+        return value
+
+    def closure_object(self, env_ty: str, target: str, caps: list[str], values: list[Ex], line: int) -> str:
         code = self.mod.code_of(env_ty)
         size = self.tmp('size')
         self.emit(f'{size} = ptrtoint ptr getelementptr (%class.{code}, ptr null, i32 1) to i64')
         obj = self.tmp('closure')
         self.emit(f'{obj} = call ptr @tomato_alloc(i64 {size}, i64 {code})')
-        self.emit(f'store ptr {function_symbol(self.mod, info)}, ptr {self.field_addr(ex(obj, env_ty), "__code", n.line)}')
+        self.emit(f'store ptr {target}, ptr {self.field_addr(ex(obj, env_ty), "__code", line)}')
         for k, cv in enumerate(values):
-            self.emit(f'store {llvm_type(cv.ty)} {cv.reg}, ptr {self.field_addr(ex(obj, env_ty), caps[k], n.line)}')
-        value.reg = obj
-        return value
+            self.emit(f'store {llvm_type(cv.ty)} {cv.reg}, ptr {self.field_addr(ex(obj, env_ty), caps[k], line)}')
+        return obj
 
     # ---- constants computed from expressions (D181a)
 
@@ -9437,10 +9755,79 @@ class Gen:
             if info.owner == '':
                 symbol = f'@tomato.async.{info.key}'
         if info.is_gen:
-            raise CompileError(f"'{info.name}' is a generator (it uses yield), so it can only be used as what a for loop loops over\nwrite: for x in {info.name}(...):", line)
-        # a function, or a method when `receiver` holds the object; the callee only borrows its arguments
+            symbol = self.request_iterator(info, line)
         keywords = self.kw
         self.kw = []
+        values = self.bind_call_args(info, receiver, args, keywords, line)
+        parts: list[str] = [f'{llvm_type(v2.ty)} {v2.reg}' for v2 in values]
+        if symbol.startswith('@') and not info.is_async and has_small(self.mod, info):
+            all_small = True
+            for v0 in values:
+                if v0.ty == 'int' and not v0.small and not small_text(v0.reg):
+                    all_small = False
+            if all_small:
+                symbol += '.small'
+        text = 'call ' + self.ret_llvm(info) + ' ' + symbol + '(' + ', '.join(parts) + ')'
+        result = ex('', '')
+        if info.is_gen:
+            return self.make_iterator(symbol, values, info.ret)
+        if info.is_async:
+            fr = self.tmp('frame')
+            self.emit(fr + ' = call ptr ' + symbol + '(' + ', '.join(parts) + ')')
+            for v4 in values:
+                self.release(v4)
+            # the line of the call goes in the field that holds an error line once the task fails (nothing reads it before):
+            # _site() gives it back, and a deadlock report names it
+            self.emit(f'store i64 {line}, ptr {self.frame_field(fr, 4, "u64")}')
+            self.fresh_frame = True
+            self.fresh_reg = fr
+            self.fresh_target = ''
+            self.fresh_callbacks = []
+            if self.mod.explain_islands:
+                self.fresh_reason = 'the call target is selected at runtime'
+                if symbol.startswith('@') and receiver.ty != '' and not self.mod.sendable_value(receiver.ty):
+                    self.fresh_reason = f'the receiver has island-local type {shown(receiver.ty)}'
+            if self.mod.check_workers and symbol.startswith('@') and (receiver.ty == '' or self.mod.sendable_value(receiver.ty)):
+                self.fresh_target = symbol
+                for argument in values:
+                    if is_fn(argument.ty):
+                        if argument.closure is None:
+                            self.fresh_target = ''
+                            self.fresh_reason = 'the callback target or its captures are unknown'
+                            break
+                        self.fresh_callbacks.append(argument.closure)
+            return ex(fr, task_type_of(info))
+        if info.ret == '':
+            self.emit(text)
+        else:
+            r = self.tmp('call')
+            self.emit(f'{r} = {text}')
+            result = ret_ex(r, info.ret)
+        self.check_error(values, symbol, info.module)
+        for v3 in values:
+            self.release(v3)
+        return self.need_small(result)
+
+    def spread_types(self, ty: str, line: int) -> list[str]:
+        if not is_mtuple(ty):
+            what = 'the spread argument'
+            expected = 'a fixed-length tuple'
+            raise CompileError(f'{what} has type {shown(ty)}, but {expected} is expected', line)
+        return mtuple_items(ty)
+
+    def bind_positional(self, info: FuncInfo, nfixed: int, slots: list[Ex], extra: list[Ex], k: int, value: Ex, line: int):
+        if k < nfixed:
+            ty = info.ptypes[k]
+            v = self.want(self.whole_for_float(value, info, ty), ty, line, 'argument ' + str(k + 1) + " of '" + info.name + "' (the parameter '" + info.pnames[k] + "')")
+            slots[k] = v
+            self.hold(v)
+        else:
+            v = self.want(value, elem_of(info.ptypes[nfixed]), line, 'an extra argument of ' + info.name)
+            extra.append(v)
+            self.hold(v)
+
+    def bind_call_args(self, info: FuncInfo, receiver: Ex, args: list[Node], keywords: list[Val], line: int) -> list[Ex]:
+        # a function, or a method when `receiver` holds the object; the callee only borrows its arguments
         nfixed = len(info.ptypes) - info.stars
         required = nfixed - len(info.defaults)
         if len(args) > nfixed and not info.has_varargs:
@@ -9461,21 +9848,31 @@ class Gen:
             around.append(val_node(kv0.items[1]))
         for d0 in info.defaults:
             around.append(d0)
+        nargs = len(args)
         for a in args:
-            if k < nfixed:
-                if not info.is_async and a.kind == 'Name' and a.fields[0].text in self.slots and self.types[a.fields[0].text] == info.ptypes[k]:
+            if a.kind == 'Spread':
+                tuple_value = self.expr(val_node(a.fields[0]))
+                items = self.spread_types(tuple_value.ty, a.line)
+                nargs += len(items) - 1
+                if nargs > nfixed and not info.has_varargs:
+                    raise CompileError("'" + info.name + "' takes " + plural(nfixed, 'argument') + ', but ' + str(nargs) + ' given', line)
+                held_tuple = len(self.held)
+                self.hold(tuple_value)
+                for j in range(len(items)):
+                    self.retain(tuple_value)
+                    v = self.mtuple_item(tuple_value, j, a.line)
+                    self.bind_positional(info, nfixed, slots, extra, k, v, line)
+                    k += 1
+                self.held = self.held[:held_tuple] + self.held[held_tuple + 1:]
+                self.release(tuple_value)
+            else:
+                required_type = info.ptypes[k] if k < nfixed else elem_of(info.ptypes[nfixed])
+                if k < nfixed and not info.is_async and a.kind == 'Name' and a.fields[0].text in self.slots and self.types[a.fields[0].text] == required_type:
                     v = self.expr_b(a, around)          # the callee only borrows it, and so does the call
                 else:
-                    v = self.expr(a, info.ptypes[k])
-                v = self.want(self.whole_for_float(v, info, info.ptypes[k]), info.ptypes[k], line, 'argument ' + str(k + 1) + " of '" + info.name + "' (the parameter '" + info.pnames[k] + "')")
-                slots[k] = v
-                self.hold(v)
-            else:
-                v = self.expr(a, elem_of(info.ptypes[nfixed]))
-                v = self.want(v, elem_of(info.ptypes[nfixed]), line, 'an extra argument of ' + info.name)
-                extra.append(v)
-                self.hold(v)
-            k += 1
+                    v = self.expr(a, required_type)
+                self.bind_positional(info, nfixed, slots, extra, k, v, line)
+                k += 1
         extra_names: list[str] = []
         extra_values: list[Ex] = []
         at = 0
@@ -9517,6 +9914,9 @@ class Gen:
             values.append(self.build_tuple(info.ptypes[nfixed], extra))
         if info.has_kwargs:
             values.append(self.build_kwargs(info.ptypes[-1], extra_names, extra_values))
+<<<<<<< HEAD
+        return values
+=======
         if self.mod.check_workers and info.module == 'httpserver' and info.name == 'serve' and not self.mod.sendable_value(values[1].ty):
             app = values[1].ty
             help_text = 'use an @frozen app with const, sendable fields to make its connections eligible for worker islands'
@@ -9586,6 +9986,7 @@ class Gen:
         for v3 in values:
             self.release(v3)
         return self.need_small(result)
+>>>>>>> main
 
     def build_tuple(self, t: str, items: list[Ex]) -> Ex:
         lst = self.tmp('varargs')
@@ -9660,7 +10061,7 @@ class Gen:
         self.br(self.unwind_target())
         self.place(fine)
 
-    def construct(self, c: ClassInfo, args: list[Node], line: int) -> Ex:
+    def construct(self, c: ClassInfo, args: list[Node], line: int, keywords: list[Val] = []) -> Ex:
         # Name(args): allocate, set the declared defaults, run @init (the constructor function does all three)
         ptypes: list[str] = []
         defaults: list[Node] = []
@@ -9668,13 +10069,23 @@ class Gen:
         if init is not None:
             ptypes = init.ptypes
             defaults = init.defaults
+        bind = len(keywords) > 0
+        for a in args:
+            if a.kind == 'Spread':
+                bind = True
         required = len(ptypes) - len(defaults)
-        if len(args) < required or len(args) > len(ptypes):
+        if init is None and len(keywords) > 0:
+            raise CompileError(f"'{shown('@' + c.name)}' has no parameter named '{keywords[0].items[0].text}'", line)
+        if (not bind or init is None) and (len(args) < required or len(args) > len(ptypes)):
             help = ''
             if init is None and c.parent != '' and has_init(self.mod, c):
                 help = "\n'" + c.display + "' declares fields, so it does not inherit its parent's @init\nwrite an @init method for it"
             raise CompileError("'" + shown('@' + c.name) + "' takes " + plural(len(ptypes), 'argument') + ', but ' + str(len(args)) + ' given' + help, line)
-        values = self.args_with_defaults(args, ptypes, defaults, line, shown('@' + c.name))
+        values: list[Ex] = []
+        if bind and init is not None:
+            values = self.bind_call_args(init, ex('', ''), args, keywords, line)
+        else:
+            values = self.args_with_defaults(args, ptypes, defaults, line, shown('@' + c.name))
         parts: list[str] = [f'{llvm_type(v.ty)} {v.reg}' for v in values]
         r = self.tmp('obj')
         symbol = '@tomato.new.' + str(self.mod.code_of('@' + c.name))
@@ -9687,7 +10098,7 @@ class Gen:
     def method_symbol(self, obj: Ex, info: FuncInfo) -> str:
         # what to call for the method info of obj: the method itself when no class below the static one overrides it (the call is
         # then direct, so it can be inlined), else the function a virtual lookup finds
-        if is_class(obj.ty) and self.mod.late and not self.mod.overridden(obj.ty[1:], info.name):
+        if info.is_gen or (is_class(obj.ty) and self.mod.late and not self.mod.overridden(obj.ty[1:], info.name)):
             return function_symbol(self.mod, info)
         return self.dispatch(obj, info.name)
 
@@ -10382,10 +10793,30 @@ class Gen:
         self.release(mode)
         return ex(r, 'File')
 
+<<<<<<< HEAD
+    def input_call(self, args: list[Node], keywords: list[Val], line: int) -> Ex:
+        if self.is_async and self.gen_n == 0:
+            raise CompileError("input() is async, so it must be awaited\nwrite: await input(prompt)  inside an async def", line)
+        values: list[Node] = [a for a in args]
+        name = 'input'
+        for kw in keywords:
+            kname = kw.items[0].text
+            if kname != 'prompt':
+                raise CompileError(f"'{name}' has no parameter named '{kname}'", line)
+            if len(values) > 0:
+                raise CompileError(f"the argument '{kname}' of '{name}' is given twice", line)
+            values.append(val_node(kw.items[1]))
+        prompt = self.input_prompt(values, line)
+        r = self.tmp('line')
+        self.emit(f'{r} = call ptr @tomato_input(ptr {prompt.reg})')
+        self.release(prompt)
+        return self.input_result(r)
+=======
     def input_call(self, args: list[Node], line: int) -> Ex:
         if self.is_async:
             raise CompileError("input() is async, so it must be awaited\nwrite await input(prompt)", line)
         raise CompileError("input() is async, so it must be awaited\nwrite await input(prompt) and change the enclosing def to async def, for example async def main()", line)
+>>>>>>> main
 
     # ---- async: an async function runs as a frame (see compile_async_function); await and yield are the places it can stop and go on later
     def frame_field(self, h: str, k: int, ty: str) -> str:
@@ -10869,13 +11300,15 @@ class Gen:
         self.suspend_here()
         return ex('', '')
 
-    def await_input(self, args: list[Node], line: int) -> Ex:
+    def input_prompt(self, args: list[Node], line: int) -> Ex:
         if len(args) > 1:
             raise CompileError('input() takes an optional prompt as text: await input() or await input(prompt)', line)
-        prompt = ex(self.mod.intern(''), 'str')
         if len(args) == 1:
-            prompt = self.expr(args[0])
-            prompt = self.want(prompt, 'str', line, 'the prompt')
+            return self.want(self.expr(args[0], 'str'), 'str', line, 'the prompt')
+        return ex(self.mod.intern(''), 'str')
+
+    def await_input(self, args: list[Node], line: int) -> Ex:
+        prompt = self.input_prompt(args, line)
         self.check_unread()
         self.emit(f'call void @tomato_input_wait(ptr %frame, ptr {prompt.reg})')
         self.release(prompt)
@@ -10884,6 +11317,9 @@ class Gen:
         r = self.tmp('line')
         self.emit(f'{r} = load ptr, ptr {ip}')
         self.emit(f'store ptr null, ptr {ip}')
+        return self.input_result(r)
+
+    def input_result(self, r: str) -> Ex:
         bad = self.tmp('noinput')
         self.emit(f'{bad} = icmp eq ptr {r}, null')
         self.fail_with(bad, 'EOFError', 'there is no more input to read')
@@ -11055,12 +11491,12 @@ class Gen:
             name = f'_await{self.lifted}'
             out.append(mk('Assign', e.line, [vn(mk('Name', e.line, [vs(name)])), vn(copy)]))
             return mk('Name', e.line, [vs(name)])
-        if e.kind == 'ListComp':
+        if e.kind == 'ListComp' or e.kind == 'DictComp':
             # the awaits in its items and filter run once for each item, so they stay in its loop (hoist moves them within it); those
             # in what it loops over run once, before it
             loop = val_node(e.fields[0])
             it = self.lift(val_node(loop.fields[1]), out, False)
-            comp = mk('ListComp', e.line, [vn(mk('For', loop.line, [loop.fields[0], vn(it)] + loop.fields[2:]))] + e.fields[1:])
+            comp = mk(e.kind, e.line, [vn(mk('For', loop.line, [loop.fields[0], vn(it)] + loop.fields[2:]))] + e.fields[1:])
             comp.exported = e.exported
             if top or not val_has_await(loop.fields[2]):
                 return comp
@@ -11069,6 +11505,9 @@ class Gen:
             cname = f'_await{self.lifted}'
             out.append(mk('Assign', e.line, [vn(mk('Name', e.line, [vs(cname)])), vn(comp)]))
             return mk('Name', e.line, [vs(cname)])
+        if e.kind == 'GeneratorExpr':
+            source = self.lift(val_node(e.fields[0]), out, False)
+            return mk('GeneratorExpr', e.line, [vn(source), e.fields[1]])
         if e.kind == 'Lambda':
             return e            # an async lambda's awaits run in its own task, not here (D185a)
         if e.kind == 'Start':
@@ -11115,12 +11554,16 @@ class Gen:
         # the statements that run in place of s: its awaits as statements of their own, then s without them
         out: list[Node] = []
         k = s.kind
+        if k == 'CompPut':
+            key = self.lift(val_node(s.fields[0]), out, False)
+            out.append(mk(k, s.line, [vn(key), s.fields[1]]))
+            return out
         if k == 'Assign' or k == 'Return' or k == 'ExprStmt' or k == 'Declare' or k == 'Raise' or k == 'Yield' or k == 'CompAppend':
             cf: list[Val] = []
             for j, f in enumerate(s.fields):
                 if f.tag == 'n':
                     child = val_node(f)
-                    is_top = (child.kind == 'Await' or child.kind == 'ListComp') and ((k == 'Assign' and j == 1 and val_node(s.fields[0]).kind == 'Name') or (k == 'Declare' and j == 2) or k == 'Return' or k == 'ExprStmt')
+                    is_top = (child.kind == 'Await' or child.kind == 'ListComp' or child.kind == 'DictComp') and ((k == 'Assign' and j == 1 and val_node(s.fields[0]).kind == 'Name') or (k == 'Declare' and j == 2) or k == 'Return' or k == 'ExprStmt')
                     cf.append(vn(self.lift(child, out, is_top)))
                 else:
                     cf.append(f)
@@ -11551,7 +11994,7 @@ class Gen:
             self.no_text(v, line, False)       # (a bool is the last type that has text)
         return ex(r, 'str')
 
-    def print_call(self, args: list[Node]):
+    def print_call(self, args: list[Node], keywords: list[Val] = []):
         values: list[Ex] = []
         held_before = len(self.held)
         for a in args:
@@ -11562,9 +12005,26 @@ class Gen:
                 raise CompileError(f'a value of type {shown(v.ty)} cannot be printed\nloop over it and print the items instead', self.line)
             values.append(v)
             self.hold(v)                       # freed by the error path if a later argument raises
+        sep = ex('', '')
+        end = ex('', '')
+        for kw in keywords:
+            name = kw.items[0].text
+            if name != 'sep' and name != 'end':
+                callee = 'print'
+                raise CompileError(f"'{callee}' has no parameter named '{name}'", self.line)
+            option = self.want(self.expr(val_node(kw.items[1]), 'str'), 'str', self.line, f"argument '{name}' of 'print'")
+            self.hold(option)
+            if name == 'sep':
+                sep = option
+            else:
+                end = option
         for k, v in enumerate(values):
             # turning a value into text can raise (an @str method): the values not printed yet are freed then
             self.drop_held(held_before)
+            if sep.ty != '':
+                self.hold(sep)
+            if end.ty != '':
+                self.hold(end)
             for later in values[k + 1:]:
                 self.hold(later)
             if v.ty == 'None' or is_optional(v.ty) or v.ty == 'bytes':
@@ -11619,9 +12079,17 @@ class Gen:
             else:
                 self.no_text(v, self.line, True)
             if k < len(values) - 1:
-                self.emit('call i32 @putchar(i32 32)')
+                if sep.ty == '':
+                    self.emit('call i32 @putchar(i32 32)')
+                else:
+                    self.emit(f'call void @tomato_print_strobj(ptr {sep.reg})')
         self.drop_held(held_before)
-        self.emit('call i32 @putchar(i32 10)')
+        if end.ty == '':
+            self.emit('call i32 @putchar(i32 10)')
+        else:
+            self.emit(f'call void @tomato_print_strobj(ptr {end.reg})')
+            self.release(end)
+        self.release(sep)
 
     # ---- statements
     def block(self, body: list[Node]):
@@ -11742,8 +12210,6 @@ class Gen:
             return text
         if self.later_variable_hint(name) != '' and self.mod.resolve(name) == '':
             return f"the function '{name}' is not defined\n{self.later_variable_hint(name)}"
-        if name == 'enumerate':
-            return "the function 'enumerate' is not defined\nwrite 'for i, x in enumerate(items):' with a variable holding the list; to keep the pairs as a value, collect them in the loop"
         if name in ['reduce']:
             return f"'{name}' is not available\nuse a for loop instead"
         if name in ['pow', 'input', 'list', 'dict', 'set', 'tuple', 'bool', 'type', 'isinstance', 'format']:
@@ -11844,7 +12310,7 @@ class Gen:
     # (calls, appends, prints, ...) are the ordinary code in both copies; after one, the variables it assigned are tested and a
     # big number goes on in the general copy. Both copies use the same slots, so no state is copied.
     def nest_start_ok(self, s: Node) -> bool:
-        if self.mod.mode != 2 or self.nest != '' or self.nest_off or self.is_async or self.gen_n > 0 or self.facts_off > 0 or self.try_depth > 0:
+        if self.mod.mode != 2 or self.nest != '' or self.nest_off or self.is_async or self.is_generator or self.gen_n > 0 or self.facts_off > 0 or self.try_depth > 0:
             return False
         if self.mod.shadows('range') or self.mod.shadows('len') or 'range' in self.hidden or 'len' in self.hidden:
             return False                # nest_shape reads range loops by name, and the bounds are checked by what len is
@@ -12144,7 +12610,7 @@ class Gen:
         if k == 'For':
             self.for_facts(s)
             return
-        if not (k == 'ExprStmt' or k == 'Assign' or k == 'Multi' or k == 'Declare' or k == 'Return' or k == 'Raise' or k == 'If' or k == 'While' or k == 'Break' or k == 'Continue' or k == 'CompAppend' or k == 'Pass'):
+        if not (k == 'ExprStmt' or k == 'Assign' or k == 'Multi' or k == 'Declare' or k == 'Return' or k == 'Raise' or k == 'If' or k == 'While' or k == 'Break' or k == 'Continue' or k == 'CompAppend' or k == 'CompPut' or k == 'Pass'):
             # a try (its handlers can be entered from any point of its body) and the rest: no facts inside, and afterwards
             # every local it can assign is forgotten
             names: list[str] = []
@@ -12289,8 +12755,12 @@ class Gen:
                 self.facts = after
         elif k == 'AsyncFor':
             self.async_for(s)
+        elif k == 'IteratorNext':
+            self.iterator_next(s)
         elif k == 'Yield' and self.is_async and self.gen_n == 0:
             self.async_yield(s)
+        elif k == 'Yield' and self.is_generator and self.gen_n == 0:
+            self.generator_yield(s)
         elif k == 'Yield':
             self.yield_stmt(s)
         elif k == 'Return' and self.gen_n > 0:
@@ -12298,6 +12768,8 @@ class Gen:
                 raise CompileError("a generator cannot return a value\nuse yield to give out values", s.line)
             self.br(self.gens[self.gen_n - 1].end)
         elif k == 'Return':
+            if self.is_generator and s.fields[0].tag != 'z':
+                raise CompileError('a generator cannot return a value\nuse yield to give out values', s.line)
             if s.fields[0].tag == 'z':
                 if self.ret != '':
                     raise CompileError(f'this function must return a value of type {shown(self.ret)}\nwrite: return <value>', s.line)
@@ -12354,6 +12826,8 @@ class Gen:
             self.br(self.conts[self.loop_depth - 1])
         elif k == 'CompAppend':
             self.comp_append(s)
+        elif k == 'CompPut':
+            self.comp_put(s)
         elif k == 'Pass':
             pass
         else:
@@ -13197,7 +13671,7 @@ class Gen:
     # check. The facts are a sound approximation by construction: each statement's effect is either modelled exactly (an
     # assignment to a local, if, while, break, continue) or every local it can assign is forgotten (bound_names).
     def tracking(self) -> bool:
-        return self.facts_off == 0 and not self.is_async and self.gen_n == 0
+        return self.facts_off == 0 and not self.is_async and not self.is_generator and self.gen_n == 0
 
     def range_of(self, n: Node, f: Facts) -> Rng | None:
         # the interval of an int expression's value under the facts f, or None when it is unknown (or not an int)
@@ -13863,7 +14337,7 @@ class Gen:
 
     def small_loop(self, s: Node, lf: LoopFacts) -> bool:
         # compile `while` as the fast copy plus the general copy when its body qualifies; False means nothing was emitted
-        if self.is_async or self.gen_n > 0:
+        if self.is_async or self.is_generator or self.gen_n > 0:
             return False
         names: list[str] = []
         counter = [0]
@@ -14075,7 +14549,7 @@ class Gen:
 
     def gen_call(self, s: Node, it: Node) -> bool:
         # for x in gen(args) and for x in obj.gen(args), where the function or method is a generator
-        if it.kind != 'Call' or len(it.fields[2].items) > 0:
+        if self.is_generator or it.kind != 'Call' or len(it.fields[2].items) > 0 or len(it.fields) > 3:
             return False
         f = val_node(it.fields[0])
         args = val_nodes(it.fields[1])
@@ -14210,6 +14684,8 @@ class Gen:
 
     def item_type(self, t: str) -> str:
         # the type of the items a for loop gives over a value of type t, or '' when it is not known here
+        if is_iterator(t):
+            return iterator_item(t)
         if is_list(t):
             return elem_of(t)
         if t == 'bytes':
@@ -14402,20 +14878,255 @@ class Gen:
             self.br(head)
         self.place(end)
 
+    def request_iterator(self, info: FuncInfo, line: int) -> str:
+        if info.ret == '':
+            raise CompileError(f"the generator '{info.name}' must say what it yields\nadd -> Type to its def, such as -> int", line)
+        if info.stars > 0:
+            raise CompileError(f"the generator '{info.name}' cannot take *args or **kwargs", line)
+        symbol = iterator_symbol(info)
+        if symbol not in self.mod.iterator_symbols:
+            self.mod.iterator_symbols[symbol] = True
+            self.mod.iterator_requests.append(info)
+        return symbol
+
+    def iterator_from_body(self, values: list[Ex], names: list[str], body: list[Node], item: str, line: int) -> Ex:
+        # Synthetic iterators use ordinary statements and the same frame compiler as a def with yield.
+        self.mod.iterator_count += 1
+        info = FuncInfo()
+        info.name = f'expr.{self.mod.iterator_count}'
+        info.key = info.name
+        info.module = self.mod.cur
+        info.targs = self.mod.tvars
+        info.access = self.owner
+        info.ret = item
+        params: list[Node] = []
+        for i, name in enumerate(names):
+            params.append(mk('Param', line, [vs(name)]))
+            info.ptypes.append(values[i].ty)
+        fn = mk('FuncDef', line, [vs(info.name), vnodes(params), vz(), vnodes(body)])
+        self.mod.iterator_bodies.append(compile_iterator(fn, self.mod, info))
+        self.mod.cur = info.module
+        self.mod.tvars = info.targs
+        return self.make_iterator(iterator_symbol(info), values, info.ret)
+
+    def generator_expr(self, n: Node, expected: str) -> Ex:
+        source = self.expr(val_node(n.fields[0]))
+        loop = val_node(n.fields[1])
+        bound: list[str] = []
+        comp_bound(loop, bound)
+        bound.append('.source')
+        free: list[str] = []
+        lambda_free(loop, bound, free)
+        names = ['.source']
+        values = [source]
+        before = len(self.held)
+        self.hold(source)
+        for name in free:
+            if name in self.slots:
+                read = mk('Name', n.line, [vs(name)])
+                read.unset = name_unset(loop, name)
+                value = self.expr(read)
+                values.append(value)
+                names.append(name)
+                self.hold(value)
+        self.drop_held(before)
+        item = iterator_item(expected) if is_iterator(expected) else ''
+        return self.iterator_from_body(values, names, [loop], item, n.line)
+
+    def iterable_iterator(self, v: Ex, line: int) -> Ex:
+        if is_iterator(v.ty):
+            return v
+        item = self.item_type(v.ty)
+        if is_dict(v.ty):
+            item = dict_key(v.ty)
+        elif is_set(v.ty):
+            item = set_elem(v.ty)
+        elif is_dyn(v.ty) and dyn_iterable(v.ty):
+            item = dyn_item(v.ty)
+        if item == '':
+            raise CompileError(f'{shown(v.ty)} is not a synchronous iterable', line)
+        source = mk('Name', line, [vs('.source')])
+        value = mk('Name', line, [vs('.item')])
+        body = [mk('Yield', line, [vn(value)])]
+        loop = mk('For', line, [vs('.item'), vn(source), vnodes(body)])
+        return self.iterator_from_body([v], ['.source'], [loop], item, line)
+
+    def iterator_next(self, s: Node):
+        name = s.fields[0].text
+        source = s.fields[1].text
+        item = iterator_item(self.types[source])
+        target = self.slot(name, item, s.line)
+        result = self.tmp('next.p')
+        self.make_slot(result, item)
+        more = self.label('pulled')
+        self.cond_br(self.iterator_pull(self.slots[source], result), more, 'epilogue')
+        self.place(more)
+        self.store_owned(target, self.iterator_take(result, item))
+
+    def pairing_iterator(self, name: str, args: list[Node], keywords: list[Val], line: int) -> Ex:
+        if name == 'enumerate':
+            if len(args) < 1 or len(args) > 2 or len(keywords) > 1 or (len(keywords) == 1 and (len(args) == 2 or keywords[0].items[0].text != 'start')):
+                raise CompileError('enumerate() takes an iterable and an optional start index', line)
+        elif len(args) < 2 or len(keywords) != 0:
+            raise CompileError('zip() takes two or more iterables and no keyword arguments', line)
+        names: list[str] = []
+        values: list[Ex] = []
+        body: list[Node] = []
+        items: list[Node] = []
+        types: list[str] = []
+        before = len(self.held)
+        count = 1 if name == 'enumerate' else len(args)
+        for i in range(count):
+            value = self.iterable_iterator(self.unwrap(self.expr(args[i]), line), line)
+            source = f'.source{i}'
+            target = f'.item{i}'
+            names.append(source)
+            values.append(value)
+            self.hold(value)
+            items.append(mk('Name', line, [vs(target)]))
+            types.append(iterator_item(value.ty))
+            body.append(mk('IteratorNext', line, [vs(target), vs(source)]))
+        if name == 'enumerate':
+            start = ex('1', 'int')
+            if len(args) == 2:
+                start = self.want(self.expr(args[1], 'int'), 'int', line, 'the enumerate start index')
+            elif len(keywords) == 1:
+                start = self.want(self.expr(val_node(keywords[0].items[1]), 'int'), 'int', line, 'the enumerate start index')
+            names.append('.index')
+            values.append(start)
+            items.insert(0, mk('Name', line, [vs('.index')]))
+            types.insert(0, 'int')
+        self.drop_held(before)
+        body.append(mk('Yield', line, [vn(mk('TupleLit', line, [vnodes(items)]))]))
+        if name == 'enumerate':
+            index = items[0]
+            add = mk('BinOp', line, [vs('+'), vn(index), vn(mk('IntLit', line, [vi(1)]))])
+            body.append(mk('Assign', line, [vn(index), vn(add)]))
+        loop = mk('While', line, [vn(mk('BoolLit', line, [vb(True)])), vnodes(body)])
+        return self.iterator_from_body(values, names, [loop], mtuple_type(types), line)
+
+    def make_iterator(self, symbol: str, values: list[Ex], item: str) -> Ex:
+        args: list[str] = [f'{llvm_type(v.ty)} {v.reg}' for v in values]
+        frame = self.tmp('iterator')
+        self.emit(f'{frame} = call ptr {symbol}({", ".join(args)})')
+        for v in values:
+            self.release(v)
+        return ex(frame, f'Iterator[{item}]')
+
+    def generator_yield(self, s: Node):
+        if self.try_depth != 0:
+            raise CompileError("'yield' cannot be used inside a try block", s.line)
+        v = self.expr(val_node(s.fields[0]), self.generator_item)
+        if v.ty == '':
+            raise CompileError('a generator must yield a value', s.line)
+        if self.generator_item == '':
+            self.generator_item = v.ty
+        v = self.owned(self.want(v, self.generator_item, s.line, 'the yielded value'))
+        self.emit(f'store {llvm_type(v.ty)} {v.reg}, ptr %next')
+        self.awaits += 1
+        self.emit(f'store i64 {self.awaits}, ptr %state.p')
+        self.emit('ret i1 true')
+        self.terminated = True
+        self.place(f'rs.{self.awaits}')
+
+    def iterator_pull(self, holder: str, result: str) -> str:
+        frame = self.tmp('iterator')
+        self.emit(f'{frame} = load ptr, ptr {holder}')
+        address = self.tmp('resume.p')
+        self.emit(f'{address} = getelementptr i64, ptr {frame}, i64 2')
+        resume = self.tmp('resume')
+        self.emit(f'{resume} = load ptr, ptr {address}')
+        more = self.tmp('more')
+        self.emit(f'{more} = call i1 {resume}(ptr {frame}, ptr {result})')
+        self.check_error([])
+        return more
+
+    def iterator_take(self, result: str, item: str) -> Ex:
+        value = self.tmp('item')
+        lt = llvm_type(item)
+        self.emit(f'{value} = load {lt}, ptr {result}')
+        self.emit(f'store {lt} {zero_of(item)}, ptr {result}')
+        return ret_ex(value, item)
+
+    def for_iterator(self, s: Node, iterator: Ex):
+        holder = self.hidden_rc_slot('for.iterator')
+        self.store_owned(holder, iterator)
+        item = iterator_item(iterator.ty)
+        result = self.tmp('next.p')
+        self.make_slot(result, item)
+        target = self.slot(s.fields[0].text, item, s.line)
+        head = self.label('eachiter')
+        body = self.label('eachiterbody')
+        end = self.label('endeachiter')
+        self.br(head)
+        self.place(head)
+        self.cond_br(self.iterator_pull(holder, result), body, end)
+        self.place(body)
+        self.store_owned(target, self.iterator_take(result, item))
+        if self.tracking():
+            self.facts = facts_copy(self.for_body)
+        self.push_loop(end, head)
+        self.block(val_nodes(s.fields[2]))
+        self.loop_depth -= 1
+        if not self.terminated:
+            self.br(head)
+        self.place(end)
+        self.store_owned(holder, ex('null', iterator.ty))
+
+    def iterator_list(self, iterator: Ex) -> Ex:
+        holder = self.hidden_rc_slot('list.iterator')
+        self.store_owned(holder, iterator)
+        item = iterator_item(iterator.ty)
+        result = self.tmp('next.p')
+        self.make_slot(result, item)
+        ty = f'list[{item}]'
+        list_slot = self.hidden_rc_slot('list.items')
+        lst = self.tmp('items')
+        self.emit(f'{lst} = call ptr @tomato_list_new(i64 {self.mod.code_of(ty)})')
+        self.store_owned(list_slot, ex(lst, ty))
+        head = self.label('collectiter')
+        body = self.label('collectiterbody')
+        end = self.label('endcollectiter')
+        self.br(head)
+        self.place(head)
+        self.cond_br(self.iterator_pull(holder, result), body, end)
+        self.place(body)
+        self.push_item(lst, ty, self.iterator_take(result, item))
+        self.br(head)
+        self.place(end)
+        self.store_owned(holder, ex('null', iterator.ty))
+        return self.iterator_take(list_slot, ty)
+
     def for_value(self, s: Node, lst: Ex, vals: Ex | None = None):
         if is_dyn(lst.ty):
             self.for_dyn(s, lst)
+            return
+        if is_iterator(lst.ty):
+            self.for_iterator(s, lst)
             return
         if lst.ty == 'File':
             self.for_file(s, lst)
             return
         if is_class(lst.ty):
             ai = self.mod.find_op(lst.ty[1:], 'iter')
+<<<<<<< HEAD
+            if ai is not None and ai.is_async:
+                raise CompileError("'" + shown(lst.ty) + "' loops over async statuses, so it needs async for\nwrite: async for " + s.fields[0].text + " in ...:", s.line)
+        if is_class(lst.ty) and self.mod.has_op(lst.ty[1:], 'iter'):
+            info = self.mod.find_op(lst.ty[1:], 'iter')
+            if self.is_generator:
+                symbol = self.request_iterator(info, s.line)
+                self.for_iterator(s, self.make_iterator(symbol, [lst], info.ret))
+            else:
+                self.inline_gen(s, info, lst, [], s.line)
+            return
+=======
             if ai is not None:
                 if ai.is_async:
                     raise CompileError("'" + shown(lst.ty) + "' loops over async statuses, so it needs async for\nwrite: async for " + s.fields[0].text + " in ...:", s.line)
                 self.inline_gen(s, ai, lst, [], s.line)
                 return
+>>>>>>> main
         if is_set(lst.ty) or is_dict(lst.ty):
             # a loop over a set or dict walks a snapshot of its keys (P28)
             keys = f'list[{set_elem(lst.ty)}]'
@@ -14462,7 +15173,7 @@ class Gen:
         used = ''
         unwind = ''
         previous_unwind = ''
-        if vals is None and (is_rc(elem) or owns_num(elem)) and not self.is_async and self.gen_n == 0 and not in_nest and self.nest == '' and self.bail == '' and self.borrowed_unwind == '':
+        if vals is None and (is_rc(elem) or owns_num(elem)) and not self.is_async and not self.is_generator and self.gen_n == 0 and not in_nest and self.nest == '' and self.bail == '' and self.borrowed_unwind == '':
             saved_calm = self.calm_types
             self.calm_types = {}
             lent = self.lent_loop_body(stmts, s.fields[0].text)
@@ -14626,8 +15337,22 @@ class Gen:
             self.for_bar(s, it)
             return
         if len(s.fields) > 3:
-            self.for_items(s, it)
-            return
+            if s.fields[3].tag == 'n':
+                fallback = val_node(s.fields[3])
+                call = val_node(fallback.fields[1])
+                for arg in val_nodes(call.fields[1]):
+                    ty = strip_optional(self.peek_type(arg, True))
+                    # Preserve indexed loops over dicts whose keys accept the int loop counter.
+                    if is_dict(ty):
+                        key = dict_key(ty)
+                        if self.mod.assignable('int', key) or (is_union(key) and self.union_member_for('int', key) == 'int'):
+                            continue
+                    if not (is_list(ty) or ty == 'str' or ty == 'bytes' or (is_class(ty) and self.mod.has_op(ty[1:], 'len') and self.mod.has_op(ty[1:], 'get'))):
+                        self.for_stmt(fallback)
+                        return
+            else:
+                self.for_items(s, it)
+                return
         if it.kind == 'Name' and it.fields[0].text in self.slots and is_union(self.types[it.fields[0].text]):
             self.for_union(s, it.fields[0].text)
             return
@@ -14791,6 +15516,10 @@ class Gen:
             self.br(end)
         self.place(end)
         self.drop_lists(in_registers)
+
+def iterator_symbol(info: FuncInfo) -> str:
+    owner = info.owner + '.' if info.owner != '' else ''
+    return '@tomato.iter.' + owner + info.key
 
 def async_symbol(mod: Mod, info: FuncInfo) -> str:
     # the constructor of an async function's task; the resume function is this name followed by .resume
@@ -14989,8 +15718,8 @@ def pure_number(t: str) -> bool:
     return t == 'int' or t == 'float' or t == 'bool' or t == 'U:float;int'
 
 def asks_type(n: Node) -> bool:
-    # is there a test such as `x is int` (or any `in`, or an `is` that is not a test for None) in the tree?
-    if n.kind == 'BinOp' and (n.fields[0].text == 'in' or ((n.fields[0].text == 'is' or n.fields[0].text == 'is not') and not (val_node(n.fields[2]).kind == 'Name' and val_node(n.fields[2]).fields[0].text == 'None'))):
+    # A type test or equality on a union can observe the tag that the float-only copy would remove.
+    if n.kind == 'BinOp' and (n.fields[0].text in ['in', '==', '!='] or ((n.fields[0].text == 'is' or n.fields[0].text == 'is not') and not (val_node(n.fields[2]).kind == 'Name' and val_node(n.fields[2]).fields[0].text == 'None'))):
         return True
     for f in n.fields:
         if asks_type_val(f):
@@ -15466,6 +16195,97 @@ def qualify_worker_starts(mod: Mod):
         for key in mod.worker_value_targets:
             if key in mod.worker_candidates and key not in mod.started_functions:
                 mod.started_functions.append(key)
+
+def compile_iterator(f: Node, mod: Mod, info: FuncInfo) -> str:
+    # A synchronous resume call writes one owned item into its caller's output slot.
+    # State 0 selects the initial entry. A positive state selects a suspension.
+    # State -1 means exhausted and -2 guards a recursive pull of the same frame.
+    mod.cur = info.module
+    mod.tvars = info.targs
+    mark_unset_reads(f)
+    g = Gen()
+    g.mod = mod
+    g.owner = info.access if info.access != '' else info.owner
+    g.fname = trace_name(info)
+    g.is_generator = True
+    g.generator_item = info.ret
+    sym = iterator_symbol(info)
+    cname = sym[len('@tomato.'):]
+    g.frame_code = mod.code_of('@' + cname)
+    cls = f'%class.{g.frame_code}'
+    g.allocas.append(f'  %state.p = getelementptr {cls}, ptr %frame, i32 0, i32 3')
+    names = param_names(f)
+    types = info.ptypes if info.owner == '' else param_types(f, info)
+    sig: list[str] = []
+    for k, name in enumerate(names):
+        g.slot(name, types[k], f.line)
+        sig.append(f'{llvm_type(types[k])} %arg.{name}')
+    g.line = f.line
+    g.place('dispatch')
+    state = g.tmp('state')
+    g.emit(f'{state} = load i64, ptr %state.p')
+    running = g.tmp('running')
+    g.emit(f'{running} = icmp eq i64 {state}, -2')
+    # The rejected recursive call must leave the outer resume's fields intact.
+    g.borrowed_unwind = 'exhausted'
+    g.fail_with(running, 'RuntimeError', 'the iterator is already running')
+    g.borrowed_unwind = ''
+    done = g.tmp('done')
+    g.emit(f'{done} = icmp eq i64 {state}, -1')
+    g.cond_br(done, 'exhausted', 'resume')
+    g.place('resume')
+    g.emit('store i64 -2, ptr %state.p')
+    switch_at = len(g.lines)
+    g.emit('')      # the cases are known after the body has been compiled
+    g.place('start')
+    g.block(val_nodes(f.fields[3]))
+    if not g.terminated:
+        g.br('epilogue')
+    entries: list[str] = [f'i64 {i + 1}, label %rs.{i + 1}' for i in range(g.awaits)]
+    g.lines[switch_at] = f'  switch i64 {state}, label %start [ {" ".join(entries)} ]'
+    g.place('epilogue')
+    for reg in g.rc_slots:
+        g.store_owned(reg, ex('null', 'str'))
+    for reg in g.int_slots:
+        g.store_owned(reg, ex('0', 'int'))
+    for reg in g.float_slots:
+        g.store_owned(reg, ex('0', 'float'))
+    g.emit('store i64 -1, ptr %state.p')
+    g.br('exhausted')
+    g.place('exhausted')
+    g.emit('ret i1 false')
+    fr = ClassInfo()
+    fr.name = cname
+    fr.display = 'Iterator'
+    fr.module = info.module
+    fr.done = True
+    for ty in ['u64', 'u64'] + g.frame_types:
+        field = FieldInfo()
+        field.name = 'f'
+        field.ty = ty
+        fr.fields.append(field)
+    mod.iterator_frames.append(fr)
+    for k, line in enumerate(g.lines):
+        if ' ; @tomato.' in line:
+            g.lines[k] = line[:line.find(' ; @tomato.')]
+    text = f'define i1 {sym}.resume(ptr %frame, ptr %next) {{\nentry:\n'
+    text += '\n'.join(g.allocas) + '\n  br label %dispatch\n' + '\n'.join(g.lines) + '\n}\n'
+    text += f'define ptr {sym}({", ".join(sig)}) {{\nentry:\n'
+    text += f'  %size = ptrtoint ptr getelementptr ({cls}, ptr null, i32 1) to i64\n'
+    text += f'  %f = call ptr @tomato_alloc(i64 %size, i64 {g.frame_code})\n'
+    text += f'  %rf = getelementptr {cls}, ptr %f, i32 0, i32 2\n  store ptr {sym}.resume, ptr %rf\n'
+    for k, name in enumerate(names):
+        text += f'  %pf{k} = getelementptr {cls}, ptr %f, i32 0, i32 {4 + k}\n'
+        ty = types[k]
+        if owns_num(ty):
+            text += f'  %arg.{name}.own = call i64 @{dup_fn(ty)}(i64 %arg.{name})\n  store i64 %arg.{name}.own, ptr %pf{k}\n'
+        else:
+            text += f'  store {llvm_type(ty)} %arg.{name}, ptr %pf{k}\n'
+        if is_rc(ty):
+            text += f'  call void @tomato_retain(ptr %arg.{name})\n'
+    text += '  ret ptr %f\n}\n'
+    info.ret = g.generator_item
+    return text
 
 def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     # an async function becomes a frame (its variables on the heap), a constructor that makes the frame from the arguments,
@@ -16587,6 +17407,8 @@ def function_info(item: Node, mod: Mod, owner: str) -> FuncInfo:
                 raise CompileError(f'an operator or protocol method ({info.op}) cannot be async', item.line)
     if item.fields[2].tag != 'z':
         info.ret = mod.type_name(item.fields[2])
+        if info.is_gen and is_iterator(info.ret):
+            info.ret = iterator_item(info.ret)
         if info.ret == '':
             mod.type_col = 0
             why = mod.unsupported_type(item.fields[2])
@@ -16979,11 +17801,21 @@ def helper_source(mod: Mod, name: str, kind: str, ty: str, line: int) -> str:
         # an item that can be None (a text, a list, an object ...) shows None, else the way its own type is shown inside a container
         return f"{head}    if x is None:\n        return 'None'\n    return " + show_item(mod, strip_optional(ty), 'x', line) + '\n'
     if kind == 'eq':
+        eq_head = f'def {name}(x: int, y: int) -> bool:\n'
+        if is_dict(ty):
+            return eq_head + '    if len(x) != len(y):\n        return False\n    for k, v in x.items():\n        if not _dict_matches(y, k, v):\n            return False\n    return True\n'
+        if is_set(ty):
+            return eq_head + '    if len(x) != len(y):\n        return False\n    for k in x:\n        if not (k in y):\n            return False\n    return True\n'
+        if is_union(ty):
+            body = ''
+            for m in union_members(ty):
+                body += f"    if _isa(x, '{m}'):\n        return _isa(y, '{m}') and _cast(x, '{m}') == _cast(y, '{m}')\n"
+            return eq_head + body + '    return False\n'
         # two tuples of mixed item types, compared item by item
         same: list[str] = []
         for k in range(len(mtuple_items(ty))):
             same.append(f'x[{k}] == y[{k}]')
-        return f'def {name}(x: int, y: int) -> bool:\n    return ' + ' and '.join(same) + '\n'
+        return eq_head + '    return ' + ' and '.join(same) + '\n'
     if is_class(ty):
         et = iter_elem(mod, ty)
         if kind == 'tolist':
@@ -18011,6 +18843,7 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
                 compile_function(f, mod, mod.infos[k])
     # compiling a function can ask for more helper functions, so the list may grow while this runs
     done = 0
+    iter_done = 0
     while True:
         while done < len(mod.extra_funcs):
             extra = mod.infos[len(funcs) + done]
@@ -18019,6 +18852,12 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
             elif not extra.is_gen:
                 compile_function(mod.extra_funcs[done], mod, extra)
             done += 1
+        while iter_done < len(mod.iterator_requests):
+            info = mod.iterator_requests[iter_done]
+            mod.iterator_bodies.append(compile_iterator(mod.node_of(info), mod, info))
+            iter_done += 1
+        if done < len(mod.extra_funcs):
+            continue
         # the constants the program reads are worked out before its entry point runs (D181a); compiling that can ask for more
         if not const_init_round(mod):
             break
@@ -18026,6 +18865,8 @@ def compile_with(mod: Mod, src: str, dir: str, std: str, entry_name: str, mode: 
         if not c.is_closure:
             compile_constructor(c, mod)
     check_frozen_fields(mod)   # includes specializations discovered while compiling bodies
+    mod.classes.extend(mod.iterator_frames)
+    bodies.extend(mod.iterator_bodies)
     for fr in mod.frames:
         mod.classes.append(fr)
     if len(mod.frames) > 0:

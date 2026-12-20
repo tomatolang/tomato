@@ -1,0 +1,16 @@
+def ask() -> str:
+    return input(prompt='sync? ')
+
+@main
+async def main():
+    print(ask())
+    print(await input('async? '))
+    print(input_end())
+
+def input_end() -> str:
+    first = input()
+    try:
+        print(input())
+    catch EOFError:
+        return first + ' EOF'
+    return first

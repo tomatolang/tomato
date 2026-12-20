@@ -1,0 +1,26 @@
+def key(x: int, seen: list[str]) -> int:
+    seen.append(f'key{x}')
+    return x % 2
+
+def item(x: int, seen: list[str]) -> str:
+    seen.append(f'item{x}')
+    return str(x)
+
+async def later(x: int, seen: list[str]) -> str:
+    return item(x, seen)
+
+@main
+async def main():
+    xs = [1, 2, 3, 4]
+    seen: list[str] = []
+    d = {key(x, seen): item(x, seen) for x in xs if x != 2}
+    print(d[1], d[0], len(d), seen)
+
+    src = {'a': 2, 'b': 3}
+    pairs = {v: k for k, v in src.items()}
+    print(pairs[2], pairs[3])
+    empty: dict[int, str | None] = {x: None for x in xs if x < 0}
+    print(len(empty))
+    seen = []
+    values = {key(x, seen): await later(x, seen) for x in xs if x > 2}
+    print(values[1], values[0], seen)

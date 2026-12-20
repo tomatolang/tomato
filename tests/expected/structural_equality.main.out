@@ -1,0 +1,32 @@
+True False
+False True
+False True
+True False
+False True
+True False False False
+True
+True
+True True
+hash failed
+key comparison failed
+False
+value comparison failed
+True 0
+False
+True False
+True False True True True
+False True True True True
+False True False False True
+True False False False False
+False True False False True
+True
+True
+False
+True False
+True False
+False
+value comparison failed
+True False
+True True
+True [1, 2]
+True [1, 2, 3]

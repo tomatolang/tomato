@@ -1,7 +1,12 @@
 # Worker placement through async function values (D185a, D182a): `start serve(name, handle)` is eligible for a worker island when the
 # callback is a named async function or an async lambda whose captures are sendable, and stays on the starter's island when a capture is
+<<<<<<< HEAD
+# mutable. A bound method is checked using its receiver. A start through the value itself (`start h(name)`) is placed on the island that runs it. The suite checks
+# `tomato build --explain-islands` and that the output is the same with one and two workers.
+=======
 # mutable. A nested start through a value inherits the proof of the callback supplied to its caller. The suite checks placement
 # diagnostics and observes the actual crossing through error snapshots with two workers.
+>>>>>>> main
 
 class Box:
     items: list[int]
@@ -68,7 +73,38 @@ async def main():
     print(await t1)
     print(await t2)
     print(await t3)
+<<<<<<< HEAD
+
+    frozen = FrozenHandler('#')
+    m = MutableHandler(box)
+    t4 = start serve('d', frozen.handle)      # allow: unstable
+    t5 = start serve('e', m.handle)           # allow: unstable
+    print(await t4)
+    print(await t5)
+
+@frozen  # allow: unstable
+class FrozenHandler:
+    const suffix: str
+
+    @init
+    def make(self, suffix: str):
+        self.suffix = suffix
+
+    async def handle(self, path: str) -> str:
+        return path + self.suffix
+
+class MutableHandler:
+    box: Box
+
+    @init
+    def make(self, box: Box):
+        self.box = box
+
+    async def handle(self, path: str) -> str:
+        return path + str(len(self.box.items))
+=======
     print(await forward(fail))
     print(await forward(async name -> await fail(name + suffix)))
     print(await forward(async name -> await fail(name + str(len(box.items)))))
     print(await forward_sync(increment))
+>>>>>>> main
