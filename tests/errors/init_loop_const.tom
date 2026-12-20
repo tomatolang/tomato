@@ -1,0 +1,11 @@
+class Value:
+    const n: int = 0
+
+    @init
+    def make(self, times: int):
+        for i in range(times):
+            self.n = i
+
+@main
+def main():
+    print(Value(2).n)

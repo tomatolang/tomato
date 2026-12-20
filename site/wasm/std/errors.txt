@@ -756,12 +756,15 @@ ValueError an event name or id cannot hold a line break
 ValueError the stream is done: write after done()
 ValueError this request already has a stream
 HTTPError the handler started a stream and then gave another response or failed (the server closes the connection)
-<<<<<<< HEAD
+CompileError a value of type {} may be None where {} is needed
 CompileError a call can spread only one fixed-length tuple
 CompileError a generator must yield a value
 CompileError enumerate() takes an iterable and an optional start index
 CompileError zip() takes two or more iterables and no keyword arguments
 CompileError {} is not a synchronous iterable
-=======
-CompileError a value of type {} may be None where {} is needed
->>>>>>> main
+RuntimeError const field is already set or outside its initializer
+CompileError initializer can finish without setting field '{}'
+CompileError field '{}' may be read before initialization
+CompileError initializer may set const field '{}' more than once
+CompileError an initializer must keep its original 'self'
+CompileError an initializer that sets fields needs 'self' as its first parameter

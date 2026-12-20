@@ -1,0 +1,17 @@
+class Parent:
+    name: str
+
+    @init
+    def make(self, name: str):
+        self.name = name
+
+class Child(Parent):
+    age: int = 0
+
+    @init
+    def create(self):
+        self.age = 2
+
+@main
+def main():
+    print(Child().name)

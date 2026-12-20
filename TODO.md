@@ -25,8 +25,3 @@
 - Let any and all consume boolean iterators
   Generator expressions now produce iterators for `for` and `list()`. The review's `any(x < 0 for x in xs)` example still needs `any(list(x < 0 for x in xs))` because `any` and `all` take boolean lists. Extend these built-ins with short-circuit iterator consumption as its own API decision.
   Source: [Add missing Python lookalikes](byre-app://task/tsknNvnrvmWxib?server=https://byre-biggie-davis.tailcecab.ts.net)
-- Reject an @init path that leaves a field unset (D12x), so an unset str or list cannot crash and an unset int cannot read as 0
-  D12x requires a compile error when `@init` sets a field on only some paths. `tests/known_gaps/should_reject_init_unset_field` is still accepted, and it only prints a field that was set. On a debug build of current main, an unset `int` field reads as 0, and reading an unset `str` or taking `len` of an unset `list` exits 139 with empty stdout and stderr. Implement the flow check, and make the gap program read the skipped field so a crash fails the suite.
-  Source: [Tomato analysis: Grok](byre-app://task/tskIkRRaeORDHC?server=https://byre-biggie-davis.tailcecab.ts.net)
-  Until the flow check lands, null-check reference field reads the way locals already are (E658), so the crash becomes a catchable error; the release build exits 133 on the same program.
-  Source: [Tomato analysis: Opus](byre-app://task/tskJgfgisEgOHp?server=https://byre-biggie-davis.tailcecab.ts.net)

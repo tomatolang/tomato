@@ -102,7 +102,7 @@ A new placeholder may be added to this file only on the unstable list. Row numbe
 | P3 | settled by D19b | D19b |
 | P13 | float literals exist | P55 (D41a) |
 | P15 | deferred for 1.x (Davis, 2026-12-19): a class call constructs. `Circle(s)` with `s: Shape` is E128 and an interface value is not converted (E324). `if s is Circle:` and `if n is Tag:` narrow. An `@init` that already accepts the parent still runs. Checked conversion waits for a later major version | D12az, D12ba, D12bh; the specification's Types row; `tests/known_gaps` |
-| P16 | not built: the compiler accepts an `@init` that leaves a field unset on some path. The rule is decided; making the compiler reject such a program is a bug fix, so it needs a minor release (Breaking changes) | D12x; `tests/known_gaps/should_reject_init_unset_field`; the specification's Checks row |
+| P16 | enforced after 1.1.0: an `@init` must set each field without a starting value on every successful path. Enforcing this decided rule was outside the 1.x compatibility promise and requires a minor release (Breaking changes) | D12x; `tests/errors/init_unset_field`; the specification's Checks row |
 | P18 | every combination now has its own compile error (chained comparisons E199, calling a variable `tests/errors/call_a_variable`, the `@add` shapes `tests/errors/marker_*`), none stops as "not decided"; a meaning given to one later only turns an error into a program | `docs/errors.md`; `tests/errors`, `tests/negative` |
 | P19 | describes the retired Python interpreter; the compiler checks every type before the program runs | D04a; the specification's Checks row |
 | P35 | prototype only (`tomato bundle`) | D46a; `tomato build` |

@@ -1,0 +1,12 @@
+class Value:
+    const n: int = 0
+
+    @init
+    def make(self, twice: bool):
+        self.n = 1
+        if twice:
+            self.n = 2
+
+@main
+def main():
+    print(Value(True).n)

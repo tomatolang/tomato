@@ -1,0 +1,10 @@
+class Value:
+    n: int
+
+    @init
+    def make():
+        pass
+
+@main
+def main():
+    print(Value().n)

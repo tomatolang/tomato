@@ -1,0 +1,7 @@
+class Bag:
+    def first[T](self, xs: list[T]) -> T:
+        return xs[0]
+
+@main
+def main():
+    print(Bag().first([1]))

@@ -11,7 +11,9 @@ Today's programs:
 
 | Program | Rule | What happens now |
 | --- | --- | --- |
-| `should_reject_init_unset_field` | D12x | a field `@init` sets on only some paths is accepted |
+| `should_reject_dead_conversion_overflow` | D05x, D40a | `uint[length=8](300)` in a dead branch is accepted |
+| `should_reject_dead_division_overflow` | D05ag, D40a | `10 ** 400 / 1` in a dead branch is accepted |
+| `should_reject_dead_rational_zero` | D05ap, D40a | `rational(1, 0)` in a dead branch is accepted |
 | `should_work_union_entry_input` | D28b | E157: entry inputs must be `int`, `bool` or `str` |
 | `should_work_interface_intersection` | D23h | `Named & Measured` as a parameter type gives E313 |
 | `should_work_class_conversion` | D12az | `Circle(s)` with `s: Shape` gives E128 (the provisional row P15 was removed in the triage, D109a) |
@@ -35,4 +37,4 @@ Cases the deleted Python test suite covered that are not yet expressible here, k
 (they remain in git history under `tests/`): constant overflow of fixed-width arithmetic in dead branches and in
 nested expressions (D05v-x), `rational` construction and reduction rules (D05am-ar, subject to the 1.x runtime rule for zero denominators), float rounding and signs of zero for `/` (D05ad–aj, as updated by D77a and D77b), integer conversions between widths (D05o-r), union entry-point inputs (D28b), intersection
 types (D23h), `x is Type` for classes, interfaces and plain int (D23f, D23i), tuple immutability and keyword-argument errors
-(D39a), module-private names and import cycles (D24), `@init` flow analysis (D12x), and the compile-time cycle notice.
+(D39a), module-private names and import cycles (D24), and the compile-time cycle notice.

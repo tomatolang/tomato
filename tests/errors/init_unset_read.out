@@ -1,0 +1,6 @@
+error[E767]: field 'n' may be read before initialization
+ --> tests/errors/init_unset_read.tom:6:14
+  |
+6 |         self.n = self.n + 1
+  |              ^
+  = help: set self.n before reading it, or give the field a starting value

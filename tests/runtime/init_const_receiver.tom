@@ -1,0 +1,42 @@
+import asyncio
+
+class Card:
+    const n: int
+
+    @init
+    def make(self, n: int, old: Card | None = None):
+        if old is not None:
+            alias = old
+            alias.n = 0
+        self.n = n
+
+class Repeated(Card):
+    @init
+    def create(self):
+        Card.make(self, 3)
+        Card.make(self, 4)
+
+@main
+def main():
+    a = Card(7)
+    try:
+        _bad = Card(8, a)
+    catch RuntimeError as e:
+        print(e.id, a.n)
+    try:
+        a.make(2)
+    catch RuntimeError as e:
+        print(e.id, a.n)
+    print(Card(9).n)
+    try:
+        _repeated = Repeated()
+    catch RuntimeError as e:
+        print(e.id)
+
+    q = asyncio.Queue[int](1)
+    try:
+        q.make(2)
+        assert False
+    catch RuntimeError as e:
+        assert e.id == 'E765'
+    assert q.maxsize == 1

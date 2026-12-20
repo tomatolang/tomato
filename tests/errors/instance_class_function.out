@@ -1,0 +1,6 @@
+warning: 'bump' has no 'self' parameter, but this call passes an instance
+ --> tests/errors/instance_class_function.tom:8:7
+  |
+8 |     c.bump()
+  |       ^^^^
+  = help: add 'self' as the first parameter for an instance method, or move the function out of the class

@@ -1,0 +1,12 @@
+class Value:
+    n: int
+
+    @init
+    def make(self, skip: bool):
+        if skip:
+            return
+        self.n = 1
+
+@main
+def main():
+    print(Value(True).n)

@@ -1,0 +1,5 @@
+error[E770]: an initializer that sets fields needs 'self' as its first parameter
+ --> tests/errors/init_missing_self.tom:5:5
+  |
+5 |     def make():
+  |     ^^^^^^^^^^^

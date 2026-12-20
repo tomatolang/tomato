@@ -1,0 +1,6 @@
+error[E768]: initializer may set const field 'n' more than once
+ --> tests/errors/init_loop_const.tom:7:18
+  |
+7 |             self.n = i
+  |                  ^
+  = help: make the assignments mutually exclusive, or calculate the value and assign it once

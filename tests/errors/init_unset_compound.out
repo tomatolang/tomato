@@ -1,0 +1,6 @@
+error[E767]: field 'count' may be read before initialization
+ --> tests/errors/init_unset_compound.tom:6:14
+  |
+6 |         self.count += 1
+  |              ^^^^^
+  = help: set self.count before reading it, or give the field a starting value

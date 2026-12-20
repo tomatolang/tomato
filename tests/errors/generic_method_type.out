@@ -1,0 +1,6 @@
+error[E314]: this return type is not supported
+ --> tests/errors/generic_method_type.tom:2:5
+  |
+2 |     def first[T](self, xs: list[T]) -> T:
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: generic methods are not implemented; put the type parameter on the class or use a generic function outside it

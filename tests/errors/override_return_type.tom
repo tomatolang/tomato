@@ -1,0 +1,11 @@
+class Animal:
+    def mate(self) -> Animal:
+        return Animal()
+
+class Dog(Animal):
+    override def mate(self) -> Dog:
+        return Dog()
+
+@main
+def main():
+    print(Dog().mate() is Dog)

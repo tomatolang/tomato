@@ -220,6 +220,54 @@ static inline int is_shared(Hdr *h) {
 }
 #define F_BUFFERED (1LL << 35)   /* in the collector's list of possible cycle roots */
 #define F_DEAD (1LL << 36)       /* reference count reached 0 while buffered: freed by the collector */
+#define F_INIT_FIELDS (1LL << 42) /* constructor is running, or it raised after the object escaped */
+
+/* Linked only while a synchronous constructor runs. The compiler supplies
+ * stack storage for the frame and one zeroed write flag per instance field.
+ * Field offsets are inherited as a prefix, including private fields. */
+typedef struct InitFields InitFields;
+struct InitFields {
+    Hdr *object;
+    uint8_t *written;
+    InitFields *previous;
+};
+static WORKER_LOCAL InitFields *init_fields;
+
+void tomato_init_fields_enter(Hdr *object, InitFields *frame, uint8_t *written, int64_t count) {
+    memset(written, 0, (size_t)count);
+    *frame = (InitFields){object, written, init_fields};
+    init_fields = frame;
+    object->type |= F_INIT_FIELDS;
+}
+
+void tomato_init_fields_leave(InitFields *frame, int32_t complete) {
+    init_fields = frame->previous;
+    if (complete) frame->object->type &= ~F_INIT_FIELDS;
+}
+
+static InitFields *init_fields_for(Hdr *object) {
+    for (InitFields *frame = init_fields; frame; frame = frame->previous)
+        if (frame->object == object) return frame;
+    return NULL;
+}
+
+int32_t tomato_init_field_set(Hdr *object, int64_t index) {
+    InitFields *frame = init_fields_for(object);
+    return frame && frame->written[index];
+}
+
+void tomato_init_write_field(Hdr *object, int64_t index) {
+    InitFields *frame = init_fields_for(object);
+    if (frame) frame->written[index] = 1;
+}
+
+int32_t tomato_init_write_const(Hdr *object, Hdr *self, int64_t index) {
+    InitFields *frame = init_fields;
+    if (object != self || !frame || frame->object != object || frame->written[index]) return 0;
+    frame->written[index] = 1;
+    return 1;
+}
+
 enum { BLACK = 0, GRAY = 1, WHITE = 2, PURPLE = 3 };
 static int hcolor(Hdr *h) { return (int)((h->type >> 32) & 3); }
 static void set_color(Hdr *h, int col) { h->type = (h->type & ~(3LL << 32)) | ((int64_t)col << 32); }

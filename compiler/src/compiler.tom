@@ -10,6 +10,7 @@ from parser import Node, Val, parse, path_text, is_operator_marker, ParseError, 
 from lexer import LexError, parse_format_spec
 from diag import Diagnostic, format_error, closest, first_quoted
 from lint import lint_items, falls_through, builtin_names, builtin_class_names, reserved_symbol_alias, catch_name_read, mark_unset_reads
+from initflow import check_init_flow
 from modnames import std_modules
 from unstable import unstable_rows
 from deprecated import deprecated_rows
@@ -1438,6 +1439,7 @@ class FuncInfo:
     has_kwargs: bool = False
     defaults: list[Node] = []     # the default values of the last parameters, in order
     is_init: bool = False
+    has_receiver: bool = False
     op: str = ''           # the operator a method implements (@add and the other operator markers), or ''
     is_override: bool = False
     is_private: bool = False
@@ -3551,12 +3553,12 @@ class Gen:
                 return False
         return True
 
-    def check_set(self, reg: str, name: str):
+    def check_set(self, reg: str, name: str, live: list[Ex] = []):
         # a read of a reference variable that no assignment may have reached (lint.mark_unset_reads): its slot is still empty on some path, and
         # the program stops with an error that can be caught, not a crash on the empty slot (D137a)
         bad = self.tmp('unset')
         self.emit(f'{bad} = icmp eq ptr {reg}, null')
-        self.fail_with(bad, 'RuntimeError', f"this variable has no value yet: '{name}' is read where no assignment to it has run")
+        self.fail_with(bad, 'RuntimeError', f"this variable has no value yet: '{name}' is read where no assignment to it has run", live)
 
     def expr_b(self, n: Node, others: list[Node]) -> Ex:
         # like expr, but a local variable is lent without a retain; release() ignores the result. others are the expressions
@@ -4232,6 +4234,8 @@ class Gen:
     # ---- small instructions
     def truth(self, e: Ex, line: int) -> str:
         e = self.want(e, 'bool', line, 'a condition')
+        if self.in_init and e.reg in ['0', '1']:
+            return 'true' if e.reg == '1' else 'false'
         r = self.tmp('cond')
         self.emit(f'{r} = icmp ne i64 {e.reg}, 0')
         return r
@@ -6914,6 +6918,12 @@ class Gen:
         self.store_item(lt, v, slot)
 
     def field_addr(self, obj: Ex, name: str, line: int, assigned: Ex | None = None) -> str:
+        idx = self.checked_field_index(obj, name, line, assigned)
+        addr = self.tmp('fld')
+        self.emit(f'{addr} = getelementptr %class.{self.mod.code_of(obj.ty)}, ptr {obj.reg}, i32 0, i32 {str(idx + 2)}')
+        return addr
+
+    def checked_field_index(self, obj: Ex, name: str, line: int, assigned: Ex | None = None) -> int:
         if not is_class(obj.ty):
             raise CompileError(f'a value of type {shown(obj.ty)} has no fields', line)
         c = self.mod.find_class(obj.ty[1:], line)
@@ -6940,13 +6950,59 @@ class Gen:
             self.emit(f'{sealed} = and i64 {flags}, {FROZEN_INSTANCE}')
             self.emit(f'{bad} = icmp ne i64 {sealed}, 0')
             self.fail_if(bad, f"frozen instance field '{name}' cannot be changed", [obj, assigned])
-        addr = self.tmp('fld')
-        self.emit(f'{addr} = getelementptr %class.{self.mod.code_of(obj.ty)}, ptr {obj.reg}, i32 0, i32 {str(idx + 2)}')
-        return addr
+        fld = c.fields[idx]
+        if assigned is not None and fld.is_const:
+            self.mod.declare('declare i32 @tomato_init_write_const(ptr, ptr, i64)')
+            ok = self.tmp('constwrite')
+            self.emit(f'{ok} = call i32 @tomato_init_write_const(ptr {obj.reg}, ptr %arg.self, i64 {idx})')
+            bad = self.tmp('bad')
+            self.emit(f'{bad} = icmp eq i32 {ok}, 0')
+            self.fail_if(bad, f"const field is already set or outside its initializer: '{name}'", [obj, assigned])
+        elif fld.default is None and not c.is_closure:
+            self.check_init_field(obj, idx, name, assigned is not None)
+        return idx
+
+    def check_init_field(self, obj: Ex, idx: int, name: str, writing: bool):
+        header = self.tmp('header')
+        flags = self.tmp('flags')
+        tagged = self.tmp('initializing')
+        active = self.tmp('active')
+        check = self.label('initfield')
+        done = self.label('fieldready')
+        self.emit(f'{header} = getelementptr i64, ptr {obj.reg}, i32 1')
+        self.emit(f'{flags} = load i64, ptr {header}')
+        self.emit(f'{tagged} = and i64 {flags}, {INIT_FIELDS}')
+        self.emit(f'{active} = icmp ne i64 {tagged}, 0')
+        self.cold_br(active, check, done)
+        self.place(check)
+        if writing:
+            self.mod.declare('declare void @tomato_init_write_field(ptr, i64)')
+            self.emit(f'call void @tomato_init_write_field(ptr {obj.reg}, i64 {idx})')
+        else:
+            self.mod.declare('declare i32 @tomato_init_field_set(ptr, i64)')
+            present = self.tmp('present')
+            self.emit(f'{present} = call i32 @tomato_init_field_set(ptr {obj.reg}, i64 {idx})')
+            bad = self.tmp('bad')
+            self.emit(f'{bad} = icmp eq i32 {present}, 0')
+            self.fail_with(bad, 'RuntimeError', f"this variable has no value yet: '{name}' is read where no assignment to it has run", [obj])
+        self.br(done)
+        self.place(done)
+
+    def init_field_event(self, base: Node, name: str, kind: str, line: int):
+        if self.in_init and base.kind == 'Name' and base.fields[0].text == 'self':
+            idx = field_position(self.mod.find_class(self.owner, line), name)
+            if idx >= 0:
+                self.emit(f'; init-flow {kind} {idx} {line}')
 
     def field_type(self, obj: Ex, name: str, line: int) -> str:
         c = self.mod.find_class(obj.ty[1:], line)
         return c.fields[self.mod.field_index(c, name, line)].ty
+
+    def check_field_set(self, obj: Ex, name: str, field: Ex, line: int):
+        if is_rc(field.ty) and self.not_none_type(field.ty):
+            c = self.mod.find_class(obj.ty[1:], line)
+            if c.fields[self.mod.field_index(c, name, line)].default is None:
+                self.check_set(field.reg, name, [obj])
 
     def check_field_access(self, obj: Ex, name: str, writing: bool, line: int):
         # private fields belong to their class (D12ac, D12r); a const field is set only by its own class's @init (D12o)
@@ -6987,7 +7043,9 @@ class Gen:
                     self.raw_float = raw
                     return self.bound_method(obj, method, n.line)
             self.check_field_access(obj, name, False, n.line)
+            self.init_field_event(base, name, 'read', n.line)
         if name == 'maxsize' and self.mod.native_queue_layout(obj.ty[1:]):
+            self.checked_field_index(obj, name, n.line)
             self.mod.declare('declare i64 @tomato_queue_limit(ptr)')
             limit = self.tmp('limit')
             self.emit(f'{limit} = call i64 @tomato_queue_limit(ptr {obj.reg})')
@@ -7004,6 +7062,7 @@ class Gen:
             result = ex(field, ft)
             self.retain(result)
             self.emit(f'call void @tomato_socket_leave(ptr {guard})')
+            self.check_field_set(obj, name, result, n.line)
             self.release(obj)
             return self.need_small(result)
         lent =obj.reg.startswith('%bl.') and ((lend and owns_num(ft)) or (as_base and is_rc(ft)))
@@ -7014,6 +7073,7 @@ class Gen:
             return e
         self.emit(f'{v} = load {llvm_type(ft)}, ptr {addr}')
         e = ex(v, ft)
+        self.check_field_set(obj, name, e, n.line)
         if is_fn(ft) and obj.ty + '.' + name in self.mod.capture_sources:
             e.closure = self.mod.capture_sources[obj.ty + '.' + name]
         if self.bail != '' and ft == 'int':
@@ -7031,7 +7091,8 @@ class Gen:
         return e
 
     def assign_field(self, s: Node, target: Node):
-        obj = self.unwrap(self.expr_b(val_node(target.fields[0]), [val_node(s.fields[1])]), s.line)
+        base = val_node(target.fields[0])
+        obj = self.unwrap(self.expr_b(base, [val_node(s.fields[1])]), s.line)
         name = target.fields[1].text
         if is_class(obj.ty):
             self.check_field_access(obj, name, True, s.line)
@@ -7043,12 +7104,15 @@ class Gen:
         v = self.want(v, ft, s.line, 'the assigned value')
         self.drop_held(held_before)
         if name == 'maxsize' and self.mod.native_queue_layout(obj.ty[1:]):
+            self.checked_field_index(obj, name, s.line, v)
             self.mod.declare('declare void @tomato_queue_set_limit(ptr, i64)')
             self.emit(f'call void @tomato_queue_set_limit(ptr {obj.reg}, i64 {v.reg})')
+            self.init_field_event(base, name, 'write', s.line)
             self.release(v)
             self.release(obj)
             return
         addr = self.field_addr(obj, name, s.line, v)
+        self.init_field_event(base, name, 'write', s.line)
         if self.mod.threaded and self.mod.guarded_receiver(obj.ty[1:]):
             guard = self.socket_enter(obj.reg)
             if is_rc(ft):
@@ -7058,14 +7122,15 @@ class Gen:
             self.emit(f'call void @tomato_socket_leave(ptr {guard})')
             self.release(obj)
             return
-        base = val_node(target.fields[0])
         if self.bail != '' and v.ty == 'float' and v.fin and base.kind == 'Name' and base.fields[0].text + '.' + name in self.chain_raw:
             # b.x = b.x + ... in the fast copy of a loop nest: the chain read the old value as one of its leaves, and its result
             # is finite only when that was a finite double, which owns nothing
             self.store_owned(addr, v, True)
             self.release(obj)
             return
-        self.store_owned(addr, v, (v.ty == 'int' and self.old_is_small(addr, [v, obj])) or (v.ty == 'float' and self.old_is_plain(addr, [v, obj])))
+        c = self.mod.find_class(obj.ty[1:], s.line)
+        constant = c.fields[field_position(c, name)].is_const
+        self.store_owned(addr, v, not constant and ((v.ty == 'int' and self.old_is_small(addr, [v, obj])) or (v.ty == 'float' and self.old_is_plain(addr, [v, obj]))))
         self.release(obj)
 
     def save_compound_value(self, value: Ex, source: Node, suspended: list[Ex], spill: bool) -> Node:
@@ -7182,6 +7247,8 @@ class Gen:
             saved_target.col = target.col
             saved_target.end = target.end
 
+        if target.kind == 'Attr':
+            self.init_field_event(val_node(target.fields[0]), target.fields[1].text, 'read', s.line)
         old = self.save_compound_value(self.expr(saved_target), target, suspended, spill)
         if spill:
             rhs = self.lift_compound_part(rhs)
@@ -7192,6 +7259,7 @@ class Gen:
             self.assign_item(assign, saved_target)
         elif target.kind == 'Attr':
             self.assign_field(assign, saved_target)
+            self.init_field_event(val_node(target.fields[0]), target.fields[1].text, 'write', s.line)
         else:
             self.stmt_kind(assign)
 
@@ -9711,9 +9779,10 @@ class Gen:
             if self.mod.check_workers or self.mod.explain_islands:
                 self.fresh_reason = 'the call target is selected at runtime'
             result_ty = fn_value_result(fv.ty)
-            if self.mod.check_workers and fv.closure is not None:
+            closure = fv.closure
+            if self.mod.check_workers and closure is not None:
                 self.fresh_indirect = True
-                self.fresh_callbacks = [fv.closure]
+                self.fresh_callbacks = [closure]
                 if not self.mod.sendable_value(result_ty):
                     self.fresh_indirect = False
                     self.fresh_reason = f'the result has island-local type {shown(result_ty)}'
@@ -9759,6 +9828,15 @@ class Gen:
         keywords = self.kw
         self.kw = []
         values = self.bind_call_args(info, receiver, args, keywords, line)
+        if self.mod.check_workers and info.module == 'httpserver' and info.name == 'serve' and not self.mod.sendable_value(values[1].ty):
+            app = values[1].ty
+            help_text = 'use an @frozen app with const, sendable fields to make its connections eligible for worker islands'
+            if is_class(app):
+                for field in self.mod.find_class(app[1:], line).fields:
+                    if not field.is_const or not self.mod.sendable_value(field.ty):
+                        help_text = f"field '{field.name}' needs to be const and sendable for the app to be @frozen\n" + help_text
+                        break
+            self.warn_line(line, f'httpserver.serve handles connections on one island because its app has island-local type {shown(app)}\n{help_text}\nuse --explain-islands for placement details', 'pinned-start')
         parts: list[str] = [f'{llvm_type(v2.ty)} {v2.reg}' for v2 in values]
         if symbol.startswith('@') and not info.is_async and has_small(self.mod, info):
             all_small = True
@@ -9782,20 +9860,34 @@ class Gen:
             self.fresh_frame = True
             self.fresh_reg = fr
             self.fresh_target = ''
+            self.fresh_indirect = False
             self.fresh_callbacks = []
-            if self.mod.explain_islands:
+            if self.mod.check_workers or self.mod.explain_islands:
                 self.fresh_reason = 'the call target is selected at runtime'
                 if symbol.startswith('@') and receiver.ty != '' and not self.mod.sendable_value(receiver.ty):
                     self.fresh_reason = f'the receiver has island-local type {shown(receiver.ty)}'
-            if self.mod.check_workers and symbol.startswith('@') and (receiver.ty == '' or self.mod.sendable_value(receiver.ty)):
-                self.fresh_target = symbol
+            if self.mod.check_workers and symbol.startswith('@'):
+                known = True
                 for argument in values:
                     if is_fn(argument.ty):
-                        if argument.closure is None:
-                            self.fresh_target = ''
+                        closure = argument.closure
+                        if closure is None:
+                            known = False
                             self.fresh_reason = 'the callback target or its captures are unknown'
                             break
-                        self.fresh_callbacks.append(argument.closure)
+                        self.fresh_callbacks.append(closure)
+                if known and (receiver.ty == '' or self.mod.sendable_value(receiver.ty)):
+                    self.fresh_target = symbol
+                if known and len(self.fresh_callbacks) > 0:
+                    proof = WorkerCall()
+                    proof.target = symbol
+                    proof.scope = self.worker_scope
+                    proof.arguments = self.fresh_callbacks
+                    self.worker_calls[fr] = proof
+                    index = len(self.mod.worker_calls)
+                    self.mod.worker_calls.append(proof)
+                    if self.mod.threaded:
+                        self.emit(f'; worker arguments {index} {fr}')
             return ex(fr, task_type_of(info))
         if info.ret == '':
             self.emit(text)
@@ -9914,79 +10006,7 @@ class Gen:
             values.append(self.build_tuple(info.ptypes[nfixed], extra))
         if info.has_kwargs:
             values.append(self.build_kwargs(info.ptypes[-1], extra_names, extra_values))
-<<<<<<< HEAD
         return values
-=======
-        if self.mod.check_workers and info.module == 'httpserver' and info.name == 'serve' and not self.mod.sendable_value(values[1].ty):
-            app = values[1].ty
-            help_text = 'use an @frozen app with const, sendable fields to make its connections eligible for worker islands'
-            if is_class(app):
-                for field in self.mod.find_class(app[1:], line).fields:
-                    if not field.is_const or not self.mod.sendable_value(field.ty):
-                        help_text = f"field '{field.name}' needs to be const and sendable for the app to be @frozen\n" + help_text
-                        break
-            self.warn_line(line, f'httpserver.serve handles connections on one island because its app has island-local type {shown(app)}\n{help_text}\nuse --explain-islands for placement details', 'pinned-start')
-        parts: list[str] = [f'{llvm_type(v2.ty)} {v2.reg}' for v2 in values]
-        if symbol.startswith('@') and not info.is_async and has_small(self.mod, info):
-            all_small = True
-            for v0 in values:
-                if v0.ty == 'int' and not v0.small and not small_text(v0.reg):
-                    all_small = False
-            if all_small:
-                symbol += '.small'
-        text = 'call ' + self.ret_llvm(info) + ' ' + symbol + '(' + ', '.join(parts) + ')'
-        result = ex('', '')
-        if info.is_async:
-            fr = self.tmp('frame')
-            self.emit(fr + ' = call ptr ' + symbol + '(' + ', '.join(parts) + ')')
-            for v4 in values:
-                self.release(v4)
-            # the line of the call goes in the field that holds an error line once the task fails (nothing reads it before):
-            # _site() gives it back, and a deadlock report names it
-            self.emit(f'store i64 {line}, ptr {self.frame_field(fr, 4, "u64")}')
-            self.fresh_frame = True
-            self.fresh_reg = fr
-            self.fresh_target = ''
-            self.fresh_indirect = False
-            self.fresh_callbacks = []
-            if self.mod.check_workers or self.mod.explain_islands:
-                self.fresh_reason = 'the call target is selected at runtime'
-                if symbol.startswith('@') and receiver.ty != '' and not self.mod.sendable_value(receiver.ty):
-                    self.fresh_reason = f'the receiver has island-local type {shown(receiver.ty)}'
-            if self.mod.check_workers and symbol.startswith('@'):
-                known = True
-                for argument in values:
-                    if is_fn(argument.ty):
-                        closure = argument.closure
-                        if closure is None:
-                            known = False
-                            self.fresh_reason = 'the callback target or its captures are unknown'
-                            break
-                        self.fresh_callbacks.append(closure)
-                if known and (receiver.ty == '' or self.mod.sendable_value(receiver.ty)):
-                    self.fresh_target = symbol
-                if known and len(self.fresh_callbacks) > 0:
-                    proof = WorkerCall()
-                    proof.target = symbol
-                    proof.scope = self.worker_scope
-                    proof.arguments = self.fresh_callbacks
-                    self.worker_calls[fr] = proof
-                    index = len(self.mod.worker_calls)
-                    self.mod.worker_calls.append(proof)
-                    if self.mod.threaded:
-                        self.emit(f'; worker arguments {index} {fr}')
-            return ex(fr, task_type_of(info))
-        if info.ret == '':
-            self.emit(text)
-        else:
-            r = self.tmp('call')
-            self.emit(f'{r} = {text}')
-            result = ret_ex(r, info.ret)
-        self.check_error(values, symbol, info.module)
-        for v3 in values:
-            self.release(v3)
-        return self.need_small(result)
->>>>>>> main
 
     def build_tuple(self, t: str, items: list[Ex]) -> Ex:
         lst = self.tmp('varargs')
@@ -10147,7 +10167,14 @@ class Gen:
         obj = self.expr(args[0])
         if not self.mod.subclass(obj.ty, '@' + cls):
             raise CompileError(f"the first argument must be a '{cls}' object", n.line)
-        return self.call_function(info, function_symbol(self.mod, info), obj, args[1:], n.line)
+        result = self.call_function(info, function_symbol(self.mod, info), obj, args[1:], n.line)
+        recv = args[0]
+        if self.in_init and info.is_init and recv.kind == 'Name' and recv.fields[0].text == 'self' and info.owner != self.owner and self.mod.subclass('@' + self.owner, '@' + info.owner):
+            parent = self.mod.find_class(info.owner, n.line)
+            for idx, fld in enumerate(parent.fields):
+                if fld.default is None:
+                    self.emit(f'; init-flow parent {idx} {n.line}')
+        return result
 
     def method_call(self, n: Node, f: Node) -> Ex:
         name = f.fields[1].text
@@ -10209,8 +10236,13 @@ class Gen:
             return self.call_function(req, self.dispatch(obj, name), obj, args, n.line)
         if is_class(obj.ty) and field_position(self.mod.find_class(obj.ty[1:], n.line), name) >= 0 and is_fn(self.field_type(obj, name, n.line)):
             fvt = self.field_type(obj, name, n.line)
+            if n.kind == 'Call':
+                callee = val_node(n.fields[0])
+                if callee.kind == 'Attr':
+                    self.init_field_event(val_node(callee.fields[0]), name, 'read', n.line)
             fv = self.tmp('fv')
             self.emit(f'{fv} = load ptr, ptr {self.field_addr(obj, name, n.line)}')
+            self.check_field_set(obj, name, ex(fv, fvt), n.line)
             self.retain(ex(fv, fvt))          # the object may go now; the call keeps the function value (and what it captured) alive
             self.release(obj)
             callback = ex(fv, fvt)
@@ -10221,6 +10253,8 @@ class Gen:
             info = self.mod.find_method(obj.ty[1:], name, n.line)
             if info.is_private and self.owner != info.owner:
                 raise CompileError(f"the method '{name}' is private to class '{info.owner}'\nonly its own methods can call it", n.line)
+            if not info.has_receiver:
+                self.warn_line(n.line, f"'{name}' has no 'self' parameter, but this call passes an instance\nadd 'self' as the first parameter for an instance method, or move the function out of the class", 'class-function')
             return self.call_function(info, self.method_symbol(obj, info), obj, args, n.line)
         raise CompileError(self.no_method(name, obj.ty), n.line)
 
@@ -10793,7 +10827,6 @@ class Gen:
         self.release(mode)
         return ex(r, 'File')
 
-<<<<<<< HEAD
     def input_call(self, args: list[Node], keywords: list[Val], line: int) -> Ex:
         if self.is_async and self.gen_n == 0:
             raise CompileError("input() is async, so it must be awaited\nwrite: await input(prompt)  inside an async def", line)
@@ -10811,12 +10844,6 @@ class Gen:
         self.emit(f'{r} = call ptr @tomato_input(ptr {prompt.reg})')
         self.release(prompt)
         return self.input_result(r)
-=======
-    def input_call(self, args: list[Node], line: int) -> Ex:
-        if self.is_async:
-            raise CompileError("input() is async, so it must be awaited\nwrite await input(prompt)", line)
-        raise CompileError("input() is async, so it must be awaited\nwrite await input(prompt) and change the enclosing def to async def, for example async def main()", line)
->>>>>>> main
 
     # ---- async: an async function runs as a frame (see compile_async_function); await and yield are the places it can stop and go on later
     def frame_field(self, h: str, k: int, ty: str) -> str:
@@ -12787,6 +12814,8 @@ class Gen:
                 else:
                     self.emit(f'store {llvm_type(v.ty)} {v.reg}, ptr %retval')
             self.run_finallies(self.try_depth)
+            if self.in_init:
+                self.emit(f'; init-flow exit 0 {s.line}')
             self.br('epilogue')
         elif k == 'Raise':
             if val_node(s.fields[0]).kind == 'Reraise':
@@ -15109,7 +15138,6 @@ class Gen:
             return
         if is_class(lst.ty):
             ai = self.mod.find_op(lst.ty[1:], 'iter')
-<<<<<<< HEAD
             if ai is not None and ai.is_async:
                 raise CompileError("'" + shown(lst.ty) + "' loops over async statuses, so it needs async for\nwrite: async for " + s.fields[0].text + " in ...:", s.line)
         if is_class(lst.ty) and self.mod.has_op(lst.ty[1:], 'iter'):
@@ -15120,13 +15148,6 @@ class Gen:
             else:
                 self.inline_gen(s, info, lst, [], s.line)
             return
-=======
-            if ai is not None:
-                if ai.is_async:
-                    raise CompileError("'" + shown(lst.ty) + "' loops over async statuses, so it needs async for\nwrite: async for " + s.fields[0].text + " in ...:", s.line)
-                self.inline_gen(s, ai, lst, [], s.line)
-                return
->>>>>>> main
         if is_set(lst.ty) or is_dict(lst.ty):
             # a loop over a set or dict walks a snapshot of its keys (P28)
             keys = f'list[{set_elem(lst.ty)}]'
@@ -15855,7 +15876,7 @@ def compile_function(f: Node, mod: Mod, info: FuncInfo, small: bool = False):
     g.fname = trace_name(info)
     if mod.repl_line > 0:
         g.repl_scope = info.owner + ':' + info.key
-    g.in_init = info.is_init
+    g.in_init = info.is_init and info.has_receiver
     g.ret = info.ret
     big = ''
     names = param_names(f)
@@ -15925,6 +15946,8 @@ def compile_function(f: Node, mod: Mod, info: FuncInfo, small: bool = False):
                 g.int_slots = [r for r in g.int_slots if r != pl[1]]
                 g.float_slots = [r for r in g.float_slots if r != pl[1]]
     end_body(g, f, info)
+    if g.in_init:
+        check_initializer(g, f, info)
     if restart:
         g.place('restart')
         args: list[str] = []
@@ -15954,6 +15977,25 @@ def param_types(f: Node, info: FuncInfo) -> list[str]:
             k += 1
     return types
 
+def check_initializer(g: Gen, f: Node, info: FuncInfo):
+    c = g.mod.find_class(info.owner, f.line)
+    names = [fld.name for fld in c.fields]
+    required = [fld.default is None for fld in c.fields]
+    constant = [fld.is_const for fld in c.fields]
+    if True in required or True in constant:
+        written: list[str] = []
+        bound_names_val(f.fields[3], written)
+        if 'self' in written:
+            raise CompileError("an initializer must keep its original 'self'\nassign to fields on self, or give the other object a different name", f.line)
+        found = check_init_flow(g.lines, names, required, constant)
+        if found.kind == 'exit':
+            raise CompileError(f"initializer can finish without setting field '{found.field}'\nset self.{found.field} on every path that returns successfully, or give the field a starting value", found.line)
+        if found.kind == 'read':
+            raise CompileError(f"field '{found.field}' may be read before initialization\nset self.{found.field} before reading it, or give the field a starting value", found.line)
+        if found.kind == 'repeat':
+            raise CompileError(f"initializer may set const field '{found.field}' more than once\nmake the assignments mutually exclusive, or calculate the value and assign it once", found.line)
+    g.lines = [inst for inst in g.lines if not inst.startswith('  ; init-flow ')]
+
 # after the body: a function that gives a value must not reach its end (if the check cannot tell, reaching it stops the
 # program); one that gives nothing returns from there
 def end_body(g: Gen, f: Node, info: FuncInfo):
@@ -15965,6 +16007,8 @@ def end_body(g: Gen, f: Node, info: FuncInfo):
     if g.terminated:
         return
     if info.ret == '':
+        if g.in_init:
+            g.emit(f'; init-flow exit 0 {f.line}')
         g.br('epilogue')
         return
     text = g.mod.intern('the function ended without returning a value')
@@ -16115,6 +16159,8 @@ def qualify_worker_starts(mod: Mod):
     # Runtime operations below act on owned operands, immutable data, worker
     # diagnostics or the allocator. FFI declarations always remain a boundary.
     runtime = 'alloc retain release release_flat is_subclass error_is_snapshot task_cancelled trace trace_clear catch_save catch_restore index_message limit_message'
+    # Initialization records are local to the worker running the constructor.
+    runtime += ' init_fields_enter init_fields_leave init_field_set init_write_field init_write_const'
     runtime += ' list_new list_push list_concat list_repeat str_index str_slice str_cmp str_concat str_cat str_len str_char_eq'
     runtime += ' int_parse int_dup int_free int_raw int_raw_c int_low64 int_in_range int_from_i64 int_from_u64 int_sign int_cmp int_cmp_c int_bitop int_not'
     runtime += ' int_floordivp2_c int_modp2_c bf_dup bf_free bf_literal bf_fits_f64 bf_is_boxed bf_from_f64 bf_from_int bf_to_f64 bf_cmp bf_cmp_int bf_add bf_sub bf_mul bf_div bf_mod bf_floordiv bf_nonfinite'
@@ -16519,6 +16565,7 @@ def scheduler_ir(mod: Mod) -> str:
 
 # Header bit for a frozen object whose synchronous constructor has returned.
 const FROZEN_INSTANCE = 17592186044416   # bit 44
+const INIT_FIELDS = 4398046511104       # bit 42, F_INIT_FIELDS in the runtime
 
 def compile_constructor(c: ClassInfo, mod: Mod):
     # allocate, store the declared field defaults, then run @init
@@ -16529,8 +16576,19 @@ def compile_constructor(c: ClassInfo, mod: Mod):
     code = str(mod.code_of('@' + c.name))
     ptypes: list[str] = []
     init_info = init_method(mod, c)
+    track_fields = False
     if init_info is not None:
         ptypes = init_info.ptypes
+        for fld in c.fields:
+            if fld.default is None or fld.is_const:
+                track_fields = True
+                break
+        if track_fields and not init_info.has_receiver:
+            raise CompileError("an initializer that sets fields needs 'self' as its first parameter", init_info.line)
+    else:
+        for fld in c.fields:
+            if fld.default is None:
+                raise CompileError(f"class '{c.display}' has no @init method, but the field '{fld.name}' has no starting value\ngive the field a value, or add an @init method that sets it", c.line)
     sig: list[str] = []
     for k, t in enumerate(ptypes):
         sig.append(f'{llvm_type(t)} %arg.{k}')
@@ -16557,6 +16615,12 @@ def compile_constructor(c: ClassInfo, mod: Mod):
             g.emit(f'store {llvm_type(v.ty)} {v.reg}, ptr {addr}')
     init = ''
     if init_info is not None:
+        if track_fields:
+            g.mod.declare('declare void @tomato_init_fields_enter(ptr, ptr, ptr, i64)')
+            g.mod.declare('declare void @tomato_init_fields_leave(ptr, i32)')
+            g.allocas.append('  %init.frame = alloca [3 x ptr]')
+            g.allocas.append(f'  %init.written = alloca [{len(c.fields)} x i8]')
+            g.emit(f'call void @tomato_init_fields_enter(ptr {obj}, ptr %init.frame, ptr %init.written, i64 {len(c.fields)})')
         parts: list[str] = ['ptr ' + obj]
         for k, t in enumerate(ptypes):
             parts.append(f'{llvm_type(t)} %arg.{k}')
@@ -16580,9 +16644,13 @@ def compile_constructor(c: ClassInfo, mod: Mod):
         ok = g.label('initok')
         g.cold_br(has, bad, ok)
         g.place(bad)
+        if track_fields:
+            g.emit('call void @tomato_init_fields_leave(ptr %init.frame, i32 0)')
         g.emit('call void @tomato_release(ptr ' + obj + ')')          # an @init that raised leaves no object behind
         g.br('epilogue')
         g.place(ok)
+        if track_fields:
+            g.emit('call void @tomato_init_fields_leave(ptr %init.frame, i32 1)')
     g.emit(f'store ptr {obj}, ptr %retval')
     g.br('epilogue')
     finish_function(g, '@tomato.new.' + code, sig, '@' + c.name)
@@ -17387,6 +17455,8 @@ def function_info(item: Node, mod: Mod, owner: str) -> FuncInfo:
     info.name = item.fields[0].text
     info.line = item.line
     info.owner = owner
+    params = val_nodes(item.fields[1])
+    info.has_receiver = owner != '' and len(params) > 0 and params[0].fields[0].text == 'self'
     info.module = mod.cur
     info.key = key_of(mod.cur, info.name) if owner != '' else mod.key_for(mod.cur, info.name)
     if len(item.fields) > 6:
@@ -17414,9 +17484,11 @@ def function_info(item: Node, mod: Mod, owner: str) -> FuncInfo:
             why = mod.unsupported_type(item.fields[2])
             if why != '':
                 raise CompileError(why, item.line, mod.type_col)
+            if owner != '' and len(item.fields) > 10:
+                raise CompileError('this return type is not supported\ngeneric methods are not implemented; put the type parameter on the class or use a generic function outside it', item.line, written_col(item.fields[2]))
             raise CompileError('this return type is not supported\n' + unsupported_help(item.fields[2], 'a function can return int, bool, str, float, a list, a set, a dict or a class') + module_type_help(mod, item.fields[2]), item.line, written_col(item.fields[2]))
     seen: list[str] = []
-    for p in val_nodes(item.fields[1]):
+    for p in params:
         if p.fields[0].text in seen:
             raise CompileError(f"the parameter '{p.fields[0].text}' of '{info.name}' is declared twice\nrename one of them", p.line)
         seen.append(p.fields[0].text)
@@ -17430,6 +17502,8 @@ def function_info(item: Node, mod: Mod, owner: str) -> FuncInfo:
             why = mod.unsupported_type(p.fields[1])
             if why != '':
                 raise CompileError(why, p.line, mod.type_col)
+            if owner != '' and len(item.fields) > 10:
+                raise CompileError('this parameter type is not supported\ngeneric methods are not implemented; put the type parameter on the class or use a generic function outside it', p.line, written_col(p.fields[1]))
             raise CompileError('this parameter type is not supported\n' + unsupported_help(p.fields[1], 'a function can take int, bool, str, float, a list, a set, a dict or a class') + module_type_help(mod, p.fields[1]), p.line, written_col(p.fields[1]))
         if p.fields[3].tag == 's':
             if p.fields[3].text == '*' and not pt.startswith('tuple['):
@@ -17495,7 +17569,7 @@ def check_classes(mod: Mod):
             if inherited is None and f.is_override:
                 raise CompileError(f"'{f.owner}.{f.name}' is marked 'override' but no parent class has that method", c.line)
             if inherited is not None and not same_signature(f, inherited):
-                raise CompileError(f"'{f.owner}.{f.name}' must take and return the same types as the method it overrides", c.line)
+                raise CompileError(f"'{f.owner}.{f.name}' must take and return the same types as the method it overrides", f.line)
             if f.name not in mod.slots:
                 mod.slots.append(f.name)
     for ifc in mod.ifaces:

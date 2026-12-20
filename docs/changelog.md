@@ -12,6 +12,13 @@ adds. A minor version's section lists each change that can break a program under
 none (`docs/releasing.md`, Compatibility). When the Unicode version behind the text functions changes, the changelog names it
 (it is not part of the promise). `tomato update` installs patch releases at once and a new minor version only with `tomato update --minor`.
 
+## Unreleased
+
+### Breaking changes
+
+- Initializers must assign fields without declared values on every successful path, including inherited fields (D12x).
+  A const field can be assigned once by the declaring class's initializer on the object under construction (D12z).
+
 ## 1.1.0 (draft)
 
 From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays on the 1.0 line.

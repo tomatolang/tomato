@@ -1,0 +1,44 @@
+class Message:
+    text: str
+    n: int
+
+    @init
+    def make(self):
+        try:
+            self.show()
+        catch RuntimeError as e:
+            print(e.id)
+        try:
+            self.number()
+        catch RuntimeError as e:
+            print(e.id)
+        self.text = 'ready'
+        self.n = 3
+
+    def show(self):
+        print(self.text)
+
+    def number(self):
+        print(self.n)
+
+class Aborted:
+    n: int
+
+    @init
+    def make(self, saved: list[Aborted]):
+        saved.append(self)
+        raise ValueError('aborted')
+
+@main
+def main():
+    message = Message()
+    message.show()
+    message.number()
+    saved: list[Aborted] = []
+    try:
+        _aborted = Aborted(saved)
+    catch ValueError:
+        try:
+            print(saved[0].n)
+        catch RuntimeError as e:
+            print(e.id)

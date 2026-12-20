@@ -1,0 +1,8 @@
+class Counter:
+    def bump():
+        print('bumped')
+
+@main
+def main():
+    c = Counter()
+    c.bump()

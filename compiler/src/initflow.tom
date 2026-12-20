@@ -1,0 +1,84 @@
+# Definite initialization uses the same control-flow graph as code generation.
+# The markers are compile-time only. They follow stores, successful parent
+# calls and cleanup on normal returns, so exception edges cannot credit a
+# write that failed before it stored a value.
+
+class Block:
+    edges: list[str] = []
+    events: list[list[str]] = []
+
+def graph(lines: list[str]) -> dict[str, Block]:
+    name = 'entry'
+    block = Block()
+    blocks: dict[str, Block] = {name: block}
+    for line in lines:
+        if not line.startswith(' ') and line.endswith(':'):
+            name = line[:-1]
+            block = Block()
+            blocks[name] = block
+        elif line.startswith('  ; init-flow '):
+            block.events.append(line.split(' ')[4:])
+        elif line.startswith('  br ') or line.startswith('  switch '):
+            for target in line.split('label %')[1:]:
+                end = 0
+                while end < len(target) and target[end] not in ', ]':
+                    end += 1
+                block.edges.append(target[:end])
+            if line.startswith('  br i1 true,') or line.startswith('  br i1 1,'):
+                block.edges = block.edges[:1]
+            elif line.startswith('  br i1 false,') or line.startswith('  br i1 0,'):
+                block.edges = block.edges[1:]
+    return blocks
+
+export class InitFinding:
+    line: int = 0
+    kind: str = ''
+    field: str = ''
+
+def finding(line: str, kind: str, field: str) -> InitFinding:
+    f = InitFinding()
+    f.line = int(line)
+    f.kind = kind
+    f.field = field
+    return f
+
+def check_field(blocks: dict[str, Block], index: str, field: str, required: bool, constant: bool) -> InitFinding:
+    # 1 means a path with no @init write yet. 2 means one with a write.
+    # A join takes the union, and a back edge can add a possibility to a
+    # previously visited block. A declared value still permits one write.
+    entries: dict[str, int] = {'entry': 1}
+    pending = ['entry']
+    while len(pending) > 0:
+        name = pending.pop()
+        b = blocks[name]
+        state = entries[name]
+        for event in b.events:
+            kind = event[0]
+            if kind == 'exit':
+                if required and state & 1 != 0:
+                    return finding(event[2], kind, field)
+            elif event[1] == index:
+                if kind == 'read':
+                    if required and state & 1 != 0:
+                        return finding(event[2], kind, field)
+                else:
+                    if kind == 'write' and constant and state & 2 != 0:
+                        return finding(event[2], 'repeat', field)
+                    state = 2
+        for edge in b.edges:
+            if edge in blocks:
+                before = entries.get(edge, 0)
+                after = before | state
+                if after != before:
+                    entries[edge] = after
+                    pending.append(edge)
+    return InitFinding()
+
+export def check_init_flow(lines: list[str], names: list[str], required: list[bool], constant: list[bool]) -> InitFinding:
+    blocks = graph(lines)
+    for i, field in enumerate(names):
+        if required[i] or constant[i]:
+            found = check_field(blocks, str(i), field, required[i], constant[i])
+            if found.line != 0:
+                return found
+    return InitFinding()

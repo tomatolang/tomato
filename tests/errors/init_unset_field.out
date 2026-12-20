@@ -1,0 +1,6 @@
+error[E766]: initializer can finish without setting field 'name'
+ --> tests/errors/init_unset_field.tom:5:5
+  |
+5 |     def make(self, named: bool):
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: set self.name on every path that returns successfully, or give the field a starting value

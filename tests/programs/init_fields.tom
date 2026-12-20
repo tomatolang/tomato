@@ -1,0 +1,68 @@
+class Parent:
+    private name: str
+    const code: int = 0
+
+    @init
+    def make(self, name: str, code: int):
+        self.name = name
+        if code > 0:
+            receiver = self
+            receiver.code = code
+
+    def label(self) -> str:
+        return self.name
+
+class Child(Parent):
+    items: list[int]
+
+    @init
+    def create(self, plain: bool):
+        if plain:
+            Parent.make(self, 'plain', 0)
+            self.items = []
+            return
+        Parent.make(self, 'other', 2)
+        try:
+            raise ValueError('handled')
+        catch ValueError:
+            pass
+        finally:
+            self.items = [3]
+
+class Grandchild(Child):
+    pass
+
+class InLoop:
+    const text: str | None
+
+    @init
+    def create(self, missing: bool):
+        while True:
+            if missing:
+                self.text = None
+            else:
+                self.text = 'set'
+            break
+
+class Checked:
+    size: int
+
+    @init
+    def create(self, fail: bool):
+        if fail:
+            raise ValueError('no object')
+        if True:
+            self.size = 5
+
+@main
+def main():
+    a = Child(True)
+    b = Grandchild(False)
+    print(a.label(), a.code, len(a.items))
+    print(b.label(), b.code, len(b.items))
+    print(InLoop(True).text is None, InLoop(False).text)
+    try:
+        _bad = Checked(True)
+    catch ValueError as err:
+        print(err.message)
+    print(Checked(False).size)
