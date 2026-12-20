@@ -20,6 +20,7 @@ def main():
 @main
 def main():
     print(greet("tom"), 10 / 4, 7 % 3)</code></pre>
+<p><strong>Compound assignment.</strong> In <code>items[next_index()] += amount()</code>, Tomato calls <code>next_index()</code> once, reads the item, calls <code>amount()</code>, and writes the sum using the saved index. The same order applies to fields and nested targets. With <code>a = [10, 20]</code> and <code>idx = [0, 1]</code>, <code>a[idx.pop()] += 1</code> leaves <code>a</code> as <code>[10, 21]</code> and <code>idx</code> as <code>[0]</code>.</p>
 <h2>Types</h2>
 <ul>
 <li><code>int</code> has no size limit: it grows as needed (for example <code>2 ** 200</code>). <code>int[length=8]</code> and <code>uint[length=8]</code> have a fixed width, stop on overflow, and need an explicit conversion from <code>int</code>: <code>uint[length=8](x)</code>.</li>

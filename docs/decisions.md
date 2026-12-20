@@ -1387,7 +1387,8 @@ Source: Davis's Dashboard message:
 ### D52a — `not in` and more compound assignments: accepted (following Python)
 
 - `x not in items` means `not (x in items)`, for everything `in` works on (lists, text, sets, dicts, tuples, ranges, classes with `@contains`, `x in Type`). It compares like `in` and `is not`, so it cannot be chained.
-- `//=`, `**=`, `&=`, `|=` and `^=` join `+= -= *= /= %=`; `x op= v` is `x = x op v`.
+- `//=`, `**=`, `&=`, `|=` and `^=` join `+= -= *= /= %=`; shifts also have `<<=` and `>>=`.
+- 2026-12-19, Davis approved a 1.x bug fix to the original textual expansion. A compound assignment evaluates the receiver and index once, reads the target, evaluates the right-hand side, applies the operator, and writes through the saved receiver and index. There is no warning-only release first.
 ### D55a — a union stays narrowed after an early exit and in `else`; `len` and `for` work on a union: accepted
 
 - Evidence: Davis asked for a union narrowed by a type test to be usable beyond the body of `if x in T:`; this follows Python's type checkers (mypy, pyright), which narrow the same way.

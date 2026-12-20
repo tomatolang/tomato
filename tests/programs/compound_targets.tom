@@ -1,0 +1,194 @@
+const FIXED_INDEX_KEY = 2
+
+class Box:
+    value: int = 10
+    items: list[int] = [10, 20]
+
+class Indexed:
+    value: int = 10
+    events: list[str] = []
+
+    @get  # allow: unstable
+    def read(self, key: int) -> int:
+        self.events.append('get ' + str(key))
+        return self.value
+
+    @set  # allow: unstable
+    def write(self, key: int, value: int):
+        self.events.append('set ' + str(key))
+        self.value = value
+
+class FixedIndex:
+    value: int = 10
+
+    @get  # allow: unstable
+    def read(self, key: int[length=8]) -> int:
+        return self.value + int(key)
+
+    @set  # allow: unstable
+    def write(self, key: uint[length=8], value: int):
+        self.value = value + int(key)
+
+class UnionIndex:
+    value: int = 10
+
+    @get  # allow: unstable
+    def read(self, key: int) -> int:
+        return self.value + key
+
+    @set  # allow: unstable
+    def write(self, key: int | str, value: int):
+        if key is int:
+            self.value = value + key
+
+class FixedSetter:
+    value: int = 10
+
+    @get  # allow: unstable
+    def read(self, key: int | str) -> int:
+        if key is int:
+            return self.value + key
+        return self.value
+
+    @set  # allow: unstable
+    def write(self, key: uint[length=8], value: int):
+        self.value = value + int(key)
+
+def choose(boxes: list[Box], events: list[str]) -> list[Box]:
+    events.append('receiver')
+    return boxes
+
+def position(events: list[str], label: str) -> int:
+    events.append(label)
+    return 0
+
+def replace_items(box: Box, events: list[str]) -> int:
+    events.append('right')
+    box.items = [90, 91]
+    return 5
+
+def replace_value(box: Box, events: list[str]) -> int:
+    events.append('right')
+    box.value = 99
+    return 5
+
+def grow(items: list[int]) -> int:
+    items.append(30)
+    return 1
+
+def operators():
+    events: list[str] = []
+    nums = [48]
+    nums[position(events, '+')] += 2
+    nums[position(events, '-')] -= 5
+    nums[position(events, '*')] *= 3
+    nums[position(events, '//')] //= 10
+    nums[position(events, '%')] %= 10
+    nums[position(events, '**')] **= 3
+    nums[position(events, '&')] &= 31
+    nums[position(events, '|')] |= 4
+    nums[position(events, '^')] ^= 7
+    nums[position(events, '<<')] <<= 2
+    nums[position(events, '>>')] >>= 1
+    floats = [8.0]
+    floats[position(events, '/')] /= 2
+    assert nums == [48]
+    assert floats == [4.0]
+    assert events == ['+', '-', '*', '//', '%', '**', '&', '|', '^', '<<', '>>', '/']
+
+def targets():
+    items = [10, 20]
+    indexes = [0, 1]
+    items[indexes.pop()] += 1
+    print(items, indexes)
+
+    box = Box()
+    events: list[str] = []
+    choose([box], events)[position(events, 'outer')].value += replace_value(box, events)
+    assert box.value == 15
+    assert events == ['receiver', 'outer', 'right']
+
+    events = []
+    old_items = box.items
+    choose([box], events)[position(events, 'outer')].items[position(events, 'inner')] += replace_items(box, events)
+    assert old_items == [15, 20]
+    assert box.items == [90, 91]
+    assert events == ['receiver', 'outer', 'inner', 'right']
+
+    from_end = [10, 20]
+    from_end[-1] += grow(from_end)
+    assert from_end == [10, 20, 21]
+
+    lookup = {0: 10}
+    events = []
+    lookup[position(events, 'key')] += 1
+    assert lookup[0] == 11 and events == ['key']
+    try:
+        lookup[1] += position(events, 'no right')
+        assert False
+    catch KeyError:
+        assert events == ['key']
+
+    obj = Indexed()
+    obj[position(obj.events, 'index')] += position(obj.events, 'right') + 2
+    assert obj.value == 12
+    assert obj.events == ['index', 'get 0', 'right', 'set 0']
+
+    fixed = FixedIndex()
+    fixed[2] += 1
+    assert fixed.value == 15
+    fixed[FIXED_INDEX_KEY] += 1
+    assert fixed.value == 20
+
+    mixed = UnionIndex()
+    events = []
+    mixed[position(events, 'key') + 2] += 1
+    assert mixed.value == 15
+    assert events == ['key']
+
+    fixed_setter = FixedSetter()
+    fixed_setter[2] += 1
+    assert fixed_setter.value == 15
+
+    buffers = [bytearray(b'a')]
+    alias = buffers[0]
+    events = []
+    buffers[position(events, 'buffer')] += b'b'
+    assert bytes(alias) == b'ab' and events == ['buffer']
+
+async def later(events: list[str], label: str) -> int:
+    await sleep(0.0)
+    return position(events, label)
+
+async def update(obj: Indexed) -> int:
+    await sleep(0.0)
+    obj.events.append('right')
+    obj.value = 99
+    return 5
+
+async def fail() -> int:
+    await sleep(0.0)
+    raise ValueError('right failed')
+
+@main
+async def main():
+    operators()
+    targets()
+    obj = Indexed()
+    obj[await later(obj.events, 'index')] += await update(obj)
+    assert obj.value == 15
+    assert obj.events == ['index', 'get 0', 'right', 'set 0']
+
+    box = Box()
+    events: list[str] = []
+    choose([box], events)[await later(events, 'outer')].items[await later(events, 'inner')] += await later(events, 'right') + 5
+    assert box.items == [15, 20]
+    assert events == ['receiver', 'outer', 'inner', 'right']
+
+    try:
+        obj[0] += await fail()
+        assert False
+    catch ValueError:
+        assert obj.value == 15
+        assert obj.events[-1] == 'get 0'
+    print('compound targets ok')

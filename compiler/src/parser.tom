@@ -165,7 +165,7 @@ export def vs(text: str) -> Val:
     v.text = text
     return v
 
-def vi(n: int) -> Val:
+export def vi(n: int) -> Val:
     v = Val()
     v.tag = 'i'
     v.num = n
@@ -1090,12 +1090,12 @@ export class Parser:
             self.expect('NEWLINE')
             return mk('Assign', t.line, [vn(e), vn(v)])
         if self.cur().kind == 'OP' and self.cur().text in ['+=', '-=', '*=', '/=', '%=', '//=', '**=', '&=', '|=', '^=', '<<=', '>>=']:
-            # x += v is x = x + v (compound assignment, like Python)
+            # Mark the operation so code generation can save the target and apply += to bytearrays in place.
             op = self.adv().text[:-1]
             check_target(e, t)
             v = self.expr()
             self.expect('NEWLINE')
-            return mk('Assign', t.line, [vn(e), vn(mk('BinOp', t.line, [vs(op), vn(e), vn(v), vs('+=')]))])   # (the fourth field says it came from +=: a bytearray is extended in place)
+            return mk('Assign', t.line, [vn(e), vn(mk('BinOp', t.line, [vs(op), vn(e), vn(v), vs('compound')]))])
         self.expect('NEWLINE')
         return mk('ExprStmt', t.line, [vn(e)])
 

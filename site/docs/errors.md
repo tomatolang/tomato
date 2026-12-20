@@ -112,6 +112,10 @@ and the website's copy of the text see. On the website the same text is shown wi
 
 ## Errors while a program runs
 
+Compound assignment reads the target before evaluating the right-hand side. A missing dictionary key or an out-of-range
+index at that read raises immediately. The write uses the saved receiver and index, so it can raise a separate `IndexError`
+if the right-hand side shrinks the list.
+
 An error that stops a running program prints `error[ID]: MESSAGE`, with the diagnostic ID of the kind of failure (see "Error
 classes and ids" below), for example `error[E01]: division by zero`, then a call trace: one `at FUNCTION (line N)` line for the
 function where the error was raised and one for each function that called it, innermost first (`Class.method` for a method):

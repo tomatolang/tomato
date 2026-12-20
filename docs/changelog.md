@@ -54,6 +54,9 @@ From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays 
 
 ### Breaking changes
 
+- Compound assignment evaluates the receiver and index once and reads the target before evaluating the right-hand side.
+  With `a = [10, 20]` and `idx = [0, 1]`, `a[idx.pop()] += 1` now leaves `a == [10, 21]` and `idx == [0]`.
+  A program that needs separate read and write positions should calculate both explicitly.
 - A REPL cell that relied on earlier statements running again must repeat those statements explicitly.
   Replacing a definition or redeclaring a CLI variable can still replay earlier cells and repeat their effects.
   The CLI warns when it has to fall back to replaying the session on every entry.

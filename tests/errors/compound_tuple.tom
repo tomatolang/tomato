@@ -1,0 +1,4 @@
+@main
+def main():
+    pair = ('one', 2)
+    pair[1] += 1

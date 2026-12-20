@@ -1,5 +1,6 @@
 # tests/programs/NAME.tom, entry main; expected output is tests/expected/NAME.main.out
 containers
+compound_targets
 finally
 with_resources
 inheritance

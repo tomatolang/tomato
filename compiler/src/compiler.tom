@@ -6,7 +6,7 @@
 # Types are written as short texts: int, str, bytes, list[int], @Class, %Interface, U:a;b for a union, str? for str | None, and
 # iN / uN for fixed-width integers. Heap values are reference counted: whoever an expression's value is handed to owns it.
 # A problem with the program is raised as a CompileError and reported by diag.tom.
-from parser import Node, Val, parse, path_text, is_operator_marker, ParseError, val_node, val_nodes, vn, mk, vs, vz, vlist, vtuple, vnodes, vb
+from parser import Node, Val, parse, path_text, is_operator_marker, ParseError, val_node, val_nodes, vn, mk, vs, vz, vlist, vtuple, vnodes, vb, vi
 from lexer import LexError, parse_format_spec
 from diag import Diagnostic, format_error, closest, first_quoted
 from lint import lint_items, falls_through, builtin_names, builtin_class_names, reserved_symbol_alias, catch_name_read, mark_unset_reads
@@ -453,6 +453,12 @@ def val_has_await(v: Val) -> bool:
             if val_has_await(item):
                 return True
     return False
+
+def compound_assignment(s: Node) -> bool:
+    if s.kind != 'Assign':
+        return False
+    value = val_node(s.fields[1])
+    return value.kind == 'BinOp' and len(value.fields) > 3 and value.fields[3].text == 'compound'
 
 def task_type_of(info: FuncInfo) -> str:
     res = info.ret
@@ -3086,6 +3092,7 @@ class Gen:
     allocas: list[str] = []
     rc_slots: list[str] = []
     held: list[Ex] = []           # owned temporaries waiting while the rest of an expression is evaluated: a failing check releases them
+    compound_values: list[Ex] = []    # saved receivers, keys and operands used by the current compound assignments
     flat_slots: list[str] = []    # the rc_slots whose type can never be in a cycle (released with tomato_release_flat)
     int_slots: list[str] = []     # the places that own an int (a big number in one is freed with the function)
     float_slots: list[str] = []   # the places that own a float (a boxed one is freed with the function)
@@ -6139,6 +6146,8 @@ class Gen:
 
     def expr_node(self, n: Node, expected: str = '') -> Ex:
         k = n.kind
+        if k == 'CompoundValue':
+            return self.compound_value(n, expected)
         if k == 'Await':
             return self.await_expr(n)
         if k == 'WithResource':
@@ -6907,6 +6916,179 @@ class Gen:
             return
         self.store_owned(addr, v, (v.ty == 'int' and self.old_is_small(addr, [v, obj])) or (v.ty == 'float' and self.old_is_plain(addr, [v, obj])))
         self.release(obj)
+
+    def save_compound_value(self, value: Ex, source: Node, suspended: list[Ex], spill: bool) -> Node:
+        # Keep the target alive until the store, even if the RHS replaces an outer item or field.
+        # A suspended function has to keep the value in its frame instead of an SSA register.
+        saved = self.owned(value)
+        if spill:
+            slot = self.tmp('compound')
+            self.make_slot(slot, saved.ty)
+            self.store_owned(slot, saved)
+            saved = ex(slot, saved.ty)
+            suspended.append(saved)
+        else:
+            self.hold(saved)
+        n = mk('CompoundValue', source.line, [vi(len(self.compound_values)), vb(spill)])
+        n.col = source.col
+        n.end = source.end
+        self.compound_values.append(saved)
+        return n
+
+    def compound_value(self, n: Node, expected: str) -> Ex:
+        saved = self.compound_values[n.fields[0].num]
+        if len(n.fields) > 2 and is_fixed(expected) and expected != saved.ty:
+            # A literal key can fit the fixed-width parameter of both @get and @set, even
+            # when their types do not convert to each other.
+            return self.expr(val_node(n.fields[2]), expected)
+        value = ex(saved.reg, saved.ty)
+        if n.fields[1].flag:
+            value.reg = self.tmp('saved')
+            self.emit(f'{value.reg} = load {llvm_type(value.ty)}, ptr {saved.reg}')
+        else:
+            value.small = saved.small
+            value.fin = saved.fin
+            value.list_name = saved.list_name
+            value.closure = saved.closure
+        if is_rc(value.ty) and not value.reg.startswith('%bl.'):
+            self.retain(value)
+        return value
+
+    def drop_compound_slots(self, suspended: list[Ex]):
+        for slot in reversed(suspended):
+            if is_rc(slot.ty) or owns_num(slot.ty):
+                value = self.tmp('drop')
+                ty = llvm_type(slot.ty)
+                self.emit(f'{value} = load {ty}, ptr {slot.reg}')
+                self.emit(f'store {ty} {"null" if is_rc(slot.ty) else "0"}, ptr {slot.reg}')
+                self.release(exf(value, slot.ty))
+
+    def lift_compound_part(self, n: Node) -> Node:
+        before: list[Node] = []
+        part = self.lift(n, before, False)
+        for s in before:
+            self.stmt_now(s)
+        return part
+
+    def lift_compound_receiver(self, n: Node, suspended: list[Ex]) -> Node:
+        # In a chain like f()[await i()].field, f() must run before i() starts.
+        if n.kind != 'Index' and n.kind != 'Attr':
+            return self.lift_compound_part(n)
+        source = val_node(n.fields[0])
+        base = self.lift_compound_receiver(source, suspended)
+        part = n.fields[1]
+        if val_has_await(part):
+            base = self.save_compound_value(self.expr(base), source, suspended, True)
+            part = vn(self.lift_compound_part(val_node(part)))
+        receiver = mk(n.kind, n.line, [vn(base), part])
+        receiver.col = n.col
+        receiver.end = n.end
+        return receiver
+
+    def assign_compound(self, s: Node, target: Node):
+        operation = val_node(s.fields[1])
+        rhs = val_node(operation.fields[2])
+        spill = self.is_async and contains_await(s)
+        value_base = len(self.compound_values)
+        held_base = len(self.held)
+        suspended: list[Ex] = []
+        cleanup = ''
+        if spill:
+            cleanup = self.label('compounderror')
+            info = TryInfo()
+            info.catch_l = cleanup
+            info.prop_l = cleanup
+            self.push_try(info)
+
+        saved_target = target
+        if target.kind != 'Name':
+            receiver = val_node(target.fields[0])
+            key = target.fields[1]
+            if target.kind == 'Index':
+                self.check_const_root(target, 'an item cannot be assigned', s.line)
+            if spill:
+                receiver = self.lift_compound_receiver(receiver, suspended)
+            obj = self.unwrap(self.expr_b(receiver, [target, rhs]) if not spill else self.expr(receiver), s.line)
+            base = self.save_compound_value(obj, receiver, suspended, spill)
+            if target.kind == 'Index':
+                key_expr = val_node(key)
+                if spill:
+                    key_expr = self.lift_compound_part(key_expr)
+                key_type = self.compound_key_type(obj.ty, s.line)
+                literal_key = is_class(obj.ty) and self.compound_key_literal(key_expr)
+                if literal_key:
+                    key_type = 'int'
+                index = self.expr(key_expr, key_type)
+                if not is_class(obj.ty):
+                    what = 'a dict key' if is_dict(obj.ty) else 'an index'
+                    index = self.want(index, key_type, s.line, what)
+                # A custom getter and setter can convert the same key to different parameter types.
+                saved_key = self.save_compound_value(index, key_expr, suspended, spill)
+                if literal_key:
+                    saved_key.fields.append(vn(key_expr))
+                key = vn(saved_key)
+            saved_target = mk(target.kind, target.line, [vn(base), key])
+            saved_target.col = target.col
+            saved_target.end = target.end
+
+        old = self.save_compound_value(self.expr(saved_target), target, suspended, spill)
+        if spill:
+            rhs = self.lift_compound_part(rhs)
+            self.line = s.line
+        result = mk('BinOp', operation.line, [operation.fields[0], vn(old), vn(rhs), operation.fields[3]])
+        assign = mk('Assign', s.line, [vn(saved_target), vn(result)])
+        if target.kind == 'Index':
+            self.assign_item(assign, saved_target)
+        elif target.kind == 'Attr':
+            self.assign_field(assign, saved_target)
+        else:
+            self.stmt_kind(assign)
+
+        if spill:
+            self.try_depth -= 1
+            self.drop_compound_slots(suspended)
+            done = self.label('compounddone')
+            self.br(done)
+            self.place(cleanup)
+            self.drop_compound_slots(suspended)
+            self.br(self.unwind_target())
+            self.place(done)
+        else:
+            kept = self.held[held_base:]
+            self.drop_held(held_base)
+            for value in reversed(kept):
+                self.release(value)
+        self.compound_values = self.compound_values[:value_base]
+
+    def compound_key_type(self, ty: str, line: int) -> str:
+        self.check_item_receiver(ty, line)
+        if is_dict(ty):
+            return dict_key(ty)
+        if is_class(ty):
+            return self.index_setter(ty, line).ptypes[0]
+        return 'int'
+
+    def compound_key_literal(self, n: Node) -> bool:
+        if n.kind == 'Name' and n.fields[0].text not in self.slots:
+            name = self.mod.resolve(n.fields[0].text)
+            if name in self.mod.consts:
+                return self.literal_only(self.mod.consts[name])
+        return self.literal_only(n)
+
+    def index_setter(self, ty: str, line: int) -> FuncInfo:
+        setter = self.mod.find_op(ty[1:], 'set')
+        if setter is None or len(setter.ptypes) != 2 or setter.ret != '':
+            raise CompileError("'" + shown(ty) + "' objects cannot be assigned by index\nadd a method marked @set that takes the index and the new item", line)
+        return setter
+
+    def check_item_receiver(self, ty: str, line: int):
+        if ty.startswith('tuple['):
+            raise CompileError('a tuple cannot be changed, so its items cannot be assigned\nuse a list if the items must change', line)
+        if is_list(ty) or is_dict(ty) or is_class(ty):
+            return
+        if ty == 'bytes' or ty == 'str':
+            raise CompileError(f"only list and dict items can be assigned by index\n{shown(ty)} cannot be changed: make a new value, such as b[:i] + bytes([x]) + b[i + 1:]", line)
+        raise CompileError('only list and dict items can be assigned by index', line)
 
     def list_lit(self, n: Node, expected: str) -> Ex:
         items = val_nodes(n.fields[0])
@@ -7994,8 +8176,8 @@ class Gen:
             self.hold(a)                       # freed by the error path if the right side raises
             b = self.in_operand(right, op)
         self.drop_held(held_before)
-        if len(n.fields) > 3 and op == '+' and a.ty == '@bytearray.bytearray':
-            return self.bytearray_extend(a, b, n.line)          # ba += data (the parser marks the BinOp it makes from +=)
+        if len(n.fields) > 3 and n.fields[3].text == 'compound' and op == '+' and a.ty == '@bytearray.bytearray':
+            return self.bytearray_extend(a, b, n.line)
         is_compare = op == '==' or op == '!=' or op == '<' or op == '<=' or op == '>' or op == '>='
         if op == 'in':
             return self.membership(a, b, n.line)
@@ -11515,7 +11697,7 @@ class Gen:
         return text
 
     def stmt(self, s: Node):
-        if self.is_async:
+        if self.is_async and not compound_assignment(s):
             for p in self.hoist(s):
                 self.stmt_now(p)
             return
@@ -11896,6 +12078,9 @@ class Gen:
             self.release(result)               # a value nobody keeps is released at once
         elif k == 'Assign':
             target = val_node(s.fields[0])
+            if compound_assignment(s) and (target.kind != 'Name' or (self.is_async and contains_await(s))):
+                self.assign_compound(s, target)
+                return
             if target.kind == 'Index':
                 self.assign_item(s, target)
                 return
@@ -12315,8 +12500,7 @@ class Gen:
     def assign_item(self, s: Node, target: Node):
         self.check_const_root(target, 'an item cannot be assigned', s.line)
         lst = self.unwrap(self.expr_b(val_node(target.fields[0]), [val_node(target.fields[1]), val_node(s.fields[1])]), s.line)
-        if lst.ty.startswith('tuple['):
-            raise CompileError('a tuple cannot be changed, so its items cannot be assigned\nuse a list if the items must change', s.line)
+        self.check_item_receiver(lst.ty, s.line)
         # the object (unless it is a lent local) and the key or index are freed by the error path if a later part raises
         if is_dict(lst.ty):
             held_dict = len(self.held)
@@ -12333,9 +12517,7 @@ class Gen:
             self.release(lst)
             return
         if is_class(lst.ty):
-            f = self.mod.find_op(lst.ty[1:], 'set')
-            if f is None or len(f.ptypes) != 2 or f.ret != '':
-                raise CompileError("'" + shown(lst.ty) + "' objects cannot be assigned by index\nadd a method marked @set that takes the index and the new item", s.line)
+            f = self.index_setter(lst.ty, s.line)
             held_before = len(self.held)
             self.hold(lst)
             si = self.want(self.expr(val_node(target.fields[1]), f.ptypes[0]), f.ptypes[0], s.line, 'an index')
@@ -12345,20 +12527,23 @@ class Gen:
             self.drop_held(held_before)
             self.marker_call(lst, f, [si, sv], s.line)
             return
-        if not is_list(lst.ty):
-            if lst.ty == 'bytes' or lst.ty == 'str':
-                raise CompileError(f"only list and dict items can be assigned by index\n{shown(lst.ty)} cannot be changed: make a new value, such as b[:i] + bytes([x]) + b[i + 1:]", s.line)
-            raise CompileError('only list and dict items can be assigned by index', s.line)
         held_before = len(self.held)
         self.hold(lst)
         i = self.expr(val_node(target.fields[1]))
         i = self.want(i, 'int', s.line, 'an index')
-        self.drop_held(held_before)
-        i = ex(self.norm_index(lst, self.int_raw(i, [lst]), val_node(target.fields[1])), 'int')
-        self.hold(lst)
+        compound = compound_assignment(s)
+        if compound:
+            self.hold(i)
+        else:
+            self.drop_held(held_before)
+            i = ex(self.norm_index(lst, self.int_raw(i, [lst]), val_node(target.fields[1])), 'int')
+            self.hold(lst)
         v = self.expr(val_node(s.fields[1]), elem_of(lst.ty))
         v = self.want(v, elem_of(lst.ty), s.line, 'the assigned item')
         self.drop_held(held_before)
+        if compound:
+            # Use the saved index against the current list, which the right side may have resized.
+            i = ex(self.norm_index(lst, self.int_raw(i, [lst, v]), val_node(target.fields[1])), 'int')
         addr = self.list_slot(lst, i, [v, lst])
         if is_rc(v.ty):
             old = self.tmp('old')

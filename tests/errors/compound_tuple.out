@@ -1,0 +1,5 @@
+error[E231]: only list and dict items can be assigned by index
+ --> tests/errors/compound_tuple.tom:4:5
+  |
+4 |     pair[1] += 1
+  |     ^^^^^^^^^^^^
