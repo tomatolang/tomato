@@ -269,7 +269,7 @@ async def part_async():
     print(apply_fn(x -> x * x, big))
     n = Link(big)
     n.next = Link(big * 2.0)
-    print(n.value, n.next.value if n.next is not None else 0.0)
+    print(n.value, n.next.value if n.next is not None else 0.0)  # allow: optional
     u: float | int = big
     print(u)
     v: float | int = 3

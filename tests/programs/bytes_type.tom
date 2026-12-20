@@ -106,7 +106,7 @@ def main():
     r = pick(True)
     if r is not None:
         print(len(r), r[0])
-    print(pick(False), pick(True) == b'yes')
+    print(pick(False), pick(True) == b'yes')  # allow: optional
     g = grow(300)
     print(len(g), g[255], g[256], g[-1])
     f: fn(bytes) -> bytes = (x) -> x + b'!'

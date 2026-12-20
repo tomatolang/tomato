@@ -36,7 +36,7 @@ class Ran:
     out: str = ''
 
 def option_after_file(w: str) -> bool:
-    return w in ['--filter', '--timeout', '--mode', '-v', '--verbose', '--color', '--no-warnings'] or w.startswith('--color=')
+    return w in ['--filter', '--timeout', '--mode', '-v', '--verbose', '--color', '--no-warnings', '--strict-optionals'] or w.startswith('--color=')
 
 def value_of(s: Settings, words: list[str], i: int) -> str:
     if i + 1 >= len(words):
@@ -84,6 +84,7 @@ export async def test_command(s: Settings, words: list[str], home: str, version:
     tmode = ''
     ttimeout = ''
     verbose = False
+    strict_optionals = False
     # the options are read only before the first FILE (or ENTRY) word; the first word that is not an option ends them, and everything after
     # it is a file, the entry or raw input, even a word that starts with - (`tomato test x.tom e --filter` passes --filter to e). `--` ends
     # the options earlier, and the next word is still the first file.
@@ -112,6 +113,9 @@ export async def test_command(s: Settings, words: list[str], home: str, version:
             i += 2
         elif w == '--no-warnings':
             s.warnings = False
+            i += 1
+        elif w == '--strict-optionals':
+            strict_optionals = True
             i += 1
         elif w == '-v' or w == '--verbose':
             verbose = True
@@ -195,11 +199,11 @@ export async def test_command(s: Settings, words: list[str], home: str, version:
     watch_signals()
     tmpd = mkdtemp('tomato-test-')
     try:
-        return await run_all(s, items, tfilter, tmode, seconds, verbose, home, tmpd)
+        return await run_all(s, items, tfilter, tmode, seconds, verbose, strict_optionals, home, tmpd)
     finally:
         rmtree(tmpd)
 
-async def run_all(s: Settings, items: list[Item], tfilter: str, tmode: str, seconds: int, verbose: bool, home: str, tmpd: str) -> int:
+async def run_all(s: Settings, items: list[Item], tfilter: str, tmode: str, seconds: int, verbose: bool, strict_optionals: bool, home: str, tmpd: str) -> int:
     me = exe_path()
     prog = tmpd + '/prog'
     progress = tmpd + '/progress'
@@ -239,6 +243,8 @@ async def run_all(s: Settings, items: list[Item], tfilter: str, tmode: str, seco
             argv = [me, 'build', f, '--test-seeds', '--entry', entry]
             if tmode != '':
                 argv += ['--mode', tmode]
+            if strict_optionals:
+                argv.append('--strict-optionals')
             argv += ['-o', prog]
             if isfile(prog):
                 os.remove(prog)      # (the program of the file before this one is not left for a failed build to remove, and say so)

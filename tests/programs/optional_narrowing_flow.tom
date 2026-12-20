@@ -108,7 +108,7 @@ def after_loop(x: int | None) -> int:
 # a field is not narrowed: its value is checked when it is used
 def field_use(b: Box) -> int:
     if b.n is not None:
-        return b.n + 1
+        return b.n + 1  # allow: optional
     return 0
 
 def in_try(x: int | None) -> int:

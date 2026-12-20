@@ -466,9 +466,9 @@ export def registry_update(words: list[str]) -> list[str]:
                 names.append(r.name)
     said: list[str] = []
     for n in names:
-        r = registry_named(cfg, n)
-        if r is not None:
-            said += update_registry(r, allow_older)
+        registry = registry_named(cfg, n)
+        if registry is not None:
+            said += update_registry(registry, allow_older)
     return said
 
 export def registry_list(words: list[str]) -> list[str]:

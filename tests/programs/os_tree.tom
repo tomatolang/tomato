@@ -259,13 +259,13 @@ def sections_which(work: str):
     os.write_text(script, '#!/bin/sh\nexit 0\n')
     print('not executable yet', os.which('runme', work), os.which(script))
     os.chmod(script, 493)
-    print('executable', os.which('runme', work) == script, os.which(script) == script, os.which('./runme') is None)
+    print('executable', os.which('runme', work) == script, os.which(script) == script, os.which('./runme') is None)  # allow: optional
     os.mkdir(work + '/notdir')
     print('a directory is not a program', os.which('notdir', work))
     os.putenv('PATH', work + ':/nonexistent')
-    print('PATH used', os.which('runme') == script)
+    print('PATH used', os.which('runme') == script)  # allow: optional
     os.putenv('PATH', '/usr/bin:/bin')
-    print('with a PATH given', os.which('runme', '/nonexistent:' + work) == script, os.which('runme', ''))
+    print('with a PATH given', os.which('runme', '/nonexistent:' + work) == script, os.which('runme', ''))  # allow: optional
 
 def sections_machine():
     print('cpu', os.cpu_count() >= 1)

@@ -24,9 +24,3 @@
   Source: [Tomato analysis: Grok](byre-app://task/tskIkRRaeORDHC?server=https://byre-biggie-davis.tailcecab.ts.net)
   Until the flow check lands, null-check reference field reads the way locals already are (E658), so the crash becomes a catchable error; the release build exits 133 on the same program.
   Source: [Tomato analysis: Opus](byre-app://task/tskJgfgisEgOHp?server=https://byre-biggie-davis.tailcecab.ts.net)
-- Reject int|None used as int at compile time, matching str|None, including dict.get of a missing int
-  `str | None` used as `str` is compile-time E190, including a field inside `if b.s is not None` (fields stay un-narrowed, D102a). `int | None` used as `int` compiles and dies at runtime with E10, including `d.get('missing') + 1` on a `dict[str, int]`. Reject the `int`, `float`, and `bool` cases at compile time with the same copy-to-a-variable help.
-  Source: [Tomato analysis: Grok](byre-app://task/tskIkRRaeORDHC?server=https://byre-biggie-davis.tailcecab.ts.net)
-- Warn where a T | None value is used as T without a narrowing test
-  Add an `optional` warning wherever a `T | None` value reaches a `T` position without a narrowing test, with an opt-in strict mode, as the path to compile-checked optionals in 2.0 (the language is frozen in 1.x). Today `len(x)` on a `str | None` parameter and `d.get(k) + 1` on a `dict[str, int]` both compile and fail at run time with E10, while the guide says an optional is a plain `T` only where a test shows it is not None.
-  Source: [Tomato analysis: Opus](byre-app://task/tskJgfgisEgOHp?server=https://byre-biggie-davis.tailcecab.ts.net)

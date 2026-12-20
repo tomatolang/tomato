@@ -47,6 +47,7 @@ export class Request:
     llvm: list[str] = []
     explain_islands: bool = False
     test_seeds: bool = False
+    strict_optionals: bool = False
     entry_given: bool = False       # run: --entry was written
     file_given: bool = False        # run: a FILE was written (else it is the project's src/main.tom)
     inputs: list[str] = []          # run: the words after the FILE (and the options), given to the program as they are
@@ -107,6 +108,10 @@ def read_run_words(s: Settings, r: Request, words: list[str]):
                 r.test_seeds = True
                 i += 1
                 continue
+            if w == '--strict-optionals':
+                r.strict_optionals = True
+                i += 1
+                continue
             if w == '-o' and not have_file:
                 usage()
             if len(w) > 1 and w.startswith('-') and not have_file:
@@ -156,6 +161,10 @@ def read_build_words(s: Settings, r: Request, words: list[str]):
                 continue
             if w == '--test-seeds':
                 r.test_seeds = True
+                i += 1
+                continue
+            if w == '--strict-optionals':
+                r.strict_optionals = True
                 i += 1
                 continue
             if w == '--jobs' and r.cmd == 'build':
@@ -276,6 +285,8 @@ export async def build_command(s: Settings, cmd: str, words: list[str], home: st
             die(s, f'{r.file} is LLVM IR already (tomato build and tomato run link it as it is)')
         if r.explain_islands:
             die(s, '--explain-islands needs Tomato source to determine placement')
+        if r.strict_optionals:
+            die(s, '--strict-optionals needs Tomato source to check optional values')
         if r.entry != '' or r.test_seeds:
             die(s, f'{r.file} is LLVM IR: it is linked as it is, so --entry and --test-seeds do not apply to it')
     # what the compiler is asked for: the entry (run and compile: the one named, else main); a build with no --entry holds every entry and
@@ -284,6 +295,8 @@ export async def build_command(s: Settings, cmd: str, words: list[str], home: st
     flags = 'tests' if r.test_seeds else 'native-workers'
     if r.explain_islands:
         flags += ' explain-islands'
+    if r.strict_optionals:
+        flags += ' strict-optionals'
     if cmd == 'build' and r.entry == '':
         flags += ' entries'
     if r.entry == '':

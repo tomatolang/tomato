@@ -214,7 +214,7 @@ def loop_conservative(n: int) -> str:
     t = 0
     try:
         for i in range(n):
-            t += x
+            t += x  # allow: optional
             if i == 1:
                 x = None
             else:

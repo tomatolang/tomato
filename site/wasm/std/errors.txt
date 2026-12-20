@@ -756,3 +756,4 @@ ValueError an event name or id cannot hold a line break
 ValueError the stream is done: write after done()
 ValueError this request already has a stream
 HTTPError the handler started a stream and then gave another response or failed (the server closes the connection)
+CompileError a value of type {} may be None where {} is needed

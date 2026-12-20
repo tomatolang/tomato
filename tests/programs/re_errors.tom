@@ -19,7 +19,7 @@ def main():
     catch ValueError:
         print('invalid flags')
     try:
-        compile('(a)').match('a').group('missing')
+        compile('(a)').match('a').group('missing')  # allow: optional
         print('accepted bad group')
     catch IndexError:
         print('invalid group')

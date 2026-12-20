@@ -17,7 +17,7 @@ def main():
         if p.search(lines, start, start + 11) is not None:
             found += 1
         start += 12
-    print(found, compile('world').search(lines, 6, 11).span(), compile('world').search(lines, 6, 10) is None)
+    print(found, compile('world').search(lines, 6, 11).span(), compile('world').search(lines, 6, 10) is None)  # allow: optional
     try:
         compile('(a+)+$').search('a' * 40 + 'b')
         print('limit missed')

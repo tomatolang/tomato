@@ -8,13 +8,13 @@ class Box:
         self.n = n
 
 def plain(o: Box | None, t: int) -> int:
-    return t + o.n
+    return t + o.n  # allow: optional
 
 def fused(o: Box | None, t: int) -> int:
-    return (t * 2) + o.n * 3
+    return (t * 2) + o.n * 3  # allow: optional
 
 def mixed(o: Box | None, t: int) -> int:
-    x: int = t - o.n * 2 + 5 * o.n
+    x: int = t - o.n * 2 + 5 * o.n  # allow: optional
     return x
 
 @main

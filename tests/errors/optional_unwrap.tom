@@ -1,0 +1,26 @@
+class Box:
+    count: int | None = None
+
+def need(n: int):
+    print(n)
+
+def use(x: int | None, text: str | None, flag: bool | None, ratio: float | None, box: Box, d: dict[str, int]) -> int:
+    need(x)
+    print(len(text))
+    print(not flag)
+    print(ratio + 1.0)
+    if box.count is not None:
+        print(box.count + 1)
+    print(d.get('miss') + 1)
+    print(x, text, flag, ratio)
+    if x is not None:
+        need(x)
+    count = box.count
+    if count is not None:
+        need(count)
+    need(x)  # allow: optional
+    return d.get('port')
+
+@main
+def main():
+    print(use(1, 'text', True, 1.0, Box(), {'port': 80}))

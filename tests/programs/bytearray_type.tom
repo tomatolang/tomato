@@ -146,7 +146,7 @@ def main():
     r = maybe(True)
     if r is not None:
         print(len(r), r[0])
-    print(maybe(False), maybe(True) == bytearray(b'yes'))
+    print(maybe(False), maybe(True) == bytearray(b'yes'))  # allow: optional
     u: int | bytearray = bytearray(b'q')
     print(u, [u])
     if u is bytearray:

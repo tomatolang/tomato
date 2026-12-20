@@ -50,6 +50,7 @@ before it runs. The checks are:
 | `module-shadow` | a file of the project (next to the program or in `src/`) has the name of a std module, so `import json` gets the file; once for each name, at its first import (D115a) | `the file json.tom of this project shadows the standard module 'json'` |
 | `unstable` | a program uses a feature that is still on the unstable list of `docs/provisional.md` (section 1): `progress_bar`, `random.choice`, `shuffle` or `sample`, a method marker beyond `@add` such as `@eq` or `@iter`, a task launch through `start` or an async iterator, a name of the std of stage 1 of the shell-to-Tomato plan such as `os.copy` or `signal.watch` (U7), `math.golden` (U8), `sqlite3` (U9), or an `@frozen` class marker (U10). The warning appears once for each feature in a build, at its first use (D121a, D129a) | `'progress_bar' is an unstable feature (U3, the text progress_bar draws)` |
 | `deprecated` | a program uses a std function, class, constant or module that a minor release has deprecated, and a later minor release may remove (D129a); once for each name in a build, at its first use | `'old_double' is deprecated (deprecated_fixture.old_double, since 1.1)` |
+| `optional` | an optional value is implicitly unwrapped for a use that needs a plain value. If the value is `None`, the check at run time raises E10. Test a local with `is not None`, or copy a field or expression to a local and test that | `a value of type int \| None may be None where int is needed` |
 | `catch-order` | a `catch` clause comes after one for the same class or for a parent class, so it can never run (P16); `# allow: catch-order` on the clause hides it | `this 'catch ValueError' can never run: the clause for Error above it catches every ValueError first` |
 | `type-test` | `x in T` with a type on the right, the old spelling of the type test `x is T` (D23i); it still works in 1.0.x | `'in' with a type is the old spelling of the type test` |
 | `discarded-task` | a statement evaluates to a task handle and immediately drops it | `this statement discards a task handle` |
@@ -60,6 +61,8 @@ before it runs. The checks are:
 To silence one, write `# allow: KIND` as a comment on the line the warning points at (`total = 0  # allow: unused`). A name
 that starts with `_` is meant to be unused, and loop variables, `catch` variables and parameters are never reported as unused.
 `tomato run --no-warnings` (or `TOMATO_WARNINGS=off`) hides them all. The repl never shows warnings.
+
+Use `--strict-optionals` on `tomato compile`, `build`, `run`, or `test` to make implicit unwraps in your source compile errors. It applies to the program and its own modules. Standard-library and seed modules use the ordinary 1.x rules. `# allow: optional` and `--no-warnings` only silence warnings. Pass options before any program inputs and, for `tomato test`, before the first file.
 
 A comprehension assigns its loop variables before its filter runs. Use a different name to keep the earlier value.
 A lambda keeps the value from its creation. Create it after the assignment to capture the new value.

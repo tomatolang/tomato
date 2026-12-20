@@ -130,8 +130,8 @@ export def why(manifest_path: str, have: str, word: str) -> list[str]:
     for p in found:
         parts: list[str] = [v.m.name]
         for n in p:
-            e = entry_of(v, n)
-            parts.append(f'{n} {e.version}' if e is not None else n)
+            locked = entry_of(v, n)
+            parts.append(f'{n} {locked.version}' if locked is not None else n)
         out.append(' -> '.join(parts))
     if te is not None and len(found) == 1 and len(found[0]) == 1:
         out.append(f'{target} {te.version} is asked for by tomato.toml itself')
@@ -240,8 +240,11 @@ export def search(words: list[str]) -> list[str]:
                 continue
             rec = load_seed(idx, full)
             count = len(rec.versions) if rec is not None else 0
-            best = newest_listed(rec) if rec is not None else None
-            shown = best.version if best is not None else 'no version this registry lists'
+            shown = 'no version this registry lists'
+            if rec is not None:
+                best = newest_listed(rec)
+                if best is not None:
+                    shown = best.version
             line = f'{full}  {shown}  ({count} version' + ('' if count == 1 else 's') + ')'
             if short != '':
                 line += f'  short name: {short}'

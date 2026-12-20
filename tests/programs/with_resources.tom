@@ -90,7 +90,7 @@ def resources():
 
     events = []
     try:
-        with Empty(events) as label:
+        with Empty(events) as label:  # allow: optional
             assert False
     catch RuntimeError as err:
         assert err.id == 'E10'

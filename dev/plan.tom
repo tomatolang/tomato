@@ -461,7 +461,6 @@ export def build(fast: bool) -> Plan:
     p.reg('t', 'rest', ['t_neg', 'int_never_none', 'a value of type int is never None, so it cannot be compared with None'])
     p.reg('t', 'rest', ['t_neg', 'optional_int_len', 'the argument of len has type int | None, but str is expected'])
     p.reg('t', 'rest', ['t_neg', 'optional_int_conditional', 'the two values of this conditional expression have different types: int and None'])
-    p.reg('t', 'rest', ['t_neg', 'dict_get_optional_values', 'get(key) gives None for a missing key, but a value of type int | None cannot be None'])
     p.reg('t', 'rest', ['t_neg', 'optional_int_three_way', 'a union cannot hold None together with two or more other types'])
     p.reg('t', 'rest', ['t_neg', 'optional_narrow_field', "cannot use '+' with str | None and str"])
     p.reg('t', 'rest', ['t_neg', 'optional_narrow_assigned', "cannot use '+' with str | None and str"])

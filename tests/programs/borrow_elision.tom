@@ -112,13 +112,13 @@ def main():
     # the object becomes a field of another and is read through the original name
     f = Box(20)
     g = Box(30)
-    print(f.grow(g), f.child.n, g.n)
+    print(f.grow(g), f.child.n, g.n)  # allow: optional
     g = Box(31)
-    print(f.child.n, g.n)
+    print(f.child.n, g.n)  # allow: optional
 
     # a method whose receiver is held only by the object it removes itself from
     h = Holder()
-    print(h.node.cut(h), h.node is None)
+    print(h.node.cut(h), h.node is None)  # allow: optional
     lf = Leaf(2)
     print(lf.twice(lf), lf.twice(Leaf(5)))
 

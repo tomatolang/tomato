@@ -13,8 +13,8 @@ def main():
         print(m.group(), m.group(1), m.group('word'), m.group(2), m.matched(2))
         print(m.groups(), m.groupdict(), m.start(), m.end(), m.span(2))
         print(m.expand('\\g<word>-\\2'))
-    print(p.match('!aa') is None, p.match('!aa', 1).span(), p.fullmatch('aa').span())
-    print(match('a', 'ab').group(), search('b', 'ab').span(), fullmatch('ab', 'ab').span())
+    print(p.match('!aa') is None, p.match('!aa', 1).span(), p.fullmatch('aa').span())  # allow: optional
+    print(match('a', 'ab').group(), search('b', 'ab').span(), fullmatch('ab', 'ab').span())  # allow: optional
     print(findall('(a)', 'aba'), findall_groups('(a)', 'aba'), len(finditer('a', 'aba')))
     print(sub('(a)', '<\\1>', 'aba'), subn('a', 'X', 'aba', 1), sub_with('a', bracket, 'aba'))
     print(split('(,)', 'a,b,c', 1), escape('a.b #'))
@@ -24,4 +24,4 @@ def main():
     print(fullmatch('(?x)a # ignored\n *', 'aaa') is not None)
     print(fullmatch('(?i:a)(?-i:b)', 'Ab') is not None, fullmatch('(?i:a)(?-i:b)', 'AB') is None)
     print(compile('(ab)(?<=\\1)c').fullmatch('abc') is not None)
-    print(compile('a*').search('a', 99).span())
+    print(compile('a*').search('a', 99).span())  # allow: optional

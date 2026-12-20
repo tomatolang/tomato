@@ -35,7 +35,7 @@ class Point:
 
 @main
 async def main():
-    # d.get(key) gives None for a missing key, whatever the value type
+    # d.get(key) gives None for a missing key when the value type supports None
     ages: dict[str, int] = {'ann': 31, 'zero': 0}
     print(ages.get('ann'), ages.get('bob'), ages.get('zero'))
     a = ages.get('ann')
@@ -109,3 +109,21 @@ async def main():
     assert_not_none[bool](flags.get('off'))
     assert_none[float](ratios.get('e'))
     print('asserted')
+
+    data: dict[str, bytes] = {'hit': b'ok'}
+    hit: bytes | None = data.get('hit')
+    miss: bytes | None = data.get('miss')
+    if hit is not None:
+        print(hit.decode())
+    print(miss is None)
+
+    nullable: dict[str, int | None] = {'none': None, 'big': 10 ** 30}
+    big: int | None = nullable.get('big')
+    nullable.remove('big')
+    print(big, nullable.get('none'), nullable.get('miss'))
+    print('none' in nullable, 'miss' in nullable, nullable.get('none', 9), nullable.get('miss', 9))
+
+    texts: dict[str, str | None] = {'none': None, 'hit': 'text'}
+    text: str | None = texts.get('hit')
+    texts.remove('hit')
+    print(text, texts.get('none'), texts.get('missing'))

@@ -16,7 +16,7 @@ class Counter:
     def bump(self):
         if self.n is None:
             self.n = 0
-        self.n = self.n + 1
+        self.n = self.n + 1  # allow: optional
 
 def plus(x: int | None, d: int) -> int | None:
     if x is None:
@@ -64,7 +64,7 @@ def main():
     print(x)
     f: float | None = 2.5
     b: bool | None = True
-    print(f, b, f * 2.0, f + 1.0, f < 3.0, -f, not b)
+    print(f, b, f * 2.0, f + 1.0, f < 3.0, -f, not b)  # allow: optional
     print(plus(x, 2), plus(None, 3), half(f), half(None), flip(b), flip(None))
     print(find([4, 5, 6], 5), find([4, 5, 6], 9))
     print(describe(), describe(1), describe(1, 2.5, False), describe(z=True))
@@ -75,7 +75,7 @@ def main():
     # fields
     p = Person(30)
     print(p.age, p.score, p.active)
-    p.age = p.age + 1
+    p.age = p.age + 1  # allow: optional
     p.score = 1.5
     p.active = False
     print(p.age, p.score, p.active)
@@ -86,13 +86,13 @@ def main():
     c.bump()
     print(c.n)
     # printing and text
-    print(f'{x} {f} {b} {x:4}|{f:.2f}|{x:>3}')
+    print(f'{x} {f} {b} {x:4}|{f:.2f}|{x:>3}')  # allow: optional
     print(str(x), str(f), str(b))
     # the builtins use the value inside
-    print(abs(x), min(x, 3), max(x, 20), float(x), round(f), round(f, 1), abs(f), float(f), chr(x + 56))
+    print(abs(x), min(x, 3), max(x, 20), float(x), round(f), round(f, 1), abs(f), float(f), chr(x + 56))  # allow: optional
     # numbers that do not fit a machine word
     big: int | None = 10 ** 30
-    print(big, big + 1)
+    print(big, big + 1)  # allow: optional
     bigf: float | None = 10.0 ** 400
     print(bigf)
     # lists
@@ -123,21 +123,21 @@ def main():
     # a None used as a value stops the program with a RuntimeError the program can catch
     r: int | None = None
     try:
-        print(r + 1)
+        print(r + 1)  # allow: optional
     catch RuntimeError as err:
         print('caught:', err.message)
     g: float | None = None
     try:
-        print(g * 2.0)
+        print(g * 2.0)  # allow: optional
     catch RuntimeError as err:
         print('caught:', err.message)
     k: bool | None = None
     try:
-        print(not k)
+        print(not k)  # allow: optional
     catch RuntimeError as err:
         print('caught:', err.message)
     try:
-        z: int = r
+        z: int = r  # allow: optional
         print(z)
     catch RuntimeError as err:
         print('caught:', err.message)

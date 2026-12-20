@@ -536,8 +536,9 @@ def version_of(idx: Index, label: str, t: Value, order: int, rec: SeedRec) -> Ve
 # names.toml and yanks.toml: what the reviewers did, as the registry says it stands now
 
 export def load_names(idx: Index) -> NamesRec:
-    if idx.names_cache is not None:
-        return idx.names_cache
+    cached = idx.names_cache
+    if cached is not None:
+        return cached
     rec = NamesRec()
     idx.names_cache = rec
     path = idx.root + '/names.toml'

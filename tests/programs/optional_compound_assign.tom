@@ -12,7 +12,7 @@ def big() -> int:
 def add(a: int | None) -> int:
     t = big()
     try:
-        t += a
+        t += a  # allow: optional
     catch RuntimeError:
         pass
     return t
@@ -20,7 +20,7 @@ def add(a: int | None) -> int:
 def sub(a: int | None) -> int:
     t = big()
     try:
-        t -= a
+        t -= a  # allow: optional
     catch RuntimeError:
         pass
     return t
@@ -28,7 +28,7 @@ def sub(a: int | None) -> int:
 def mul(a: int | None) -> int:
     t = big()
     try:
-        t *= a
+        t *= a  # allow: optional
     catch RuntimeError:
         pass
     return t
@@ -36,7 +36,7 @@ def mul(a: int | None) -> int:
 def other_side(a: int | None) -> int:
     t = big()
     try:
-        t = a + t
+        t = a + t  # allow: optional
     catch RuntimeError:
         pass
     return t
@@ -44,7 +44,7 @@ def other_side(a: int | None) -> int:
 def other_side_sub(a: int | None) -> int:
     t = big()
     try:
-        t = a - t
+        t = a - t  # allow: optional
     catch RuntimeError:
         pass
     return t
@@ -52,7 +52,7 @@ def other_side_sub(a: int | None) -> int:
 def nested_tree(a: int | None) -> int:
     t = big()
     try:
-        t = (t + a) * 3
+        t = (t + a) * 3  # allow: optional
     catch RuntimeError:
         pass
     return t
@@ -60,7 +60,7 @@ def nested_tree(a: int | None) -> int:
 def deeper(a: int | None) -> int:
     t = big()
     try:
-        t = 2 * t + a
+        t = 2 * t + a  # allow: optional
     catch RuntimeError:
         pass
     return t
@@ -68,7 +68,7 @@ def deeper(a: int | None) -> int:
 def divided(a: int | None) -> int:
     t = big()
     try:
-        t = t // 3 + a
+        t = t // 3 + a  # allow: optional
     catch RuntimeError:
         pass
     return t
@@ -76,7 +76,7 @@ def divided(a: int | None) -> int:
 def twice(a: int | None, b: int | None) -> int:
     t = big()
     try:
-        t = t + a + b
+        t = t + a + b  # allow: optional
     catch RuntimeError:
         pass
     return t
@@ -86,8 +86,8 @@ def two_statements(a: int | None) -> int:
     u = big() + 1
     try:
         t += 1
-        u += a
-        t += a
+        u += a  # allow: optional
+        t += a  # allow: optional
     catch RuntimeError:
         pass
     return t + u * 2
@@ -97,7 +97,7 @@ def looped(xs: list[int | None]) -> int:
     t = big()
     try:
         for x in xs:
-            t += x
+            t += x  # allow: optional
     catch RuntimeError:
         pass
     return t
@@ -105,7 +105,7 @@ def looped(xs: list[int | None]) -> int:
 # not caught here: the caller catches it, and the variable of this function is released by the unwinding exactly once
 def uncaught(a: int | None) -> int:
     t = big()
-    t += a
+    t += a  # allow: optional
     return t
 
 def caller(a: int | None) -> int:
@@ -134,7 +134,7 @@ def fixed(a: int) -> int:
 def text(a: str | None) -> str:
     s = 'abc' * 4
     try:
-        s += a
+        s += a  # allow: optional
     catch RuntimeError:
         pass
     return s
@@ -142,7 +142,7 @@ def text(a: str | None) -> str:
 def items(a: list[int] | None) -> list[int]:
     xs = [1, 2]
     try:
-        xs += a
+        xs += a  # allow: optional
     catch RuntimeError:
         pass
     return xs
@@ -150,8 +150,8 @@ def items(a: list[int] | None) -> list[int]:
 def floats(a: float | None) -> float:
     f = 2.0 ** 200
     try:
-        f += a
-        f *= a
+        f += a  # allow: optional
+        f *= a  # allow: optional
     catch RuntimeError:
         pass
     return f

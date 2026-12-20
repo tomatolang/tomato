@@ -476,6 +476,9 @@ def strip_optional(t: str) -> str:
         return t[:-1]
     return t
 
+def can_wrap_optional(t: str) -> bool:
+    return t == 'str' or t == 'bytes' or t == 'int' or t == 'float' or t == 'bool' or is_list(t) or is_dict(t) or is_set(t) or is_class(t) or is_iface(t) or is_mtuple(t)
+
 def is_value_optional(t: str) -> bool:
     # int | None, float | None and bool | None: a pointer to the same heap box a union holds its members in (the value at byte 16),
     # null for None. The other optionals (text, lists, objects ...) are the pointer to the value itself.
@@ -1723,6 +1726,8 @@ class Mod:
     callback_frames: list[str] = []     # require a proof of the actual arguments at each start
     capture_sources: dict[str, ClosureSource] = {}
     check_workers: bool = False
+    strict_optionals: bool = False
+    optional_error: str = ''
 
     # Immutable values whose entire reachable graph can be published by the owning island.
     # A function type alone does not establish anything about the closure's captures.
@@ -2911,7 +2916,7 @@ class Mod:
             elif members[1].fields[0].text != 'None':
                 return ''
             wrapped = self.type_name(vn(other))
-            if not (wrapped == 'str' or wrapped == 'bytes' or wrapped == 'int' or wrapped == 'float' or wrapped == 'bool' or is_list(wrapped) or is_dict(wrapped) or is_set(wrapped) or is_class(wrapped) or is_iface(wrapped) or is_mtuple(wrapped)):
+            if not can_wrap_optional(wrapped):
                 return ''
             return f'{wrapped}?'
         if name == 'task' and t.fields[2].tag == 'n' and t.fields[1].tag == 'z':
@@ -4009,10 +4014,12 @@ class Gen:
 
     def store_owned(self, slot: str, e: Ex, old_small: bool = False):
         # the slot takes over the reference and releases what it held (an int slot known to hold a small number frees nothing)
-        if self.mod.check_workers and is_fn(e.ty) and e.closure is not None:
-            alias = ClosureSource()
-            alias.captures.append(e.closure)
-            self.closure_slot(slot, alias, f'store ptr {e.reg}, ptr {slot}')
+        if self.mod.check_workers and is_fn(e.ty):
+            closure = e.closure
+            if closure is not None:
+                alias = ClosureSource()
+                alias.captures.append(closure)
+                self.closure_slot(slot, alias, f'store ptr {e.reg}, ptr {slot}')
         if is_rc(e.ty):
             old = self.tmp('old')
             self.emit(f'{old} = load ptr, ptr {slot}')
@@ -4037,15 +4044,23 @@ class Gen:
         # an optional used where a value is needed: stop when it is None (D23b)
         if not is_optional(e.ty):
             return e
+        inner = strip_optional(e.ty)
+        help = ''
+        node = e.node
+        if node is not None:
+            help = self.optional_field_help(node, e.ty)
+        if help == '':
+            help = "\ntest the variable with 'is not None' before using it, or copy the expression to a variable and test that"
+        self.warn_line(line, f'a value of type {shown(e.ty)} may be None where {shown(inner)} is needed' + help, 'optional')
         bad = self.tmp('isnone')
         self.emit(f'{bad} = icmp eq ptr {e.reg}, null')
         self.fail_if(bad, 'None where a value is needed', live)
         if is_value_optional(e.ty):
             # the number or bool in the box, as a value of its own; the box is let go
-            inner = self.unbox_value(e, strip_optional(e.ty))
+            value = self.unbox_value(e, inner)
             self.release(e)
-            return inner
-        return ex(e.reg, strip_optional(e.ty))
+            return value
+        return ex(e.reg, inner)
 
     def resize(self, e: Ex, to: str) -> Ex:
         # the same number in another integer type that holds all of its values
@@ -4066,12 +4081,13 @@ class Gen:
 
     def want(self, e: Ex, ty: str, line: int, what: str) -> Ex:
         # check that e fits the type ty and return it as that type (a number is widened, an optional unwrapped)
-        if is_class(e.ty) and e.ty != '@bitarray.bitarray' and (ty == '@bitarray.bitarray' or (is_union(ty) and '@bitarray.bitarray' in union_members(ty))) and self.mod.has_op(e.ty[1:], 'bitarray'):
+        if is_class(e.ty) and e.ty != '@bitarray.bitarray' and (ty == '@bitarray.bitarray' or (is_union(ty) and '@bitarray.bitarray' in union_members(ty))):
             # an object whose class has a method marked @bitarray is used as the bitarray that method returns
             conv = self.mod.find_op(e.ty[1:], 'bitarray')
-            if len(conv.ptypes) != 0 or conv.ret != '@bitarray.bitarray':
-                raise CompileError(f"the @bitarray method '{conv.name}' must take nothing besides self and return a bitarray", line)
-            e = self.marker_call(e, conv, [], line)
+            if conv is not None and not conv.is_async:
+                if len(conv.ptypes) != 0 or conv.ret != '@bitarray.bitarray':
+                    raise CompileError(f"the @bitarray method '{conv.name}' must take nothing besides self and return a bitarray", line)
+                e = self.marker_call(e, conv, [], line)
         if is_optional(e.ty) and not is_optional(ty) and ty != 'None' and self.mod.assignable(strip_optional(e.ty), ty):
             e = self.unwrap(e, line)
         if e.ty == ty:
@@ -5980,7 +5996,7 @@ class Gen:
         self.release_held()
         err = self.tmp('err')
         args = 'ptr ' + text
-        if self.mod.has_class(cls) and len(init_method(self.mod, self.mod.find_class(cls, self.line)).ptypes) == 2:
+        if self.mod.has_class(cls) and len(init_method(self.mod, self.mod.find_class(cls, self.line)).ptypes) == 2:  # allow: optional
             args += ', ptr ' + self.mod.intern(id if id != '' else 'E371')
         self.emit(err + ' = call ptr @tomato.new.' + str(self.mod.code_of('@' + cls)) + '(' + args + ')')
         if owned:
@@ -8108,11 +8124,17 @@ class Gen:
 
     def field_not_narrowed(self, left: Node, a: Ex, right: Node, b: Ex) -> str:
         # the help line for an operator that was given a field that can be None: a field is never narrowed by an `is not None` test
-        for side in [(left, a), (right, b)]:
-            node = side[0]
-            if node.kind == 'Attr' and is_optional(side[1].ty) and path_text(node) != '':
+        help = self.optional_field_help(left, a.ty)
+        if help != '':
+            return help
+        return self.optional_field_help(right, b.ty)
+
+    def optional_field_help(self, node: Node, ty: str) -> str:
+        if node.kind == 'Attr' and is_optional(ty):
+            path = path_text(node)
+            if path != '':
                 name = node.fields[1].text
-                return f"\n'{path_text(node)}' is a field that can be None, and a field is not narrowed by an 'is not None' test\ncopy it to a variable, test that, and use the variable: {name} = {path_text(node)}"
+                return f"\n'{path}' is a field that can be None, and a field is not narrowed by an 'is not None' test\ncopy it to a variable, test that, and use the variable: {name} = {path}"
         return ''
 
     def binop(self, n: Node, expected: str) -> Ex:
@@ -9224,9 +9246,10 @@ class Gen:
             if is_async:
                 self.mod.worker_value_targets.append(target)
             for k, capture in enumerate(values):
-                if is_fn(capture.ty) and capture.closure is not None:
-                    source.captures.append(capture.closure)
-                    self.mod.capture_sources[env_ty + '.' + caps[k]] = capture.closure
+                closure = capture.closure
+                if is_fn(capture.ty) and closure is not None:
+                    source.captures.append(closure)
+                    self.mod.capture_sources[env_ty + '.' + caps[k]] = closure
                 elif not self.mod.sendable_value(capture.ty):
                     source.known = False
             value.closure = source
@@ -9351,8 +9374,9 @@ class Gen:
             actual = self.tmp('currentcode')
             self.emit(f'{actual} = call ptr @tomato_repl_function(ptr {callee})')
             callee = actual
-        if fv.closure is not None:
-            self.callbacks[callee] = fv.closure
+        closure = fv.closure
+        if closure is not None:
+            self.callbacks[callee] = closure
         if is_async:
             # the code makes the task's frame from the arguments (it keeps its own references), as an async call by name does
             fr = self.tmp('frame')
@@ -9533,11 +9557,12 @@ class Gen:
                 known = True
                 for argument in values:
                     if is_fn(argument.ty):
-                        if argument.closure is None:
+                        closure = argument.closure
+                        if closure is None:
                             known = False
                             self.fresh_reason = 'the callback target or its captures are unknown'
                             break
-                        self.fresh_callbacks.append(argument.closure)
+                        self.fresh_callbacks.append(closure)
                 if known and (receiver.ty == '' or self.mod.sendable_value(receiver.ty)):
                     self.fresh_target = symbol
                 if known and len(self.fresh_callbacks) > 0:
@@ -9924,7 +9949,7 @@ class Gen:
         if name == 'get':
             if len(args) != 1 and len(args) != 2:
                 raise CompileError("get() takes a key and optionally a default value: get(key) or get(key, default)", line)
-            if len(args) == 1 and not (vt == 'str' or vt == 'int' or vt == 'float' or vt == 'bool' or is_mtuple(vt) or is_list(vt) or is_dict(vt) or is_set(vt) or is_class(vt) or is_iface(vt)):
+            if len(args) == 1 and not (is_optional(vt) or can_wrap_optional(vt)):
                 raise CompileError(f"get(key) gives None for a missing key, but a value of type {shown(vt)} cannot be None\nwrite get(key, default), or check 'key in d' first", line)
             held_before = len(self.held)
             self.hold(d)                        # freed by the error path if the key or the default raises
@@ -9935,6 +9960,7 @@ class Gen:
                 fallback = self.owned(self.want(self.expr(args[1], vt), vt, line, 'the default of get'))
             self.drop_held(held_before)
             if len(args) == 1:
+                result = vt if is_optional(vt) else vt + '?'
                 slot1 = self.dict_find(d, k, [k, d], line)
                 gone = self.tmp('missing')
                 self.emit(f'{gone} = icmp eq ptr {slot1}, null')
@@ -9947,8 +9973,8 @@ class Gen:
                 self.emit(f'{found1} = load {llvm_type(vt)}, ptr {slot1}')
                 got1 = ex(found1, vt)
                 self.retain(got1)
-                if vt == 'int' or vt == 'float' or vt == 'bool':
-                    got1 = self.box_as(got1, vt, vt + '?')        # a number or bool is handed out in a box of its own (it may be None)
+                if vt != result and is_value_optional(result):
+                    got1 = self.box_as(got1, vt, result)        # a plain number or bool needs a box so the result can be None
                 hit_end1 = self.label('gotend')       # (retain of a float adds blocks of its own: the phi names the last one)
                 self.br(hit_end1)
                 self.place(hit_end1)
@@ -9960,7 +9986,7 @@ class Gen:
                 self.emit(f'{r1} = phi ptr [{got1.reg}, %{hit_end1}], [null, %{miss1}]')
                 self.release(k)
                 self.release(d)
-                return ret_ex(r1, vt + '?')
+                return ret_ex(r1, result)
             slot = self.dict_find(d, k, [k, d, fallback], line)
             missing = self.tmp('missing')
             self.emit(f'{missing} = icmp eq ptr {slot}, null')
@@ -12526,7 +12552,7 @@ class Gen:
         cls = obj.ty[1:]
         marked = self.mod.find_op(cls, marker)
         # An override inherits the hook even when it does not repeat the marker.
-        return self.mod.find_method(cls, marked.name, line)
+        return self.mod.find_method(cls, marked.name, line)  # allow: optional
 
     def with_open(self, n: Node) -> Ex:
         held = val_node(n.fields[0])
@@ -14190,8 +14216,10 @@ class Gen:
             return 'int'
         if t == 'str' or t == 'File':
             return 'str'
-        if is_class(t) and self.mod.has_op(t[1:], 'iter'):
-            return self.mod.find_op(t[1:], 'iter').ret
+        if is_class(t):
+            op = self.mod.find_op(t[1:], 'iter')
+            if op is not None and not op.is_async:
+                return op.ret
         return ''
 
     def for_union(self, s: Node, name: str):
@@ -14383,11 +14411,11 @@ class Gen:
             return
         if is_class(lst.ty):
             ai = self.mod.find_op(lst.ty[1:], 'iter')
-            if ai is not None and ai.is_async:
-                raise CompileError("'" + shown(lst.ty) + "' loops over async statuses, so it needs async for\nwrite: async for " + s.fields[0].text + " in ...:", s.line)
-        if is_class(lst.ty) and self.mod.has_op(lst.ty[1:], 'iter'):
-            self.inline_gen(s, self.mod.find_op(lst.ty[1:], 'iter'), lst, [], s.line)
-            return
+            if ai is not None:
+                if ai.is_async:
+                    raise CompileError("'" + shown(lst.ty) + "' loops over async statuses, so it needs async for\nwrite: async for " + s.fields[0].text + " in ...:", s.line)
+                self.inline_gen(s, ai, lst, [], s.line)
+                return
         if is_set(lst.ty) or is_dict(lst.ty):
             # a loop over a set or dict walks a snapshot of its keys (P28)
             keys = f'list[{set_elem(lst.ty)}]'
@@ -15691,14 +15719,15 @@ def compile_constructor(c: ClassInfo, mod: Mod):
     obj = g.tmp('obj')
     g.emit(f'{obj} = call ptr @tomato_alloc(i64 {size}, i64 {code})')
     for k, fld in enumerate(c.fields):
-        if fld.default is not None:
+        default = fld.default
+        if default is not None:
             # Inherited defaults use the names and type arguments at their
             # declaration (e.g. the private permit storage in asyncio.Lock).
             if fld.owner != '' and fld.owner != c.name:
                 declaring = mod.find_class(fld.owner, c.line)
                 mod.cur = declaring.module
                 mod.tvars = declaring.targs
-            v = g.expr(fld.default, fld.ty)
+            v = g.expr(default, fld.ty)
             v = g.want(v, fld.ty, c.line, 'the default of field ' + fld.name)
             v = g.owned(v)
             mod.cur = c.module
@@ -16868,7 +16897,7 @@ def show_item(mod: Mod, et: str, e: str, line: int) -> str:
 
 def iter_elem(mod: Mod, ty: str) -> str:
     # what the @iter method of a class yields
-    return mod.find_op(ty[1:], 'iter').ret
+    return mod.find_op(ty[1:], 'iter').ret  # allow: optional
 
 # the Tomato source of what a dict or set whose keys are class instances or tuples needs (key kind 3): the hash of a key, the
 # comparison of two keys, and the walk over the entries whose stored hash is equal to a key's that finds the one that is equal
@@ -17244,7 +17273,14 @@ def is_user_module(mod: Mod, module: str) -> bool:
     return module == 'main' or module in mod.src_used or module not in std_modules()
 
 def warn_source_line(mod: Mod, module: str, line: int, message: str, kind: str):
-    if not is_user_module(mod, module):
+    if kind == 'optional':
+        if module == 'builtin' or module not in mod.sources or module in mod.seed_used or module in mod.std_used:
+            return
+        if mod.strict_optionals:
+            if mod.optional_error == '':
+                mod.optional_error = located(mod, message, line, 0, module)
+            return
+    elif not is_user_module(mod, module):
         return
     src = mod.sources[module]
     lines = src.split('\n')
@@ -18052,7 +18088,7 @@ def located(mod: Mod, message: str, line: int, col: int, module: str, end: int =
         return format_error(message, line, col, mod.sources[module], where, error_label(mod, message), end, region)
     return format_error(message, 0, 0, '', '', error_label(mod, message))
 
-export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: str = 'debug', path: str = '', seeds: list[str] = [], src_dir: str = '', all_entries: bool = False, embedded: dict[str, str] = {}, threaded: bool = False, auto_workers: bool = False, explain_islands: bool = False, reads: SourceReads | None = None) -> str:
+export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: str = 'debug', path: str = '', seeds: list[str] = [], src_dir: str = '', all_entries: bool = False, embedded: dict[str, str] = {}, threaded: bool = False, auto_workers: bool = False, explain_islands: bool = False, reads: SourceReads | None = None, strict_optionals: bool = False) -> str:
     # LLVM IR for the program, or a Diagnostic whose message is the finished error text
     mod = Mod()
     result = ''
@@ -18062,6 +18098,7 @@ export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: s
         mod.threaded = threaded
         mod.explain_islands = explain_islands
         mod.check_workers = threaded or auto_workers
+        mod.strict_optionals = strict_optionals
         mod.preload = early
         mod.main_path = path
         mod.src_dir = src_dir
@@ -18098,6 +18135,9 @@ export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: s
         if auto_workers and not threaded and not mod.repl_session and not mod.test_driver and len(mod.started_functions) > 0:
             threaded = True
             continue
+        # Type inference can lower an expression provisionally. Report the diagnostic after the compilation pass succeeds.
+        if mod.optional_error != '':
+            raise Diagnostic(mod.optional_error)
         has_free_start = False
         if not mod.repl_session and not mod.test_driver:
             for site in mod.worker_starts:

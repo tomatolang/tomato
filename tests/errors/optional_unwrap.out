@@ -1,0 +1,43 @@
+warning: a value of type int | None may be None where int is needed
+ --> tests/errors/optional_unwrap.tom:8:5
+  |
+8 |     need(x)
+  |     ^^^^^^^
+  = help: test the variable with 'is not None' before using it, or copy the expression to a variable and test that
+warning: a value of type str | None may be None where str is needed
+ --> tests/errors/optional_unwrap.tom:9:5
+  |
+9 |     print(len(text))
+  |     ^^^^^^^^^^^^^^^^
+  = help: test the variable with 'is not None' before using it, or copy the expression to a variable and test that
+warning: a value of type bool | None may be None where bool is needed
+  --> tests/errors/optional_unwrap.tom:10:5
+   |
+10 |     print(not flag)
+   |     ^^^^^^^^^^^^^^^
+   = help: test the variable with 'is not None' before using it, or copy the expression to a variable and test that
+warning: a value of type float | None may be None where float is needed
+  --> tests/errors/optional_unwrap.tom:11:5
+   |
+11 |     print(ratio + 1.0)
+   |     ^^^^^^^^^^^^^^^^^^
+   = help: test the variable with 'is not None' before using it, or copy the expression to a variable and test that
+warning: a value of type int | None may be None where int is needed
+  --> tests/errors/optional_unwrap.tom:13:9
+   |
+13 |         print(box.count + 1)
+   |         ^^^^^^^^^^^^^^^^^^^^
+   = help: 'box.count' is a field that can be None, and a field is not narrowed by an 'is not None' test
+   = help: copy it to a variable, test that, and use the variable: count = box.count
+warning: a value of type int | None may be None where int is needed
+  --> tests/errors/optional_unwrap.tom:14:5
+   |
+14 |     print(d.get('miss') + 1)
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: test the variable with 'is not None' before using it, or copy the expression to a variable and test that
+warning: a value of type int | None may be None where int is needed
+  --> tests/errors/optional_unwrap.tom:22:5
+   |
+22 |     return d.get('port')
+   |     ^^^^^^^^^^^^^^^^^^^^
+   = help: test the variable with 'is not None' before using it, or copy the expression to a variable and test that

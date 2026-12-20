@@ -81,8 +81,8 @@ def pair_locals(toks: list[Token], start: int) -> list[str]:
 
 # marks the names that stand for a function called in generated code (len, range, str, ValueError, AssertionError) as the built-ins
 def mark_core(v: Val):
-    if v.tag == 'n' and v.node is not None:
-        n = v.node
+    n = v.node
+    if v.tag == 'n' and n is not None:
         n.col = 0                  # the tree was read from text the compiler wrote, so its columns are not the user's
         n.end = 0
         n.at = 0
@@ -226,7 +226,7 @@ def dump_vals(items: list[Val]) -> str:
 
 def dump_val(v: Val) -> str:
     if v.tag == 'n':
-        return dump(v.node)
+        return dump(val_node(v))
     if v.tag == 's':
         return f'"{escape(v.text)}"'
     if v.tag == 'i':
@@ -272,9 +272,10 @@ def is_none_name(n: Node) -> bool:
 
 # gives a generated tree (made from text) the line of the statement it stands for
 def set_line(v: Val, line: int):
-    if v.tag == 'n' and v.node is not None:
-        v.node.line = line
-        for f in v.node.fields:
+    n = v.node
+    if v.tag == 'n' and n is not None:
+        n.line = line
+        for f in n.fields:
             set_line(f, line)
     elif v.tag == 'l' or v.tag == 't':
         for item in v.items:
@@ -298,12 +299,14 @@ def check_target(e: Node, t: Token):
 # The names a function binds: its parameters and the variables it declares, assigns (also by unpacking and as a loop variable), catches
 # or takes in a lambda, in whatever depth of its body.
 def collect_bound(v: Val, out: list[str]):
-    if v.tag == 'n' and v.node is not None:
-        n = v.node
+    n = v.node
+    if v.tag == 'n' and n is not None:
         if n.kind == 'Param' or n.kind == 'Declare' or n.kind == 'For' or n.kind == 'AsyncFor':
             out.append(n.fields[0].text)
-        elif n.kind == 'Assign' and n.fields[0].tag == 'n' and n.fields[0].node is not None and n.fields[0].node.kind == 'Name':
-            out.append(n.fields[0].node.fields[0].text)
+        elif n.kind == 'Assign' and n.fields[0].tag == 'n':
+            target = n.fields[0].node
+            if target is not None and target.kind == 'Name':
+                out.append(target.fields[0].text)
         elif n.kind == 'Lambda':
             for nm in n.fields[0].items:
                 out.append(nm.text)
@@ -321,8 +324,8 @@ def collect_bound(v: Val, out: list[str]):
 # that is the variable's field or method, so the one name is split back into `m` and `.name` (D115a). A function's own names win over
 # an import's prefix wherever the function binds them, as they win over a built-in's name; the module is `math.sqrt` there.
 def split_local_prefixes(v: Val, prefixes: list[str], bound: list[str]):
-    if v.tag == 'n' and v.node is not None:
-        n = v.node
+    n = v.node
+    if v.tag == 'n' and n is not None:
         if n.kind == 'Name':
             text = n.fields[0].text
             dot = text.find('.')
@@ -1295,7 +1298,7 @@ export class Parser:
             lam = self.lambda_expr()
             if lam is None:
                 self.err('expected a lambda after async, such as async x -> await f(x)')
-            lam.fields[2] = vb(True)
+            lam.fields[2] = vb(True)  # allow: optional
             return lam
         line = self.cur().line
         names: list[Val] = []

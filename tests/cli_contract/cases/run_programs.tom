@@ -92,6 +92,22 @@ def main():
     c.run_check('run: a warning is shown on standard error, then the program runs', '0', '2', '@warning.txt', ['run', 'warn.tom'])
     c.run_check('run --no-warnings hides it', '0', '2', '', ['run', 'warn.tom', '--no-warnings'])
     c.run_check('run: TOMATO_WARNINGS=off hides it too', '0', '2', '', ['run', 'warn.tom'], env={'TOMATO_WARNINGS': 'off'})
+    optional = 'def next_value(x: int | None) -> int:\n    return x + 1\n@main\ndef main():\n    print(next_value(1))\n'
+    message = 'a value of type int | None may be None where int is needed'
+    cache = {'TOMATO_CACHE_DIR': c.path('optional-cache')}
+    c.write('optional.tom', optional)
+    for _ in range(2):
+        c.run_check('run: implicit unwrap warns and runs, including with the IR cached', '0', '2', '~warning: ' + message, ['run', 'optional.tom'], env=cache)
+    c.run_check('run: strict optionals rejects the unwrap even if non-strict IR is cached', '1', '', '~' + message, ['run', 'optional.tom', '--strict-optionals', '--no-warnings'], env=cache)
+    c.run_check('build: strict optionals rejects the unwrap', '1', '', '~' + message, ['build', 'optional.tom', '--strict-optionals', '-o', 'optional-app'])
+    c.run_check('test: strict optionals reaches the build of a test file', '1', '~' + message, '', ['test', '--strict-optionals', 'optional.tom'])
+    c.write('optional_allowed.tom', optional.replace('return x + 1', 'return x + 1  # allow: optional'))
+    c.run_check('compile: a warning allowance leaves the strict error in force', '1', '', '~' + message, ['compile', '--strict-optionals', 'optional_allowed.tom'])
+    c.write('optional_guarded.tom', optional.replace('    return x + 1', '    if x is None:\n        return 0\n    return x + 1'))
+    c.run_check('run: strict optionals accepts a local narrowed by a guard', '0', '2', '', ['run', 'optional_guarded.tom', '--strict-optionals'])
+    c.write('optional_project/math.tom', 'export def next_value(x: int | None) -> int:\n    return x + 1\n')
+    c.write('optional_project/main.tom', 'from math import next_value\n@main\ndef main():\n    print(next_value(1))\n')
+    c.run_check('compile: strict optionals checks a local module with a std name', '1', '', '~' + message, ['compile', 'optional_project/main.tom', '--strict-optionals'])
     # a feature on the unstable list (docs/provisional.md, D121a) warns too, once, and the program still runs; the allow comment and the switches hide it
     c.write('unstable.tom', 'from random import Random, choice, sample\n\n@main\ndef main():\n    rng = Random(1)\n    print(len(sample(rng, [1, 2, 3], 2)), choice(rng, [7]))\n')
     c.run_check('run: a feature of the unstable list warns on standard error, then the program runs', '0', '2 7', '@unstable_warning.txt', ['run', 'unstable.tom'])
