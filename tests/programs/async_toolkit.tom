@@ -168,7 +168,7 @@ async def total(xs: list[int]) -> int:
     return sum(xs)
 
 async def unread_then_get(q: asyncio.Queue[int]):
-    start fails_soon()
+    start fails_soon()     # allow: discarded-task
     await sleep(0)
     try:
         print('got', await q.get())

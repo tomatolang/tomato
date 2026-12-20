@@ -156,7 +156,7 @@ async def main():
     # an error in a task started through a value, which nobody awaits, is raised at the next await (D58a)
     lost: async fn() -> int = fails
     try:
-        start lost()       # allow: unstable
+        start lost()       # allow: unstable  # allow: discarded-task
         await sleep(0)
         await sleep(0)
         print('not reached')

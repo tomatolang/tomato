@@ -44,10 +44,11 @@ cancel of the awaiting task reaches into it (D76b), and an error in it is raised
   atomic on its island.
 - Sendability (D182a): an async function value is sendable exactly when a `fn` value would be: a named function is, and a lambda
   is when everything it captured is sendable. The check is at the lambda, as today.
-- Placement: `start serve(addr, handle)` can go to a worker island when its arguments, including `handle`, are proven, by the same
-  proof `fn` callbacks get today. A start through a value (`start handle(req)`) stays on the island that runs it, because the
-  compiler does not know the value's target there; it is never moved somewhere unsafe. Which island runs a task is not promised (U6),
-  so this can widen later without breaking programs.
+- Placement: a call such as `start serve(addr, handle)` or `await serve(addr, handle)` can give the new frame a proof of its
+  callback arguments. A nested direct start can forward that proof. A start through a proven async value is eligible if its
+  arguments and result are sendable. The same launch can stay local when a different caller supplies a mutable capture or an
+  unknown value. This also applies to starts that forward synchronous `fn` callbacks to an async function. In a placement
+  explanation, `conditionally free` denotes a launch guarded by the proof on the caller's frame. Scheduling is provisional (U6).
 - Errors crossing islands keep the D182a snapshot rules (E716, E717); there are no new runtime errors. New compile errors: E726
   to E729 (`docs/errors.md`).
 

@@ -1,6 +1,6 @@
 error[E719]: field 'items' of frozen class 'Basket' must be const and have a sendable type
- --> tests/errors/frozen_list_field.tom:2:1
+ --> tests/errors/frozen_list_field.tom:3:11
   |
-2 | class Basket:
-  | ^^^^^^^^^^^^^
+3 |     const items: list[int] = [1]
+  |           ^^^^^
   = help: a const field still shares its mutable list with aliases; use a tuple of sendable values for fixed contents

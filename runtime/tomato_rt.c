@@ -75,6 +75,7 @@ typedef struct {
     int next_index;
     CycleCollector gc;
     const char *trace_functions[TRACE_MAX];
+    Str *unread_site;
     int trace_lines[TRACE_MAX], trace_count, trace_extra, caught_line;
     Unread *unread;
     int64_t unread_count, unread_capacity;
@@ -130,11 +131,12 @@ void tomato_trace_clear(void) {
     Island *owner = running_island();
     owner->caught_line = owner->trace_count >= 2 && !owner->trace_extra ? owner->trace_lines[owner->trace_count - 2] : 0;
     owner->trace_count = owner->trace_extra = 0;
+    owner->unread_site = NULL;
 }
 /* A catch block with a bare `raise` keeps what its error was when it was caught: the line it was raised on, who raised it (the program
  * or the runtime) and the call trace so far (D110a). tomato_catch_restore puts them back when the block raises the error again, so
  * the error leaves as if nothing had caught it. The state is a text object, so the compiler's slots free it with the function. */
-typedef struct { int32_t line, rt, n, more; int32_t lines[TRACE_MAX]; const char *fns[TRACE_MAX]; } CatchState;
+typedef struct { int32_t line, rt, n, more; Str *unread_site; int32_t lines[TRACE_MAX]; const char *fns[TRACE_MAX]; } CatchState;
 /* The line the error that was last caught was at in the function the catch called: in debug mode only, which keeps the call trace
  * (0 in release mode, or when the trace was too long to keep). */
 int64_t tomato_caught_line(void) { return running_island()->caught_line; }
@@ -791,6 +793,7 @@ void *tomato_catch_save(int32_t line, int32_t rt) {
     CatchState c;
     memset(&c, 0, sizeof c);
     c.line = line; c.rt = rt; c.n = owner->trace_count; c.more = owner->trace_extra;
+    c.unread_site = owner->unread_site;
     for (int i = 0; i < owner->trace_count; i++) { c.lines[i] = owner->trace_lines[i]; c.fns[i] = owner->trace_functions[i]; }
     Str *s = str_alloc((int64_t)sizeof c);
     memcpy(s->data, &c, sizeof c);
@@ -802,6 +805,7 @@ void tomato_catch_restore(void *state, int32_t *line, int32_t *rt) {
     memcpy(&c, ((Str *)state)->data, sizeof c);
     *line = c.line; *rt = c.rt;
     owner->trace_count = c.n; owner->trace_extra = c.more;
+    owner->unread_site = c.unread_site;
     for (int i = 0; i < c.n; i++) { owner->trace_lines[i] = c.lines[i]; owner->trace_functions[i] = c.fns[i]; }
 }
 
@@ -3217,7 +3221,8 @@ int64_t tomato_task_status(void *h) {
     int64_t *status = (int64_t *)((char *)h + 32);
     return is_handle_view(h) ? __atomic_load_n(status, __ATOMIC_ACQUIRE) : *status;
 }
-#define F_DIRECT_START (1LL << 44)  /* this start site selected a concrete async constructor */
+#define F_DIRECT_START (1LL << 44)  /* this launch can run on an independent island */
+#define F_CALLBACKS_PROVEN (1LL << 48)  /* the constructor received proven callback arguments */
 #define F_PERMIT_WAIT (1LL << 47) /* this leaf is waiting on its own one-shot semaphore signal */
 #define F_WAIT_CYCLE (1LL << 46) /* reactor refused this leaf's current await */
 #define F_REACTOR_TICKET (1LL << 45) /* scheduling-island proxy for one external wait */
@@ -5250,8 +5255,9 @@ typedef struct {
     List *waiters;
 } NativeEvent;
 
-/* A permit signal belongs to a single acquire. In multicore mode its Event
- * generation is 0 while queued, 1 once reserved, or 2 if cancelled first.
+/* A permit signal belongs to a single acquire. Its Event generation is 0
+ * while queued, 1 once reserved, 2 if cancelled first in multicore mode,
+ * or 3 on timeout (odd so the event wakes its waiter).
  * Ordinary user Events never enter the permit cancellation path. */
 #ifdef THREADED_NATIVE
 static void permit_cancel_pending(NativeEvent *signal) {
@@ -7312,7 +7318,7 @@ int tomato_str_contains(void *hay, void *needle) { return find_bytes(hay, needle
 /* An error nobody caught reached the entry point (D22a). `runtime` is 1 for an implicit check emitted by the
  * compiler. Mode is 1 debug, 2 release (D34b). */
 typedef struct { Hdr header; Str *message; Str *id; } ErrorFields;
-static void print_uncaught(void *obj, int line, int runtime, int mode, const char *where) {
+static void print_uncaught(void *obj, int line, int runtime, int mode, const char *where, const Str *site) {
     line &= 0x3fffffff;           /* bit 30 marks a line of the standard library (the compiler's Gen.line_word); one that was never replaced is shown as it is */
     fflush(stdout);
     tty_restore_all();
@@ -7339,7 +7345,7 @@ static void print_uncaught(void *obj, int line, int runtime, int mode, const cha
         /* a Diagnostic is a finished compiler error message (compiler/src/diag.tom): shown as it is */
         if (!runtime && cl >= 10 && strcmp(cls + cl - 10, "Diagnostic") == 0) fprintf(stderr, "%.*s\n", (int)msg->bytes, msg->data);
         else {
-            size_t room = (size_t)msg->bytes + strlen(cls) + strlen(where) + 64;
+            size_t room = (size_t)msg->bytes + strlen(cls) + strlen(where) + (site ? (size_t)site->bytes : 0) + 64;
             char *text = malloc(room);
             if (!text) out_of_memory();
             const char *at = mode == 2 ? "line" : "raised on line";
@@ -7347,6 +7353,10 @@ static void print_uncaught(void *obj, int line, int runtime, int mode, const cha
             else if (runtime) snprintf(text, room, "%.*s (line %d)%s", (int)msg->bytes, msg->data, line, where);
             else if (msg->bytes == 0) snprintf(text, room, "%s (%s %d)%s", cls, at, line, where);     /* no message: the class alone, not `Silent:  (` */
             else snprintf(text, room, "%s: %.*s (%s %d)%s", cls, (int)msg->bytes, msg->data, at, line, where);
+            if (site) {
+                size_t end = strlen(text);
+                snprintf(text + end, room - end, " (task started at %s)", site->data);
+            }
             print_head(label, C_RED, text, (int)strlen(text));
             free(text);
             if (runtime && mode == 1 && coded && strcmp(label, "error[E12]") == 0)
@@ -7360,7 +7370,7 @@ static int sg_exit_status(void *obj);   /* std/signal.tom: 128 plus the signal f
 void tomato_report_uncaught(void *obj, int line, int runtime, int mode) {
     int by_signal = sg_exit_status(obj);
     if (by_signal) { fflush(stdout); tty_restore_all(); exit(by_signal); }       /* stopped by a signal the program watched: no message */
-    print_uncaught(obj, line, runtime, mode, "");
+    print_uncaught(obj, line, runtime, mode, "", running_island()->unread_site);
     exit(1);
 }
 
@@ -7451,7 +7461,7 @@ static void free_internals(Hdr *h) {
  * collector does not see it), and the error, its line and kind where the compiler put them. When the last reference to such
  * a task goes, the error is handed to the starter if it is still running: it is raised there at the starter's next await. Otherwise
  * it is reported at once and the program will exit with code 1 at its end. */
-struct Unread { void *starter; void *err; int32_t line, rt;
+struct Unread { void *starter; void *err; int32_t line, rt; Str *site;
 #ifdef THREADED_NATIVE
     void *trace;
 #endif
@@ -7463,6 +7473,7 @@ static int32_t unread_mode = 2;
 typedef struct WorkerReport {
     ErrorFields error;
     int line, rt;
+    Str *site;
     void *trace;
     struct WorkerReport *next;
 } WorkerReport;
@@ -7470,7 +7481,7 @@ typedef struct WorkerReport {
 /* A report may originate in trial deletion, when even the error's strings
  * can belong to the garbage. Save just the fields the diagnostic displays.
  * Only the reactor restores process terminal modes and writes the report. */
-static void save_worker_report(Island *owner, ErrorFields *err, int line, int rt) {
+static void save_worker_report(Island *owner, ErrorFields *err, int line, int rt, Str *site) {
     WorkerReport *r = calloc(1, sizeof *r);
     if (!r) out_of_memory();
     r->error.header.type = tcode(&err->header);
@@ -7479,6 +7490,7 @@ static void save_worker_report(Island *owner, ErrorFields *err, int line, int rt
     r->trace = tomato_catch_save(line, rt);
     r->line = line;
     r->rt = rt;
+    r->site = site;
     if (owner->reports_tail) owner->reports_tail->next = r;
     else owner->reports = r;
     owner->reports_tail = r;
@@ -7494,7 +7506,7 @@ static void flush_worker_reports(Island *owner) {
         WorkerReport *r = owner->reports;
         owner->reports = r->next;
         tomato_catch_restore(r->trace, &line, &rt);
-        print_uncaught(&r->error, r->line, r->rt, unread_mode, " in a task nobody awaited");
+        print_uncaught(&r->error, r->line, r->rt, unread_mode, " in a task nobody awaited", r->site);
         unread_failed = 1;
         tomato_release(r->error.message);
         tomato_release(r->error.id);
@@ -7544,14 +7556,54 @@ static int stdout_end_check(void) {
 int32_t tomato_exit_code(void) { return stdout_end_check() ? 1 : unread_failed; }
 static void *frame_starter(Hdr *h) { return (void *)(uintptr_t)*(uint64_t *)((char *)h + 72); }
 
-static void unread_report(void *err, int line, int rt) {
+/* New frames list the start-site literal first. Older generated frames did
+ * not carry it, and can still be linked against this runtime. */
+static Str **frame_site_slot(Hdr *h) {
+    int64_t code = tcode(h);
+    if (!(tomato_kinds[code] & 32768)) return NULL;
+    return (Str **)((char *)h + tomato_offsets[code][0]);
+}
+
+static Str **frame_error_site_slot(Hdr *h) {
+    int64_t code = tcode(h);
+    if (!(tomato_kinds[code] & 65536)) return NULL;
+    return (Str **)((char *)h + tomato_offsets[code][1]);
+}
+
+void tomato_task_start_site(void *frame, void *literal) {
+    *frame_site_slot(frame) = literal;
+}
+
+void tomato_task_save_error_site(void *frame) {
+    Island *owner = running_island();
+    *frame_error_site_slot(frame) = owner->unread_site;
+    owner->unread_site = NULL;
+}
+
+static Str *frame_error_site(Hdr *h) {
+    Str **slot = frame_error_site_slot(h);
+    return slot ? *slot : NULL;
+}
+
+void tomato_task_restore_error_site(void *frame) {
+    running_island()->unread_site = frame_error_site(frame);
+}
+
+static Str *frame_unread_site(Hdr *h) {
+    Str *site = frame_error_site(h);
+    if (site) return site;
+    Str **slot = frame_site_slot(h);
+    return slot ? *slot : NULL;
+}
+
+static void unread_report(void *err, int line, int rt, Str *site) {
 #ifdef THREADED_NATIVE
     if (running_island()->job) {
-        save_worker_report(running_island(), err, line, rt);
+        save_worker_report(running_island(), err, line, rt, site);
         return;
     }
 #endif
-    print_uncaught(err, line, rt, unread_mode, " in a task nobody awaited");
+    print_uncaught(err, line, rt, unread_mode, " in a task nobody awaited", site);
     unread_failed = 1;
 }
 
@@ -7595,7 +7647,7 @@ static void frame_report_unread(Hdr *h) {
 #ifdef THREADED_NATIVE
     tomato_worker_trace(h);
 #endif
-    unread_report(err, (int)*(int64_t *)((char *)h + 48), (int)*(int64_t *)((char *)h + 56));
+    unread_report(err, (int)*(int64_t *)((char *)h + 48), (int)*(int64_t *)((char *)h + 56), frame_unread_site(h));
 }
 
 static void frame_dropped(Hdr *h) {
@@ -7616,7 +7668,7 @@ static void frame_dropped(Hdr *h) {
                 if (!owner->unread) out_of_memory();
             }
             tomato_retain(starter); tomato_retain(err);
-            Unread u = {.starter = starter, .err = err, .line = line, .rt = rt};
+            Unread u = {.starter = starter, .err = err, .line = line, .rt = rt, .site = frame_unread_site(h)};
 #ifdef THREADED_NATIVE
             u.trace = worker_trace_of(h);
             tomato_retain(u.trace);
@@ -7626,7 +7678,7 @@ static void frame_dropped(Hdr *h) {
 #ifdef THREADED_NATIVE
             tomato_worker_trace(h);
 #endif
-            unread_report(err, line, rt);
+            unread_report(err, line, rt, frame_unread_site(h));
         }
     }
     if (starter) tomato_release(starter);
@@ -7652,6 +7704,7 @@ void *tomato_pending_pop(void *frame, int32_t *line, int32_t *rt) {
         tomato_release(u.trace);
 #endif
         *line = u.line; *rt = u.rt;
+        owner->unread_site = u.site;
         tomato_release(u.starter);
         return u.err;
     }
@@ -7666,7 +7719,7 @@ void tomato_pending_flush(void) {
         restore_worker_trace(owner->unread[i].trace);
         tomato_release(owner->unread[i].trace);
 #endif
-        unread_report(owner->unread[i].err, owner->unread[i].line, owner->unread[i].rt);
+        unread_report(owner->unread[i].err, owner->unread[i].line, owner->unread[i].rt, owner->unread[i].site);
         tomato_release(owner->unread[i].err); tomato_release(owner->unread[i].starter);
     }
     owner->unread_count = 0;
@@ -7938,6 +7991,7 @@ struct WorkerJob {
     unsigned char result[sizeof(uint64_t)];
     int64_t status, line, origin;
     void *error, *trace;
+    Str *error_site;
     WorkerJob *next, *active_next;
 };
 typedef struct NativeWorker {
@@ -8093,6 +8147,8 @@ static void publish_export(HandleExport *entry) {
     if (!source->status) return;
     if (source->status == 2) {
         view->error = snapshot_error(source->error);
+        Str **site = frame_error_site_slot(&view->h);
+        if (site) *site = frame_error_site(&source->h);
         view->line = source->line;
         view->origin = source->origin;
         view->trace = source->trace;
@@ -8219,6 +8275,15 @@ static void promote_payload(WorkerFrame *frame) {
     }
 }
 
+static void move_task_payload(WorkerFrame *from, WorkerFrame *to, size_t bytes) {
+    Str **site = frame_site_slot(&from->h);
+    Str *start = site ? *site : NULL;
+    memcpy(to->payload, from->payload, bytes);
+    memset(from->payload, 0, bytes);
+    if (site) *site = start;    /* the starter's handle reports unread failures */
+    if (task_has(from, F_CALLBACKS_PROVEN)) task_set(to, F_CALLBACKS_PROVEN);
+}
+
 static void worker_wait(void *frame, int kind, double seconds, int64_t fd, int64_t mode, void *view) {
     WorkerJob *job = running_island()->job;
     WorkerWait *wait = malloc(sizeof *wait);
@@ -8343,6 +8408,7 @@ static void worker_turn(WorkerJob *job) {
             job->line = f->line;
             job->origin = f->origin;
             job->trace = f->trace;
+            job->error_site = frame_error_site(&f->h);
             f->trace = NULL;
             tomato_promote(job->trace);
             job->error = snapshot_error(f->error);
@@ -8815,6 +8881,14 @@ static int worker_add(void) {
 
 void tomato_task_direct_start(void *handle) { task_set(handle, F_DIRECT_START); }
 
+void tomato_task_start_if_proven(void *handle, void *source) {
+    if (!source || task_has(source, F_CALLBACKS_PROVEN)) tomato_task_direct_start(handle);
+}
+
+void tomato_task_prove_callbacks(void *handle, void *source) {
+    if (!source || task_has(source, F_CALLBACKS_PROVEN)) task_set(handle, F_CALLBACKS_PROVEN);
+}
+
 static void worker_start(WorkerFrame *h, int64_t size, int64_t result_size, WorkerJob *parent) {
     WorkerJob *job = calloc(1, sizeof *job);
     if (!job) out_of_memory();
@@ -8831,8 +8905,7 @@ static void worker_start(WorkerFrame *h, int64_t size, int64_t result_size, Work
     f->origin = h->origin;   /* the acquisition site and started task number until an exception replaces them */
     if (h->statuses) f->statuses = tomato_list_new(tcode(h->statuses));
     promote_payload(h);
-    memcpy(f->payload, h->payload, payload_size);
-    memset(h->payload, 0, payload_size); /* ownership moves to the execution frame */
+    move_task_payload(h, f, payload_size);
     task_set(h, F_DISPATCHED);
     worker_active++;
     job->active_next = active_jobs;
@@ -8931,8 +9004,7 @@ static void worker_start_children(WorkerJob *job) {
         promote_payload(local);
         current_island = &main_island;
         size_t bytes = (size_t)layout[0] - sizeof *local;
-        memcpy(remote->payload, local->payload, bytes);
-        memset(local->payload, 0, bytes);
+        move_task_payload(local, remote, bytes);
         task_set(remote, F_RETRIEVED);   /* only the local starter reports unread failures */
         if (task_take(local, F_CANCEL)) task_set(remote, F_CANCEL);
         *child = (NestedTask){.local = local, .remote = remote, .next = job->children};
@@ -8961,6 +9033,8 @@ static void worker_update_children(WorkerJob *job) {
             local->origin = remote->origin;
             local->error = remote->error;
             local->trace = remote->trace;
+            Str **site = frame_error_site_slot(&local->h);
+            if (site) *site = frame_error_site(&remote->h);
             remote->error = remote->trace = NULL;
         } else if (local->status) {
             memcpy(local->payload, remote->payload, (size_t)layout[1]);
@@ -9148,6 +9222,8 @@ static int worker_completions(void) {
                 h->origin = job->origin;
                 h->error = job->error;
                 h->trace = job->trace;
+                Str **site = frame_error_site_slot(&h->h);
+                if (site) *site = job->error_site;
             } else {
                 memcpy(h->payload, job->result, job->result_size);
                 tomato_task_drop_starter(h);
@@ -10707,6 +10783,7 @@ static int sem_grant(NativeEvent *signal) {
         return 1;
     }
 #endif
+    if (signal->generation) return 0;
     List *waiters = signal->waiters;
     if (waiters->len && !task_has(LIST_SLOT(waiters, 0, void *), F_PARKED)) return 0;
     event_set_local(signal, 1);
@@ -10743,9 +10820,29 @@ void tomato_sem_claim(NativeSemaphore *s) {
     SEM_UNLOCK();
 }
 
+int32_t tomato_permit_granted(NativeEvent *signal) {
+#ifdef THREADED_NATIVE
+    if (worker_limit) return event_generation(signal) == 1;
+#endif
+    return signal->generation == 1;
+}
+
+void tomato_permit_expire(NativeEvent *signal) {
+#ifdef THREADED_NATIVE
+    if (worker_limit) {
+        uint64_t pending = 0;
+        if (__atomic_compare_exchange_n(&signal->generation, &pending, 3, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            event_notify();
+        return;
+    }
+#endif
+    if (!signal->generation) event_set_local(signal, 3);
+}
+
 void tomato_sem_cancel(NativeSemaphore *s, NativeEvent *signal) {
     SEM_LOCK();
-    if (tomato_event_is_set(signal)) {
+    if (tomato_permit_granted(signal)) {
         s->reserved = tomato_int_sub_c(s->reserved, int_mk_small(1), 1);
         sem_handoff(s);
     } else {

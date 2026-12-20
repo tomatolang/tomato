@@ -28,6 +28,7 @@ extern void event_handshake_resume(void *) __asm__(ASM_PREFIX "tomato.async.even
 extern void check_queue_link_resume(void *) __asm__(ASM_PREFIX "tomato.async.check_queue_link.resume");
 extern void queue_handshake_resume(void *) __asm__(ASM_PREFIX "tomato.async.queue_handshake.resume");
 extern void lock_handshake_resume(void *) __asm__(ASM_PREFIX "tomato.async.lock_handshake.resume");
+extern void timed_lock_resume(void *) __asm__(ASM_PREFIX "tomato.async.timed_lock.resume");
 extern void semaphore_handshake_resume(void *) __asm__(ASM_PREFIX "tomato.async.semaphore_handshake.resume");
 extern void private_cycle_resume(void *) __asm__(ASM_PREFIX "tomato.async.private_cycle.resume");
 extern void private_graph_resume(void *) __asm__(ASM_PREFIX "tomato.async.private_graph.resume");
@@ -282,6 +283,8 @@ int32_t tomato_task_cancelled(void *frame) {
         if (independent) free_callbacks++;
         else local_callbacks++;
     }
+    if (f->resume == timed_lock_resume)
+        assert((running_island()->job != NULL) == multiple_workers());
     if (f->resume == receiver_probe_resume) {
         int direct = ((int64_t *)f->payload)[1] != 0;
         assert((running_island()->job != NULL) == (direct && multiple_workers()));
@@ -393,7 +396,7 @@ int32_t tomato_task_cancelled(void *frame) {
 __attribute__((destructor)) static void check_overlap(void) {
     assert(nested_participants == (multiple_workers() ? 3 : 0));
     assert(nested_registrations == multiple_workers() && tail_finished == 1);
-    assert(free_callbacks == 5 && local_callbacks == 6);
+    assert(free_callbacks == 6 && local_callbacks == 5);
     assert(record_participants == (multiple_workers() ? 3 : 0));
     assert(method_participants == (multiple_workers() ? 3 : 0));
     assert(participants == (multiple_workers() ? 3 : 1));

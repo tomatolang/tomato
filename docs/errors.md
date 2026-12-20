@@ -52,6 +52,8 @@ before it runs. The checks are:
 | `deprecated` | a program uses a std function, class, constant or module that a minor release has deprecated, and a later minor release may remove (D129a); once for each name in a build, at its first use | `'old_double' is deprecated (deprecated_fixture.old_double, since 1.1)` |
 | `catch-order` | a `catch` clause comes after one for the same class or for a parent class, so it can never run (P16); `# allow: catch-order` on the clause hides it | `this 'catch ValueError' can never run: the clause for Error above it catches every ValueError first` |
 | `type-test` | `x in T` with a type on the right, the old spelling of the type test `x is T` (D23i); it still works in 1.0.x | `'in' with a type is the old spelling of the type test` |
+| `discarded-task` | a statement evaluates to a task handle and immediately drops it | `this statement discards a task handle` |
+| `pinned-start` | a native program has both free and pinned launches in your code, or a call to `httpserver.serve` uses an island-local app | `this start stays on its current island because the call target is selected at runtime` |
 | `shadow-type-test` | a local variable or parameter on the right of `is` or `is not` hides a type of the same name | `'is' compares identity here because the variable 'Dog' hides a type of the same name` |
 | `entry-marker` | `@lru_cache`, `@cache`, `@property` or `@dataclass` above a top-level function names an entry point | `'@cache' declares an entry point named 'cache'` |
 
@@ -82,7 +84,7 @@ function value 'f' is async, so a call of it must be awaited or started"). A pla
 expected is E728, an async lambda where a plain `fn(...)` is expected is E727, `async` not followed by a lambda in an
 expression is E729, and `await` inside a plain lambda is E109 with a help line that says to make the lambda async. An
 `async def` that yields statuses still has no function type (E110, whose help line now says which async functions are
-values); assigning between `fn(...)` and `async fn(...)` is the usual type mismatch (E324).
+values). E324 explains the mismatch between `fn(...)` and `async fn(...)`: use a plain callback for callers that invoke it directly, or use an async callback for callers that await it. An async lambda such as `async x -> f(x)` can call a plain function to satisfy an async callback parameter. E207 shows how to make the enclosing function async when a plain function calls `input()`.
 
 A module constant (D181a) is checked where it is written: one that uses a call, a comprehension or a lambda (E697), a name that is not a constant (E700), or a type a constant cannot have (E701) is a compile error, and so are constants that use each other (E698, naming them) and a change to a constant or an item of it (E699). The constants of the program's own file are checked even when nothing reads them. An error while a constant is worked out, before the entry point runs, is reported like an uncaught error, at the line of the constant.
 
@@ -132,6 +134,8 @@ An error the program raises itself with `raise` and nobody catches prints `error
 ID: the program made the message up) and then the same trace; a release build prints it as `error[E11]: ClassName: message (line N)`
 with no trace (below), `E11` being the id of "an error raised by the program". A `catch` that handles the error discards its trace. At
 most 24 lines are kept; further ones are counted (`... and 3 more calls`).
+
+An uncaught failure from a dropped task includes the location where the task was started, including when the starter receives the unread failure at an await and lets it escape. Local delivery preserves the error object a `catch` receives.
 
 For an uncaught E12 in debug mode, the help shows a floating-point base for a negative exponent:
 `2.0 ** -1` or `float(base) ** exponent`. A `catch ValueError` still receives E12 with the usual message.
@@ -389,7 +393,9 @@ trace and sendable fields. Reading an omitted field raises a catchable `RuntimeE
 omitted optional fields. An included optional field can still hold `None`. Writing a snapshot field raises E717, including
 through an alias. Rethrowing a snapshot on the receiving island preserves the snapshot.
 
-`--explain-islands` reports compile-time eligibility. A worker-capable program runs with one worker by default. With more workers
+`--explain-islands` reports compile-time eligibility. A conditionally free launch requires a caller that supplied a worker placement
+proof for its callbacks. The same launch stays local when invoked with unknown callback values or mutable captures. A worker-capable
+program runs with one worker by default. With more workers
 requested, an eligible launch stays on the starter's island if the runtime cannot start its first background worker. Its errors then
 keep their local identity and fields. A pool with an existing worker can still dispatch into a separate island if the pool cannot grow.
 This can happen with the same binary and worker count after a change in available resources, such as the process's file descriptor limit.

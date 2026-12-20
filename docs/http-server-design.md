@@ -217,13 +217,14 @@ is an error (E-numbered). The `idle_timeout` does not apply while a stream is op
   - The connection's inputs are sendable. Server state is a `@frozen` hub of std's shared classes (`socket.Server`, `asyncio`
     `Event`, `Semaphore`, and a `Queue` that counts open connections); log lines go through a `Queue[str]` to one logger task,
     because writing to standard error is not worker-safe. The app must be `@frozen`; an app with a mutable field, or one typed by an
-    interface, keeps its connections on the accepting thread, which is correct and single-core.
+    interface, keeps its connections on the accepting thread. A native build warns at the call to `serve` when the app's type is
+    island-local.
   - The runtime operations on the path are proven: the compiler's list of worker-safe operations grew by an audit of the string,
     dict, list, clock and JSON functions the parser and typical handlers use (each reads only its operands and writes only new
     objects; the long-text index cache belongs to the running island). A handler that parses JSON, queries `sqlite3` and answers
     JSON stays eligible; one that calls `requests`, `os` or `httpserver.file` pins its connections to one thread for now.
-  - Function values passed to `serve` would keep connections on one thread (the compiler cannot carry a callback's placement proof
-    into the connection task), which is why the app is a class (D186a).
+  - The app is a class with a `handle` method (D186a). The general worker-placement rules also support forwarding proven callback
+    parameters through nested starts.
   - **Throughput does not grow with workers yet.** Even a bare Tomato socket echo server with free connection tasks barely scales
     (measurements in section 6, below); the limit is the runtime's multi-worker socket path, left for its own task. The server needs
     no change when that is fixed.

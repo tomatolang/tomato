@@ -82,6 +82,12 @@ async def lock_handshake(lock: asyncio.Lock) -> int:
     async with lock:
         return 29
 
+async def timed_lock(lock: asyncio.Lock, seconds: int | float) -> bool:
+    if not await lock.acquire_for(seconds):
+        return False
+    lock.release()
+    return True
+
 # A locally owned producer handle crosses in a queue item, including its status cursor.
 async def queue_handshake(q: asyncio.Queue[task[int, str]]) -> int:
     source = await q.get()
@@ -314,8 +320,8 @@ def increment(value: int) -> int:
 async def apply_callback(callback: fn(int) -> int, independent: bool) -> int:
     return callback(1)
 
-async def forward_unknown(callback: fn(int) -> int) -> int:
-    pending = start apply_callback(callback, False)
+async def forward_callback(callback: fn(int) -> int) -> int:
+    pending = start apply_callback(callback, True)
     return await pending
 
 async def inline_unknown() -> int:
@@ -586,6 +592,21 @@ async def main():
     shared_lock.release()
     assert await locked_task == 29
     assert not shared_lock.locked()
+    await shared_lock.acquire()
+    expired = start timed_lock(shared_lock, 0.01)
+    assert not await expired
+    assert shared_lock.locked() and shared_lock.waiting() == 0
+    timed = start timed_lock(shared_lock, 60)
+    while shared_lock.waiting() == 0:
+        await sleep(0)
+    timed.cancel()
+    try:
+        await timed
+        assert False
+    catch CancelledError:
+        pass
+    shared_lock.release()
+    assert not shared_lock.locked() and shared_lock.waiting() == 0
     await make_queue_cycle()
     for prefilled in [False, True]:
         handles = asyncio.Queue[task[int, str]](1)
@@ -753,7 +774,7 @@ async def main():
     assert await mutable_callback == 7
     unsafe_code = start apply_callback(computed, False)
     assert await unsafe_code == 3
-    assert await forward_unknown(increment) == 2
+    assert await forward_callback(increment) == 2
     inline = start inline_unknown()
     assert await inline == 42
     changeable: fn(int) -> int = increment

@@ -111,9 +111,79 @@ def launch_warnings(c: Case):
     c.write('iterator.tom', header + start_line.replace('statuses()', 'statuses()  # allow: unstable') + consume)
     c.run_check('iterating an existing task does not launch it again', '0', '~define i32 @main', '', args[1:])
 
+def pinned_warnings(c: Case):
+    src = '\n'.join([
+        'async def free() -> int:',
+        '    return 42',
+        'async def local(items: list[int]):',
+        '    items.append(1)',
+        '@main',
+        'async def main():',
+        '    items = [0]',
+        '    pinned = start local(items)  # allow: unstable',
+        '    await pinned',
+        ''])
+    c.write('mixed.tom', src)
+    args = [c.tomato, 'compile', 'mixed.tom']
+    pinned = c.run(args)
+    c.verdict(pinned.status == 0 and pinned.stderr == '', 'pinned-only program gives no placement warning', pinned.stderr)
+    free = '    independent = start free()  # allow: unstable\n    print(await independent)\n'
+    c.write('mixed.tom', src + free)
+    mixed = c.run(args)
+    c.verdict(mixed.status == 0 and 'mixed.tom:8:' in mixed.stderr and "argument 'items' has island-local type list[int]" in mixed.stderr and '--explain-islands' in mixed.stderr, 'mixed program names the pinned start and its reason', mixed.stderr)
+    one = c.run(args + ['--test-seeds'])
+    c.verdict(one.status == 0 and one.stderr == '', 'single-worker build gives no placement warning', one.stderr)
+    c.write('mixed.tom', (src + free).replace('allow: unstable', 'allow: unstable  # allow: pinned-start'))
+    allowed = c.run(args)
+    c.verdict(allowed.status == 0 and allowed.stderr == '', 'pinned-start on the launch line suppresses the warning', allowed.stderr)
+
+    app = '\n'.join([
+        'import httpserver  # allow: unstable',
+        'from httpserver import Request, Response  # allow: unstable',
+        'class App:',
+        '    hits: int = 0',
+        '    async def handle(self, req: Request) -> Response:',
+        '        self.hits += 1',
+        '        return httpserver.text(str(self.hits))  # allow: unstable',
+        '@main',
+        'async def main():',
+        "    server = await httpserver.listen('127.0.0.1', 0)  # allow: unstable",
+        '    await httpserver.serve(server, App())  # allow: unstable',
+        ''])
+    c.write('http_app.tom', app)
+    http = c.run([c.tomato, 'compile', 'http_app.tom'])
+    c.verdict(http.status == 0 and 'http_app.tom:11:' in http.stderr and 'connections on one island' in http.stderr and "field 'hits'" in http.stderr, 'mutable HTTP app warning points at the serve call', http.stderr)
+
+def discarded_task(c: Case):
+    src = 'async def fail():\n    raise ValueError("dropped failure")\n@main\nasync def main():\n    start fail()  # allow: unstable\n    await sleep(1)\n'
+    c.write('dropped.tom', src)
+    run = c.run([c.tomato, 'run', 'dropped.tom'], env={'TOMATO_CLOCK': 'logical'})
+    c.verdict(run.status == 1 and 'this statement discards a task handle' in run.stderr and 'task started at dropped.tom:5' in run.stderr, 'discarded handle warns and unread failure names its launch', run.stderr)
+    c.write('delivered.tom', src + '    await sleep(0)\n')
+    for mode in ['debug', 'release']:
+        delivered = c.run([c.tomato, 'run', '--mode', mode, '--no-warnings', 'delivered.tom'], env={'TOMATO_CLOCK': 'logical'})
+        c.verdict(delivered.status == 1 and 'dropped failure' in delivered.stderr and 'task started at delivered.tom:5' in delivered.stderr, f'{mode} reports the launch after delivery at an unrelated await', delivered.stderr)
+    c.write('dropped.tom', src.replace('allow: unstable', 'allow: unstable  # allow: discarded-task'))
+    allowed = c.run([c.tomato, 'compile', 'dropped.tom'])
+    c.verdict(allowed.status == 0 and allowed.stderr == '', 'discarded-task on the launch line suppresses the warning', allowed.stderr)
+
+def async_help(c: Case):
+    c.write('input.tom', "@main\ndef main():\n    print(input('name? '))\n")
+    input_error = c.run([c.tomato, 'compile', 'input.tom'])
+    c.verdict(input_error.status == 1 and 'error[E207]' in input_error.stderr and 'change the enclosing def to async def' in input_error.stderr, 'input help tells a beginner how to change main', input_error.stderr)
+    c.write('callback.tom', 'def apply(f: fn(int) -> int) -> int:\n    return f(2)\nasync def double(n: int) -> int:\n    return n * 2\n@main\ndef main():\n    print(apply(double))\n')
+    callback = c.run([c.tomato, 'compile', 'callback.tom'])
+    c.verdict(callback.status == 1 and 'error[E324]' in callback.stderr and 'plain callback runs synchronously' in callback.stderr, 'callback mismatch explains direct synchronous invocation', callback.stderr)
+    c.write('frozen_app.tom', '@frozen\nclass App:\n    const hosts: list[str] = []\n@main\ndef main():\n    print(len(App().hosts))\n')
+    frozen = c.run([c.tomato, 'compile', 'frozen_app.tom'])
+    c.verdict(frozen.status == 1 and 'error[E719]' in frozen.stderr and 'frozen_app.tom:3:' in frozen.stderr and 'use a tuple' in frozen.stderr, 'frozen class error points at a list field and suggests a tuple', frozen.stderr)
+
 @main
 def main():
     c = Case('islands')
     markers(c)
     workers(c)
     launch_warnings(c)
+    pinned_warnings(c)
+    discarded_task(c)
+    async_help(c)

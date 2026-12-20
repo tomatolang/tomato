@@ -123,11 +123,14 @@ async def async_value_islands(r: Run, t: Test):
         t.bad('build with --explain-islands', built.text)
         return
     places = [line[line.find(':') + 1:] for line in built.text.split('\n') if line.startswith('tests/async_value_islands.tom:')]
-    want = ['21 pinned (the call target is selected at runtime)', '29 free (eligible for an independent native island)', '30 free (eligible for an independent native island)', '31 pinned (the callback target or a captured value cannot cross islands)']
+    conditional = ' conditionally free (requires a caller with proven callbacks)'
+    want = [line + conditional for line in ['21', '37', '48', '58']]
+    want.extend(['65 free (eligible for an independent native island)', '66 free (eligible for an independent native island)', '67 pinned (the callback target or a captured value cannot cross islands)'])
     t.check('placement of starts with async function values', '\n'.join(want), '\n'.join(places))
-    expected = 'a=59997;a2=59997\nb!=59997;b2!=59997\nc0=59997;c20=59997'
     for count in ['1', '2']:
         ran = await host.run([exe], r.root, {'TOMATO_THREADS': count}, r.cpu_of(t))
+        child = 'local' if count == '1' else 'E717'
+        expected = f'a=59997;a2=59997\nb!=59997;b2!=59997\nc0=59997;c20=59997\n{child}\n{child}\nlocal\n42'
         t.check(f'async function values across islands (TOMATO_THREADS={count})', expected, ran.stdout.rstrip('\n') + ran.stderr)
 
 # more waiting tasks than descriptors the process may open

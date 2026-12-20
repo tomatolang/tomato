@@ -1,0 +1,8 @@
+immediate True False
+timeout False True 0
+unrepresentable timeout True 0
+cancelled while queued False 0
+next waiter acquired
+cancelled handoff False 0
+inside async with True
+outside async with False

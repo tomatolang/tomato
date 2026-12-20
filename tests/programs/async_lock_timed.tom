@@ -1,0 +1,44 @@
+import asyncio
+
+async def acquire_and_release(lock: asyncio.Lock, name: str):
+    if await lock.acquire_for(60):
+        try:
+            print(name)
+        finally:
+            lock.release()
+
+async def cancel(task: task[None]):
+    task.cancel()
+    try:
+        await task
+    catch CancelledError:
+        pass
+
+@main
+async def main():
+    lock = asyncio.Lock()
+    print('immediate', await lock.acquire_for(0), await lock.acquire_for(-1))
+    print('timeout', await lock.acquire_for(1), lock.locked(), lock.waiting())
+    try:
+        await lock.acquire_for(10 ** 350)
+    catch Error:
+        print('unrepresentable timeout', lock.locked(), lock.waiting())
+
+    queued = start acquire_and_release(lock, 'cancelled waiter ran')  # allow: pinned-start
+    await sleep(0)
+    await cancel(queued)
+    lock.release()
+    print('cancelled while queued', lock.locked(), lock.waiting())
+
+    await lock.acquire()
+    first = start acquire_and_release(lock, 'cancelled handoff ran')  # allow: pinned-start
+    next = start acquire_and_release(lock, 'next waiter acquired')  # allow: pinned-start
+    await sleep(0)
+    lock.release()
+    await cancel(first)
+    await next
+    print('cancelled handoff', lock.locked(), lock.waiting())
+
+    async with lock:
+        print('inside async with', lock.locked())
+    print('outside async with', lock.locked())

@@ -14,7 +14,7 @@ async def echo(c: socket.Socket):
 async def serve(server: socket.Server, n: int):
     for i in range(n):
         c = await server.accept()
-        start echo(c)
+        start echo(c)      # allow: discarded-task
 
 # take everything until the other side closes
 async def drain(c: socket.Socket) -> int:

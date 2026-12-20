@@ -27,8 +27,10 @@
 # Lock, Semaphore and Event coordinate tasks without polling. Lock is non-reentrant and has no owner; release it in a finally
 #   block. Lock and Semaphore serve waiters in FIFO order, including when a woken waiter is cancelled. Semaphore is bounded:
 #   release above its initial value raises LockError. Event.set wakes all current waiters and stays set until clear.
-#   Use wait_for(start lock.acquire(), seconds) for a timeout, and let the acquiring task finish: when the task that runs the wait_for
-#   is cancelled, the acquire task is not (D58d), so it runs on, takes the lock later and nothing releases it. waiting() counts a
+#   Use async with lock: for an untimed acquisition, or await lock.acquire_for(seconds) for a timed one. A timed acquire returns True
+#   with the lock held or False on expiry. A nonpositive duration makes one immediate attempt. Cancelling either acquire removes the
+#   waiter or passes a reserved permit to the next waiter. Cancelling wait_for(start lock.acquire(), seconds) leaves the acquire task
+#   running (D58d), so it can later take the lock with nobody to release it. waiting() counts a
 #   waiter that was cancelled but has not run yet. When every task is waiting, the stop names each task waiting in
 #   Lock.acquire, the line where it called acquire and the line where the lock was last taken (Semaphore and Event are not named).
 #   Tasks are numbered as they start (main is 1), and that includes tasks this module starts: wait_for starts a timer task.
@@ -166,6 +168,9 @@ export class Queue[T]:
 export class LockError(RuntimeError):
     pass
 
+class _LockTimer:
+    failure: Error | None = None
+
 export class Lock:
     private permits: Semaphore = Semaphore(1)
     private taken_at: list[int] = [0]   # holder's call site, read at scheduler quiescence
@@ -179,12 +184,16 @@ export class Lock:
     def try_acquire(self) -> bool:
         return _lock_try(self, 0)
 
-    async def private _acquire_at(self, site: int):
+    def private _try_at(self, site: int) -> bool:
         if _lock_exact(self):
-            if _lock_try(self, site):
-                return
-        elif self.try_acquire():
+            return _lock_try(self, site)
+        if self.try_acquire():
             _lock_site(self, site)
+            return True
+        return False
+
+    async def private _acquire_at(self, site: int):
+        if self._try_at(site):
             return
         signal = Event()
         if _lock_join(self, signal, site):
@@ -198,6 +207,44 @@ export class Lock:
 
     async def acquire(self):
         await self._acquire_at(_site())
+
+    async def private _expire(self, signal: Event, seconds: float, alarm: _LockTimer):
+        try:
+            await sleep(seconds)
+        catch CancelledError:
+            return
+        catch Error as e:
+            alarm.failure = e
+        _permit_expire(signal)
+
+    async def acquire_for(self, seconds: int | float) -> bool:
+        site = _site()
+        secs = _seconds(seconds)
+        if self._try_at(site):
+            return True
+        if secs <= 0.0:
+            return False
+        signal = Event()
+        if _lock_join(self, signal, site):
+            return True
+        alarm = _LockTimer()
+        timer = start self._expire(signal, secs, alarm)
+        try:
+            await _permit_wait(signal, self.taken_at, site)
+        catch Error as e:
+            _sem_cancel(self.permits, signal)
+            raise e
+        finally:
+            timer.cancel()
+        failure = alarm.failure
+        if failure is not None:
+            _sem_cancel(self.permits, signal)
+            raise failure
+        if not _permit_granted(signal):
+            _sem_cancel(self.permits, signal)
+            return False
+        _lock_claim(self, site)
+        return True
 
     @open
     async def private _with_open(self) -> Lock:

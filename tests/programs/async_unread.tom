@@ -6,7 +6,7 @@ async def one() -> int:
     return 1
 
 async def starter():
-    start boom(1)
+    start boom(1)          # allow: discarded-task
     u = start one()
     try:
         await u

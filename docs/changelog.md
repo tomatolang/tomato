@@ -21,6 +21,9 @@ From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays 
 - Use `with open(path) as f:` to close a file on exit, or `async with lock:` to acquire and release an
   `asyncio.Lock`. A class can provide `@open` and synchronous `@close` methods. Resources open left to right
   and close in reverse order, including on an error or early return.
+- `await lock.acquire_for(seconds)` returns whether it acquired the lock. Timeout or cancellation
+  removes the waiter safely. The compiler warns when a statement discards a task handle, and an uncaught
+  unread failure names its launch site.
 - Native programs can use [async SQLite](database-design.md) through `sqlite3.connect` and
   `sqlite3.connect_pool`. Queries run on a separate pool of threads so other tasks can keep running.
   Use `?` parameters for values and an explicit transaction for a batch that must succeed or fail together.
@@ -38,8 +41,8 @@ From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays 
 - Async functions can be values (D185a). `async fn(Request) -> Response` is the type, a named `async def` passes by
   name, and an async lambda `async req -> await route(pool, req)` captures by value like other lambdas. Call one with
   `await h(req)` or `start h(req)`, as you would call an `async def` by name. There is no conversion between async and
-  plain function types. An async function that yields statuses is still not a value. A task started through a value
-  runs on the island that starts it; which worker runs it may change (U6).
+  plain function types. An async function that yields statuses is still not a value. Native worker placement
+  supports nested launches with proven callback arguments, including launches through a proven async value.
 - `math.is_prime` is harder to fool from 2^64 up: after the Miller-Rabin test with the first 20 primes it runs a
   strong Lucas test, as the Baillie-PSW test does. A crafted 131-digit Carmichael number passed the old test and
   now returns `False`. Below 2^64 the answer is unchanged and exact. The behavior above 3.3 * 10^24 is not frozen (P67).
@@ -64,6 +67,9 @@ From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays 
   count at startup (E725). Unset it or use `1` for one worker. With extra workers, tasks can run concurrently
   and print in a different order. Scheduling remains provisional (U6). The unstable warning now covers
   implicit task launches by async iterators as well as explicit `start`.
+- With multiple native workers, a nested start with proven callback arguments can now cross an island
+  boundary and give the starter a snapshot of any error. Placement explanations mark launches that require
+  the caller's proof as conditionally free. Mixed free and pinned launches and island-local HTTP apps warn.
 - When a task error crosses between independently scheduled groups of tasks (islands), the receiver gets
   a read-only snapshot. Reading an omitted field, even an optional one, raises E716. Writing a snapshot
   field raises E717. Local delivery keeps identity and aliases, including when the first extra worker

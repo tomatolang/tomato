@@ -1,10 +1,10 @@
-warning: the variable 'Dog' has the same name as a function or class, which it hides here
+warning: the variable 'Dog' has the same name as a class, which it hides here
  --> tests/errors/diagnostic_type_test_shadow.tom:4:13
   |
 4 | def same(x: Dog | None, Dog: Dog | None) -> bool:
   |             ^^^
   = help: choose another name
-warning: the variable 'Dog' has the same name as a function or class, which it hides here
+warning: the variable 'Dog' has the same name as a class, which it hides here
  --> tests/errors/diagnostic_type_test_shadow.tom:7:18
   |
 7 | def different(x: Dog | None, Dog: Dog | None) -> bool:

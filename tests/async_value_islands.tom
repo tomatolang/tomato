@@ -1,7 +1,7 @@
 # Worker placement through async function values (D185a, D182a): `start serve(name, handle)` is eligible for a worker island when the
 # callback is a named async function or an async lambda whose captures are sendable, and stays on the starter's island when a capture is
-# mutable. A start through the value itself (`start h(name)`) is placed on the island that runs it. The suite checks
-# `tomato build --explain-islands` and that the output is the same with one and two workers.
+# mutable. A nested start through a value inherits the proof of the callback supplied to its caller. The suite checks placement
+# diagnostics and observes the actual crossing through error snapshots with two workers.
 
 class Box:
     items: list[int]
@@ -22,6 +22,42 @@ async def serve(name: str, h: async fn(str) -> str) -> str:
     first = await t
     return first + ';' + await h(name + '2')
 
+class Detail(RuntimeError):
+    n: int = 0
+
+    @init
+    def make(self, message: str):
+        RuntimeError.make(self, message)
+
+async def fail(name: str) -> str:
+    raise Detail(name)
+
+async def inspect(h: async fn(str) -> str) -> str:
+    callback = h
+    child = start callback('callback')
+    try:
+        return await child
+    catch Detail as detail:
+        try:
+            detail.n = 1
+        catch RuntimeError as e:
+            return e.id
+        return 'local'
+
+async def forward(h: async fn(str) -> str) -> str:
+    child = start inspect(h)
+    return await child
+
+def increment(n: int) -> int:
+    return n + 1
+
+async def apply(h: fn(int) -> int) -> int:
+    return h(41)
+
+async def forward_sync(h: fn(int) -> int) -> int:
+    child = start apply(h)
+    return await child
+
 @main
 async def main():
     suffix = '!'
@@ -32,3 +68,7 @@ async def main():
     print(await t1)
     print(await t2)
     print(await t3)
+    print(await forward(fail))
+    print(await forward(async name -> await fail(name + suffix)))
+    print(await forward(async name -> await fail(name + str(len(box.items)))))
+    print(await forward_sync(increment))
