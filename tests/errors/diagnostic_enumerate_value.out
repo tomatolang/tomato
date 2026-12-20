@@ -1,0 +1,6 @@
+error[E340]: the function 'enumerate' is not defined
+ --> tests/errors/diagnostic_enumerate_value.tom:4:13
+  |
+4 |     pairs = enumerate(xs)
+  |             ^^^^^^^^^
+  = help: write 'for i, x in enumerate(items):' with a variable holding the list; to keep the pairs as a value, collect them in the loop

@@ -1,0 +1,6 @@
+error[E324]: argument 'timeout' of 'launch' has type int, but float | None is expected
+ --> tests/errors/diagnostic_user_float_timeout.tom:6:12
+  |
+6 |     launch(timeout=5)
+  |            ^^^^^^^
+  = help: an int is not a float: write the number with a point (5.0), or convert it with float(n)

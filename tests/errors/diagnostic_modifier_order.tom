@@ -1,0 +1,11 @@
+class Parent:
+    def helper(self) -> int:
+        return 1
+
+class Child(Parent):
+    private override def helper(self) -> int:
+        return 2
+
+@main
+def main():
+    pass

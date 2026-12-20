@@ -1,0 +1,15 @@
+class Dog:
+    pass
+
+def same(x: Dog | None, Dog: Dog | None) -> bool:
+    return x is Dog
+
+def different(x: Dog | None, Dog: Dog | None) -> bool:
+    return x is not Dog  # allow: shadow-type-test
+
+@main
+def main():
+    dog = Dog()
+    assert dog is Dog
+    assert same(dog, dog)
+    assert different(dog, None)

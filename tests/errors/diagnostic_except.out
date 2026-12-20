@@ -1,0 +1,6 @@
+error[E106]: 'try' needs a 'catch' or a 'finally' block after it
+ --> tests/errors/diagnostic_except.tom:5:5
+  |
+5 |     except ValueError as e:
+  |     ^^^^^^
+  = help: write 'catch ValueError as e:' in place of 'except ValueError as e:'

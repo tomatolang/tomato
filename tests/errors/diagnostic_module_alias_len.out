@@ -1,0 +1,6 @@
+error[E690]: 'len' is a name the language provides, so a module cannot be imported under it
+ --> tests/errors/diagnostic_module_alias_len.tom:1:16
+  |
+1 | import math as len
+  |                ^^^
+  = help: choose another module alias after 'as'

@@ -1,0 +1,6 @@
+error[E305]: this kind of expression (bare '!done') is not supported
+ --> tests/errors/diagnostic_bang.tom:4:8
+  |
+4 |     if !done:
+  |        ^^^^^
+  = help: write 'not done' for Boolean negation; '!' introduces a low-level LLVM call

@@ -1,0 +1,6 @@
+error[E324]: argument 1 of 'sin' (the parameter 'a') has type float, but math.Angle is expected
+ --> tests/errors/diagnostic_trig_needs_angle.tom:5:11
+  |
+5 |     print(sin(1.0))
+  |           ^^^
+  = help: use math.deg(x) for degrees or math.rad(x) for radians (import math); for example math.sin(math.deg(90))

@@ -1,0 +1,6 @@
+error[E335]: expected a value or expression, but found '*'
+ --> tests/errors/diagnostic_spread.tom:6:13
+  |
+6 |     print(f(*xs))
+  |             ^
+  = help: a call cannot unpack * or ** arguments; pass the arguments explicitly, for example f(xs[0], xs[1])

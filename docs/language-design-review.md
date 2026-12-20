@@ -306,18 +306,11 @@ the union path where the optional path is refused today.
 **Cost.** A compiler change in an area that is already built. It only adds: programs that compile today do not change.
 It is the gap most likely to make a Python user give up early.
 
-### 3.2 Closures and bound methods (Do soon; decide the capture rule before building)
+### 3.2 Closures and bound methods
 
-**Problem.** A lambda cannot use a variable of the function around it (`f: fn(int) -> int = x -> x + k` is E151).
-There are no bound methods (`obj.method` as a value) and no generic functions as values (D63a). Callbacks therefore
-take their context as extra parameters, or need a class with an interface, as the repl editor's hooks do (D86a).
+**Status.** D180a settled capture by value. A lambda such as `f: fn(int) -> int = x -> x + k` keeps the value of `k` when the lambda is evaluated. Later assignment to `k` leaves the captured value as it was. If `k` holds an object, the lambda keeps a reference to that object and sees mutations to it. Async lambdas follow the same capture rule (D185a).
 
-**Proposal.** Decide the capture rule now, even if it is built later. Python and Go capture variables by reference;
-Swift copies unless told otherwise *(general knowledge)*. Given D05a (objects are shared, numbers are values), the
-least surprising rule is capture by reference of the variable. A capture that forms a reference cycle is then left to
-the collector (D29d).
-
-**Cost.** Large: closure environments in the compiler and the runtime. It only adds.
+Bound methods (`obj.method` as a value) and generic function values remain open. A lambda can wrap a call when a callback needs a receiver, for example `x -> obj.method(x)`.
 
 ### 3.3 Error classes do not inherit `@init`, and errors cannot be printed (Do soon, high)
 
@@ -409,15 +402,11 @@ A `catch` clause names classes, so renaming or re-parenting one after 1.0 is a b
 
 ## 5. Memory and resources
 
-### 5.1 A `File` is a bare C stream: closing it twice reads freed memory (Blocks 1.0) — decided by Davis, 2026-11-29: the default of D93a is kept (D159a); `with` is planned for 1.1
+### 5.1 File lifetime and resource scopes
 
-> **Status (2026-11-29): decided, D159a.** The implementer built the proposal below as a default (D93a in
-> `docs/decisions.md`): `File` is a counted object holding the stream and a closed state, `close()` twice does nothing,
-> any other operation on a closed file raises `ValueError` E547, `f.closed()` says which, and the file is closed when its
-> last reference goes away. **Davis kept it as built** and asked for a `with`-like construct, built on `@open` and `@close`
-> markers like Python's context managers, as a **1.1 item** (`docs/next-features.md`, "Planned for 1.1"): it is not built in
-> 1.0 and nothing about it is frozen but the word: **`with` is a reserved keyword from 1.0** (D164a), so the statement cannot break a
-> program that used it as a name. The text below is the original problem statement; the "today" in it is before D93a.
+**Status.** D93a made `File` a counted object with a closed state. A second `close()` has no effect, `f.closed()` reports the state, and operations on a closed stream such as reading raise `ValueError` E547. The last reference going away also closes the file. Davis kept this behavior in D159a.
+
+The planned `with` statement is built. `with open(path) as f:` closes the file when the block exits, including when an error leaves it. User classes can declare `@open` and `@close`, and async code has `async with` for locks. The problem below describes the implementation before D93a.
 
 **Problem.** Since D82a, `for line in open(p):` closes its file. Otherwise a `File` is "a bare C stream" (D82a's own
 words), and using or closing it after `close()` is "still undefined". In practice that means memory unsafety reachable
@@ -550,7 +539,7 @@ the door open. Either is cheap compared with changing a dozen std modules after 
 
 ### 8.2 Smaller text points (Do soon)
 
-- `"\x00"` is E315 (unknown escape `\x`); only `\u{...}` exists (P11). Accepting `\xHH` as Python does only adds.
+- Text literals take `\n`, `\t`, `\r`, `\0`, `\\`, `\'` and `\"`. Both `"\x41"` and `"\u{41}"` give E315. Write the Unicode character directly in text or use `chr(65)`. Bytes literals also accept two hex digits after `\x`, so `b"\x41"` is `b"A"` (D17e).
 - `print` takes no keywords (`print(1, 2, sep="-")` is E111). `sep` and `end` are basic and only add.
 
 ## 9. Modules and seeds

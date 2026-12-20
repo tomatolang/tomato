@@ -10,6 +10,7 @@
 #   comp-overwrite a comprehension reuses a local that is read afterwards
 #   capture-rebind an assignment changes a local after a lambda has captured its value
 #   loop-change a list is changed while a for loop goes through it
+#   entry-marker a top-level entry marker looks like a Python decorator
 from parser import Node, Val, val_node, val_nodes, vn
 
 export class Finding:
@@ -782,6 +783,10 @@ export def lint_items(items: list[Node]) -> list[Finding]:
     used: list[str] = []
     for item in items:
         if item.kind == 'FuncDef':
+            if item.entry_line > 0:
+                marker = item.fields[6].text[6:]
+                if marker in ['lru_cache', 'cache', 'property', 'dataclass']:
+                    found.append(finding(item.entry_line, 'entry-marker', f"'@{marker}' declares an entry point named '{marker}'\nTomato has no Python-style decorators; remove the marker for an ordinary function, or keep it with '# allow: entry-marker'"))
             lint_function(item, names, found)
         elif item.kind == 'ClassDef':
             for m in val_nodes(item.fields[4]):

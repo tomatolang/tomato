@@ -1,0 +1,6 @@
+error[E335]: expected ')', but found a text
+ --> tests/errors/diagnostic_multiline.tom:3:13
+  |
+3 |     print("""hi""")
+  |             ^^^^
+  = help: triple-quoted text is unsupported; use ordinary quotes, with \n for line breaks, or join pieces with +

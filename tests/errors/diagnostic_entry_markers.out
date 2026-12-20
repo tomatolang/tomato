@@ -1,0 +1,24 @@
+warning: '@lru_cache' declares an entry point named 'lru_cache'
+ --> tests/errors/diagnostic_entry_markers.tom:1:1
+  |
+1 | @lru_cache
+  | ^^^^^^^^^^
+  = help: Tomato has no Python-style decorators; remove the marker for an ordinary function, or keep it with '# allow: entry-marker'
+warning: '@cache' declares an entry point named 'cache'
+ --> tests/errors/diagnostic_entry_markers.tom:5:1
+  |
+5 | @cache
+  | ^^^^^^
+  = help: Tomato has no Python-style decorators; remove the marker for an ordinary function, or keep it with '# allow: entry-marker'
+warning: '@property' declares an entry point named 'property'
+ --> tests/errors/diagnostic_entry_markers.tom:9:1
+  |
+9 | @property
+  | ^^^^^^^^^
+  = help: Tomato has no Python-style decorators; remove the marker for an ordinary function, or keep it with '# allow: entry-marker'
+warning: '@dataclass' declares an entry point named 'dataclass'
+  --> tests/errors/diagnostic_entry_markers.tom:13:1
+   |
+13 | @dataclass
+   | ^^^^^^^^^^
+   = help: Tomato has no Python-style decorators; remove the marker for an ordinary function, or keep it with '# allow: entry-marker'

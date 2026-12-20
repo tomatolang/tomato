@@ -4065,6 +4065,8 @@ class Gen:
             return self.box_dyn(e, ty, line, what)
         if not self.mod.assignable(e.ty, ty):
             said = f'{what} has type {shown(e.ty)}, but {shown(ty)} is expected'
+            if ty == '@math.Angle' and self.std_module('math') and e.ty in ['int', 'float']:
+                said += "\nuse math.deg(x) for degrees or math.rad(x) for radians (import math); for example math.sin(math.deg(90))"
             raise self.wrong_value(e, said + mismatch_help(e.ty, ty), line, what)
         return e
 
@@ -6263,6 +6265,10 @@ class Gen:
             return self.list_comp(n)
         if k == 'Lambda':
             return self.lambda_value(n, expected)
+        if k == 'LlvmRef':
+            name = n.fields[0].text
+            what = f"bare '!{name}'"
+            raise CompileError(f'this kind of expression ({what}) is not supported\nwrite \'not {name}\' for Boolean negation; \'!\' introduces a low-level LLVM call', n.line)
         raise CompileError(f'this kind of expression ({k}) is not supported', n.line)
 
     def conditional(self, n: Node, expected: str) -> Ex:
@@ -7892,6 +7898,9 @@ class Gen:
         name = n.fields[0].text
         if name in self.slots:
             return ''
+        return self.named_type_operand(name)
+
+    def named_type_operand(self, name: str) -> str:
         if name == 'None':
             return 'None'
         if basic_type(name) and name != 'File':
@@ -8126,6 +8135,10 @@ class Gen:
                 if op == 'in':
                     self.warn_old_type_test(n.line)
                 return self.type_test(left, tt, n.line, op == 'is not')
+            if op != 'in' and right.kind == 'Name':
+                name = right.fields[0].text
+                if name in self.slots and self.named_type_operand(name) != '':
+                    self.warn_line(n.line, f"'{op}' compares identity here because the variable '{name}' hides a type of the same name\nrename the variable if you meant to test the type; to keep the identity test, write '# allow: shadow-type-test'", 'shadow-type-test')
         if op == '==' or op == '!=':
             if self.char_of(right) and self.peek_type(left) == 'str':
                 return self.char_equal(op, left, right, False, n.line)
@@ -9634,7 +9647,13 @@ class Gen:
             made = mk('Call', n.line, [vn(val_node(f.fields[0])), vnodes([]), vlist([])])
             kw = self.kw
             self.kw = []
-            fresh = self.expr(made)
+            fresh = ex('', '')
+            try:
+                fresh = self.expr(made)
+            catch CompileError as e:
+                if e.line == n.line and e.message.startswith("'" + shown('@' + cls) + "' takes ") and e.message.endswith(', but 0 given'):
+                    e.message += "\ncalling an @static method on the class calls its @init with no arguments; give @init defaults for all parameters, or construct an object explicitly and call the method on it"
+                raise
             self.kw = kw
             return self.call_function(info, function_symbol(self.mod, info), fresh, args, n.line)
         if len(args) == 0:
@@ -11635,6 +11654,8 @@ class Gen:
             return text
         if self.later_variable_hint(name) != '' and self.mod.resolve(name) == '':
             return f"the function '{name}' is not defined\n{self.later_variable_hint(name)}"
+        if name == 'enumerate':
+            return "the function 'enumerate' is not defined\nwrite 'for i, x in enumerate(items):' with a variable holding the list; to keep the pairs as a value, collect them in the loop"
         if name in ['reduce']:
             return f"'{name}' is not available\nuse a for loop instead"
         if name in ['pow', 'input', 'list', 'dict', 'set', 'tuple', 'bool', 'type', 'isinstance', 'format']:
@@ -16548,7 +16569,10 @@ def check_class_shapes(mod: Mod):
         if not has_init(mod, c):
             for fld in c.fields:
                 if fld.owner == c.name and fld.default is None:
-                    raise CompileError(f"class '{c.display}' has no @init method, but the field '{fld.name}' has no starting value\ngive the field a value, or add an @init method that sets it", c.line)
+                    help = 'give the field a value, or add an @init method that sets it'
+                    if '__init__' in names:
+                        help = "'__init__' is an ordinary method name; put @init on the line above its definition to make it the constructor"
+                    raise CompileError(f"class '{c.display}' has no @init method, but the field '{fld.name}' has no starting value\n{help}", c.line)
 
 # the @init method that constructs c: its own, or (when c declares no fields of its own) the one its parent has, as in Python and
 # Kotlin (D93b); None when there is none
@@ -17426,7 +17450,7 @@ def build_scopes(mod: Mod, items: list[TopItem], imports: list[ImportInfo]):
             if prefix != ii.module and (reserved_type_name(prefix) or prefix == 'None'):
                 raise alias_of_type(prefix, ii.line, ii.alias_cols[0])
             if prefix != ii.module and kept_module_alias(prefix):
-                raise CompileError(f"'{prefix}' is a name the language provides, so a module cannot be imported under it\nchoose another name after 'as': a bare '{prefix}' always means the built-in", ii.line, ii.alias_cols[0])
+                raise CompileError(f"'{prefix}' is a name the language provides, so a module cannot be imported under it\nchoose another module alias after 'as'", ii.line, ii.alias_cols[0])
             mod.import_modules[ii.importer + '\t' + prefix] = ii.module
             if prefix != ii.module:
                 mod.renamed[ii.importer + '\t' + ii.module] = prefix

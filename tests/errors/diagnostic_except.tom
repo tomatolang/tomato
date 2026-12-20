@@ -1,0 +1,6 @@
+@main
+def main():
+    try:
+        x = int('nope')
+    except ValueError as e:
+        print('bad')

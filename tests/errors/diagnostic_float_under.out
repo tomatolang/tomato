@@ -1,0 +1,6 @@
+error[E154]: a number cannot be followed by letters, an underscore or a dot: 1_000
+ --> tests/errors/diagnostic_float_under.tom:3:11
+  |
+3 |     print(1_000)
+  |           ^^^^^
+  = help: remove any underscores: digits in a number cannot be separated by underscores (write 1000 for 1_000)

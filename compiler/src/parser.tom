@@ -151,6 +151,7 @@ export class Node:
     mark: int = 0            # the compiler numbers the statements of a small-int loop here while it compiles that loop
     spot: int = 0            # the same for the statements of a loop nest (see Gen.nest_loop in compiler.tom)
     frozen_line: int = 0     # line of the class marker, or 0 for an ordinary class
+    entry_line: int = 0      # line of the entry marker, or 0 for an ordinary function
     exported: bool = False
     col: int = 0             # for an expression written on one line: the column it starts at and the column just after it (1-based); 0 when not known
     end: int = 0
@@ -428,10 +429,17 @@ export class Parser:
     def name_list(self) -> list[Val]:
         return [vs(name) for name in self.name_texts()]
 
-    def err(self, msg: str):
+    def err(self, msg: str, help: str = ''):
         t = self.cur()
+        note = help
         if t.kind == 'KW' and t.text == 'with':
-            raise ParseError(f'{msg}, but found {found_text(t)}\n{WITH_RESERVED}', t.line, t.col)
+            note = WITH_RESERVED
+        elif t.kind == 'STR' and self.p > 0:
+            prev = self.toks[self.p - 1]
+            if prev.kind == 'STR' and prev.num == 1 and prev.line == t.line and prev.end == t.col:
+                note = 'triple-quoted text is unsupported; use ordinary quotes, with \\n for line breaks, or join pieces with +'
+        if note != '':
+            raise ParseError(f'{msg}, but found {found_text(t)}\n{note}', t.line, t.col)
         raise ParseError(f'{msg}, but found {found_text(t)}', t.line, t.col)
 
     def expect_op(self, v: str) -> Token:
@@ -581,7 +589,9 @@ export class Parser:
                 if self.is_kw('export'):
                     self.err(f"expected a function after @{marker} (write export before the marker: export @{marker})")
                 self.err(f'expected a function after @{marker}')
-            return self.funcdef(False, 'entry:' + marker, False, True)
+            entry = self.funcdef(False, 'entry:' + marker, False, True)
+            entry.entry_line = m.line
+            return entry
         if self.is_def():
             return self.funcdef(False, '', False, True)
         if self.is_kw('class'):
@@ -767,6 +777,8 @@ export class Parser:
         is_async = self.accept_kw('async')
         line = self.expect_kw('def').line
         is_private = self.accept_kw('private')
+        if in_class and self.is_kw('override'):
+            self.err('expected a name', "put 'override' before 'def' (or before 'async def'); put 'private' after 'def'")
         name = self.expect('NAME').text
         tparams = self.type_params()
         outer_locals = self.local_own
@@ -872,8 +884,15 @@ export class Parser:
         if self.is_def():
             methods.append(self.funcdef(True, marker, is_override, True))
             return
+        if is_override and self.is_kw('private') and self.peek(1).kind == 'KW' and self.peek(1).text in ['def', 'async']:
+            self.err('expected a method after the marker', "put 'private' after 'def': override def private name(...)")
         if marker != '' or is_override:
             self.err('expected a method after the marker')
+        if self.is_kw('private'):
+            t = self.peek(1)
+            if t.kind == 'KW' and t.text in ['override', 'def', 'async']:
+                self.adv()
+                self.err('expected a name', 'put private after def: def private name(...), or override def private name(...) for an override')
         line = self.cur().line
         is_private = False
         is_const = False
@@ -1227,6 +1246,9 @@ export class Parser:
             self.expect_op(':')
             final = vnodes(self.block())
         if len(handlers) == 0 and final.tag == 'z':
+            if self.cur().kind == 'NAME' and self.cur().text == 'except' and (self.peek(1).kind == 'NAME' or self.peek_is(1, 'OP', ':')):
+                t = self.cur()
+                raise ParseError("'try' needs a 'catch' or a 'finally' block after it\nwrite 'catch ValueError as e:' in place of 'except ValueError as e:'", t.line, t.col)
             raise ParseError("'try' needs a 'catch' or a 'finally' block after it", line)
         return mk('Try', line, [vnodes(body), vlist(handlers), orelse, final])
 
@@ -1454,6 +1476,8 @@ export class Parser:
                 kwargs: list[Val] = []
                 names: list[str] = []
                 while not self.is_op(')'):
+                    if self.is_op('*') or self.is_op('**'):
+                        self.err('expected a value or expression', 'a call cannot unpack * or ** arguments; pass the arguments explicitly, for example f(xs[0], xs[1])')
                     if self.cur().kind == 'NAME' and self.peek_is(1, 'OP', '='):
                         kw = self.adv()
                         self.adv()

@@ -1,0 +1,10 @@
+class A:
+    @init
+    def init(self, n: int):
+        pass
+    @static
+    def hi(self) -> str:
+        return 'hi'
+@main
+def main():
+    print(A.hi())

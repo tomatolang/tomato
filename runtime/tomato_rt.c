@@ -7349,6 +7349,8 @@ static void print_uncaught(void *obj, int line, int runtime, int mode, const cha
             else snprintf(text, room, "%s: %.*s (%s %d)%s", cls, (int)msg->bytes, msg->data, at, line, where);
             print_head(label, C_RED, text, (int)strlen(text));
             free(text);
+            if (runtime && mode == 1 && coded && strcmp(label, "error[E12]") == 0)
+                fputs("  = help: use a float base, for example 2.0 ** -1 or float(base) ** exponent\n", stderr);
             if (mode == 1) print_trace();
         }
     }

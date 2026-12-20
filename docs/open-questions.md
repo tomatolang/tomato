@@ -1,8 +1,6 @@
 # Tomato open questions
 
-Every question still to decide. Nothing here is decided or assumed; Davis decides all semantics. Accepted answers move to `decisions.md` and `specification.md`. New questions are added here as they come up.
-
-Last updated for v0.51 (decisions up to D68a; numbers are not reused when an item is settled). Items 55-86 were written in 2026-11 and are updated for what the compiler has built since. No question is marked **asking** now.
+This numbered list records open and historical questions. Question numbers stay fixed as items are settled. See [the specification](specification.md) for current language rules and [the decision log](decisions.md) for accepted answers and their history.
 
 ## Priorities and scope
 

@@ -3,4 +3,4 @@ error[E690]: 'print' is a name the language provides, so a module cannot be impo
   |
 1 | import math as print
   |                ^^^^^
-  = help: choose another name after 'as': a bare 'print' always means the built-in
+  = help: choose another module alias after 'as'

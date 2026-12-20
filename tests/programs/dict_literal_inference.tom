@@ -13,7 +13,7 @@ def fail_in_value(d: dict[str, int]) -> int:
 
 @main
 def main():
-    # a dict literal with no annotation takes its value type from the first value, as a list literal does
+    # a dict literal with no annotation takes its key and value types from the first pair, as a list literal does
     ages = {'ann': 31, 'bob': 7}
     print(ages, len(ages), ages['ann'] + ages['bob'])
     ages['cy'] = 40
@@ -44,6 +44,10 @@ def main():
     for k in {'one': 1, 'two': 2}:
         print(k)
     print(len({'p': True, 'q': False}))
+
+    by_id = {1: 'one', 2: 'two'}
+    typed: dict[int, str] = by_id
+    print(typed[2])
 
     # the same value is assigned to a declared dict of the same type
     declared: dict[str, int] = ages

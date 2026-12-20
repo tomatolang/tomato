@@ -1,0 +1,18 @@
+warning: the variable 'Dog' has the same name as a function or class, which it hides here
+ --> tests/errors/diagnostic_type_test_shadow.tom:4:13
+  |
+4 | def same(x: Dog | None, Dog: Dog | None) -> bool:
+  |             ^^^
+  = help: choose another name
+warning: the variable 'Dog' has the same name as a function or class, which it hides here
+ --> tests/errors/diagnostic_type_test_shadow.tom:7:18
+  |
+7 | def different(x: Dog | None, Dog: Dog | None) -> bool:
+  |                  ^^^
+  = help: choose another name
+warning: 'is' compares identity here because the variable 'Dog' hides a type of the same name
+ --> tests/errors/diagnostic_type_test_shadow.tom:5:14
+  |
+5 |     return x is Dog
+  |              ^^
+  = help: rename the variable if you meant to test the type; to keep the identity test, write '# allow: shadow-type-test'

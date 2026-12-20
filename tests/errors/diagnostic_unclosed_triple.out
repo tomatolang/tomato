@@ -1,0 +1,6 @@
+error[E316]: this text is missing its closing quote "
+ --> tests/errors/diagnostic_unclosed_triple.tom:3:13
+  |
+3 |     print("""
+  |             ^
+  = help: add " at the end of the text

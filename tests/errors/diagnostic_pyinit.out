@@ -1,0 +1,6 @@
+error[E194]: class 'Point' has no @init method, but the field 'x' has no starting value
+ --> tests/errors/diagnostic_pyinit.tom:1:7
+  |
+1 | class Point:
+  |       ^^^^^
+  = help: '__init__' is an ordinary method name; put @init on the line above its definition to make it the constructor

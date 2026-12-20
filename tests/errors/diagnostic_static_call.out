@@ -1,0 +1,6 @@
+error[E128]: 'A' takes 1 argument, but 0 given
+  --> tests/errors/diagnostic_static_call.tom:10:11
+   |
+10 |     print(A.hi())
+   |           ^
+   = help: calling an @static method on the class calls its @init with no arguments; give @init defaults for all parameters, or construct an object explicitly and call the method on it

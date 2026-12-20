@@ -1,0 +1,19 @@
+@lru_cache
+def lru():
+    pass
+
+@cache
+def cached():
+    pass
+
+@property
+def prop():
+    pass
+
+@dataclass
+def data():
+    pass
+
+@main
+def main():
+    pass

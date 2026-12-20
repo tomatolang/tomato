@@ -3,4 +3,4 @@ error[E690]: 'Error' is a name the language provides, so a module cannot be impo
   |
 1 | import json as Error
   |                ^^^^^
-  = help: choose another name after 'as': a bare 'Error' always means the built-in
+  = help: choose another module alias after 'as'

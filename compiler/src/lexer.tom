@@ -20,7 +20,7 @@ export class LexError(Error):
 export class Token:
     kind: str = ''       # INT, NAME, KW, STR, BYTES, OP, NEWLINE, INDENT, DEDENT or EOF
     text: str = ''       # the source text, the decoded text of a STR, or the bytes of a BYTES as hex digits (two for each byte)
-    num: int = 0         # the value of an INT; 1 on a NAME the lexer wrote itself (the str of an f-string): the built-in, see Node.core
+    num: int = 0         # the value of an INT; 1 on a generated NAME (see Node.core) or the empty STR at the start of triple quotes
     scale: int = 0       # for a FLOAT: the digits after the point, less the exponent
     line: int = 0
     col: int = 0
@@ -147,12 +147,17 @@ def scan_number(raw: str, i: int) -> Scan:
     if s.is_float:
         if j < n and (is_alpha(raw[j]) or raw[j] == '_'):
             word_end = name_end(raw, j)
-            fail(s, 'a number cannot be followed by letters: ' + raw[i:word_end] + '\nput a space or an operator between the number and the name', i + 1, j, word_end)
+            extra = 'remove the underscore: digits in a number cannot be separated by underscores' if raw[j] == '_' else 'put a space or an operator between the number and the name'
+            fail(s, 'a number cannot be followed by letters: ' + raw[i:word_end] + '\n' + extra, i + 1, j, word_end)
     elif j < n and (is_alpha(raw[j]) or raw[j] in '._'):
         word_end = name_end(raw, j + 1)
         extra = 'put a space or an operator between the number and the name'
         if j == i + 1 and raw[i] == '0' and raw[j] in 'oOxXbB' and word_end > j + 1:
             extra = radix_help(raw[i:word_end])
+        elif raw[j] == '_':
+            extra = 'remove any underscores: digits in a number cannot be separated by underscores (write 1000 for 1_000)'
+        elif raw[j] == '.':
+            extra = 'a decimal point needs a digit on both sides (write 1.0 for 1.)'
         fail(s, 'a number cannot be followed by letters, an underscore or a dot: ' + raw[i:word_end] + "\n" + extra, i + 1, j, word_end)
     return s
 
@@ -557,7 +562,9 @@ def lex_line(raw: str, ln: int, toks: list[Token], depth: int) -> int:
             s = scan_string(raw, i)
             if s.message != '':
                 raise LexError(s.message, ln, s.col)
-            toks.append(make_token('STR', unescape(raw, i + 1, s.end - 1), 0, ln))
+            # Three quotes begin an empty text and an adjacent text. Mark the first token for the parser's hint.
+            triple = i + 2 < n and raw[i + 1] == c and raw[i + 2] == c
+            toks.append(make_token('STR', unescape(raw, i + 1, s.end - 1), 1 if triple else 0, ln))
             i = s.end
         else:
             k = op_len(raw, i)

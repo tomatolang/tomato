@@ -1,0 +1,6 @@
+error[E335]: expected a name, but found the word 'override'
+ --> tests/errors/diagnostic_modifier_order.tom:6:13
+  |
+6 |     private override def helper(self) -> int:
+  |             ^^^^^^^^
+  = help: put private after def: def private name(...), or override def private name(...) for an override

@@ -754,7 +754,7 @@ export def build(fast: bool) -> Plan:
     p.reg('t', 'rest', ['t_rt', 'set_missing', 'the element is not there', '1'])
     p.reg('t', 'rest', ['t_rt', 'rational_zero', 'a rational cannot have a zero denominator', '1'])
     p.reg('t', 'rest', ['t_rt', 'progress_bar_live', 'live: 100%|####| 2/2', '0'])
-    p.reg('t', 'rest', ['t_rt', 'negative_exponent', 'a negative exponent needs a float', '1'])
+    p.reg('t', 'rest', ['t_rt', 'negative_exponent', 'error[E12]: a negative exponent needs a float\n  = help: use a float base, for example 2.0 ** -1 or float(base) ** exponent', '1'])
     p.reg('t', 'rest', ['t_rt', 'stack_overflow', 'stack overflow', '1'])
     p.reg('t', 'rest', ['t_rt', 'tan_quarter', 'tan is not defined at 90 deg', '1'])
     p.reg('t', 'rest', ['t_rt', 'sqrt_negative', 'sqrt needs a number that is not negative, but got -4.0', '1'])

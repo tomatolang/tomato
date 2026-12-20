@@ -52,6 +52,8 @@ before it runs. The checks are:
 | `deprecated` | a program uses a std function, class, constant or module that a minor release has deprecated, and a later minor release may remove (D129a); once for each name in a build, at its first use | `'old_double' is deprecated (deprecated_fixture.old_double, since 1.1)` |
 | `catch-order` | a `catch` clause comes after one for the same class or for a parent class, so it can never run (P16); `# allow: catch-order` on the clause hides it | `this 'catch ValueError' can never run: the clause for Error above it catches every ValueError first` |
 | `type-test` | `x in T` with a type on the right, the old spelling of the type test `x is T` (D23i); it still works in 1.0.x | `'in' with a type is the old spelling of the type test` |
+| `shadow-type-test` | a local variable or parameter on the right of `is` or `is not` hides a type of the same name | `'is' compares identity here because the variable 'Dog' hides a type of the same name` |
+| `entry-marker` | `@lru_cache`, `@cache`, `@property` or `@dataclass` above a top-level function names an entry point | `'@cache' declares an entry point named 'cache'` |
 
 To silence one, write `# allow: KIND` as a comment on the line the warning points at (`total = 0  # allow: unused`). A name
 that starts with `_` is meant to be unused, and loop variables, `catch` variables and parameters are never reported as unused.
@@ -131,6 +133,9 @@ ID: the program made the message up) and then the same trace; a release build pr
 with no trace (below), `E11` being the id of "an error raised by the program". A `catch` that handles the error discards its trace. At
 most 24 lines are kept; further ones are counted (`... and 3 more calls`).
 
+For an uncaught E12 in debug mode, the help shows a floating-point base for a negative exponent:
+`2.0 ** -1` or `float(base) ** exponent`. A `catch ValueError` still receives E12 with the usual message.
+
 There are two modes (D34b). `--mode debug` (the default) prints the readable text above and reports objects that were never
 freed. `--mode release` prints the same head on **one line**, with the line where the error was raised and no trace (D34c):
 `error[E01]: division by zero (line 4)` for the language's own failures, and `error[E11]: ValueError: config file missing key port
@@ -208,6 +213,13 @@ Other messages that used to be rough:
 | `len(5)` | `len() takes a text, a list, a tuple, a set, a dict or bytes, but this is int` (E691) (it said `the argument of len has type int, but str is expected`) |
 | `n[0]` with `n: int` | `a value of type int cannot be indexed` (E692) with the help `only a text, a list, a tuple, a dict, bytes, or an object with a @get method can` (it said `the value being indexed has type int, but str is expected`) |
 | `os.chmod('x', 0o755)`, `0xFF`, `0b101` | E154 as before, and the help says that Tomato has no `0o`, `0x` or `0b` literals and gives the decimal value (`0o755 is 493`) |
+| `1.`, `1_000` | E154 explains that a decimal point needs a digit on both sides (`1.0`) and that digits cannot be separated by underscores (`1000`) |
+| `pairs = enumerate(items)` | E340 shows the loop syntax `for i, x in enumerate(items):` and suggests collecting the pairs in the loop |
+| `"""hi"""`, `f(*xs)` | E335 suggests ordinary quoted text with escapes or concatenation, or passing the arguments to the call explicitly |
+| `private override def name` | E335 shows where the modifiers go: `override def private name`. For fields the order is `private const` (E321 for `const private`) |
+| `A.hi()` for an `@static` method when `A` needs constructor arguments | E128 explains that the class-qualified call constructs a receiver with zero arguments. Give the constructor defaults or call the method on an explicitly constructed object |
+| `math.sin(1.0)` | E324 suggests `math.deg(x)` for degrees or `math.rad(x)` for radians |
+| `if !done:`, `except ValueError as e:`, `def __init__` in a class with a field that needs initialization | E305 shows `not done`. E106 shows `catch ValueError as e:`. E194 explains that `__init__` is an ordinary method name and shows how to mark it `@init` |
 | `r.status_code` for a field the class does not have (a class of a module too, and in an async function) | `'requests.Response' has no field 'status_code'` (E114) with the caret under `r.status_code` (it was under the whole statement in an async function) and the help `did you mean 'status'?`, else the fields the class has |
 | `catch struct.StructError:` without `import struct` | `'struct' is not an imported module, so 'struct.StructError' cannot be named here` (E693) with the help `write 'import struct' at the top of the file` (it was E335 `expected ':', but found '.'`) |
 | `await asyncio.sleep(0.1)`, `from asyncio import sleep` | E340 (E226) with the help `sleep is built in, and asyncio has no sleep of its own: write await sleep(seconds), without importing it` |
@@ -232,6 +244,7 @@ Other messages that used to be rough:
 | `from math import sqrt as int`, `import math as str` | `'int' is the name of a built-in type, so it cannot be defined here` (E608), at the alias (D135a) |
 | `import json as Error`, `import math as print` (a module alias that is a name the language provides: a built-in function, class or error class, `Sized`, `Iterable`, `self`) | `'Error' is a name the language provides, so a module cannot be imported under it` (E690), at the alias, with the help to choose another name (D153a) |
 | An explicit `from ... import ... as ...` alias named `print`, `range`, `Sized`, `Error`, or another built-in error class | `'print' is reserved and cannot be used as an import alias` (E695), at the alias, with the help to choose another name (D155a) |
+| A module exporting `print` | `from m import print` can shadow the built-in. `from m import print as print` is E695. `from m import print as len` is allowed with a shadow warning, while `import m as len` is E690 |
 | `def g(a: str = 5, b: list[int] = None)`, a method's `def m(self, x: int = 'no')` | E324 `the default of the parameter 'a' has type int, but str is expected`, at the default, whether or not the function is called (D153a); it was found only at a call that used the default, with the caret on the call |
 | `list(pair)` of a tuple with items of different types; `reversed(a_set)` | E223 and E331 with a help line (`a tuple whose items have different types has no one item type ...`; `a set or a dict has no order to reverse: sort it first`); `list`, `sorted`, `min`, `max` and `sum` take a set, a dict (its keys) and a tuple of one item type (D153a) |
 | `def main(arg: bytes)`, `*ids: tuple[int]` of an entry | `the input 'arg' of the entry 'main' cannot have the type bytes` (E157), at the parameter, with what an input can be: int (of any width), float, bool, str, File, and a last `*name: tuple[str]` or `tuple[File]` (D136a) |
