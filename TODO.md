@@ -22,3 +22,9 @@
 - Log the call trace of a handler error that becomes a 500
   Log the call trace of a handler error that becomes a 500, which needs a runtime hook that keeps the trace of a caught error across `await`.
   Source: [HTTP server in std](byre-app://task/tskidsIE48JXTD?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Reject an @init path that leaves a field unset (D12x), so an unset str or list cannot crash and an unset int cannot read as 0
+  D12x requires a compile error when `@init` sets a field on only some paths. `tests/known_gaps/should_reject_init_unset_field` is still accepted, and it only prints a field that was set. On a debug build of current main, an unset `int` field reads as 0, and reading an unset `str` or taking `len` of an unset `list` exits 139 with empty stdout and stderr. Implement the flow check, and make the gap program read the skipped field so a crash fails the suite.
+  Source: [Tomato analysis: Grok](byre-app://task/tskIkRRaeORDHC?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Reject int|None used as int at compile time, matching str|None, including dict.get of a missing int
+  `str | None` used as `str` is compile-time E190, including a field inside `if b.s is not None` (fields stay un-narrowed, D102a). `int | None` used as `int` compiles and dies at runtime with E10, including `d.get('missing') + 1` on a `dict[str, int]`. Reject the `int`, `float`, and `bool` cases at compile time with the same copy-to-a-variable help.
+  Source: [Tomato analysis: Grok](byre-app://task/tskIkRRaeORDHC?server=https://byre-biggie-davis.tailcecab.ts.net)
