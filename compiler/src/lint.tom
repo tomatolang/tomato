@@ -6,7 +6,9 @@
 #               meant to be unused)
 #   unreachable a statement follows one that always leaves the block (return, raise, break, continue)
 #   unassigned  a variable is read where some path to it has not given it a value
-#   shadow      a variable has the name of a built-in or of a function or class of the same file
+#   shadow      a variable hides a built-in or a definition of the same file
+#   comp-overwrite a comprehension reuses a local that is read afterwards
+#   capture-rebind an assignment changes a local after a lambda has captured its value
 #   loop-change a list is changed while a for loop goes through it
 from parser import Node, Val, val_node, val_nodes, vn
 
@@ -85,18 +87,20 @@ def reads(v: Val, out: list[Node]):
         for item in v.items:
             reads(item, out)
 
-def comp_bound(v: Val, bound: list[str]):
+def comp_bound(v: Val, bound: list[str], skip_lambdas: bool = False):
     if v.tag == 'n':
         n = val_node(v)
+        if skip_lambdas and n.kind == 'Lambda':
+            return
         if n.kind == 'For':
             bound.append(n.fields[0].text)
         elif n.kind == 'Assign' and val_node(n.fields[0]).kind == 'Name':
             bound.append(val_node(n.fields[0]).fields[0].text)
         for f in n.fields:
-            comp_bound(f, bound)
+            comp_bound(f, bound, skip_lambdas)
     elif v.tag == 'l' or v.tag == 't':
         for item in v.items:
-            comp_bound(item, bound)
+            comp_bound(item, bound, skip_lambdas)
 
 def is_true(n: Node) -> bool:
     return n.kind == 'BoolLit' and n.fields[0].flag
@@ -234,6 +238,7 @@ def loop_changes(body: list[Node], found: list[Finding]):
 # ---- variables: unused, shadowing, read before a value is given
 
 class Usage:
+    scope_checks: bool = False
     stored: list[str] = []         # the variables a plain assignment or a declaration gives a value, in order of first appearance
     store_line: dict[str, int] = {}
     read: list[str] = []
@@ -259,6 +264,8 @@ def scan(v: Val, u: Usage):
         return
     n = val_node(v)
     k = n.kind
+    if k == 'Lambda' or k == 'ListComp':
+        u.scope_checks = True
     if k == 'Name':
         u.read.append(n.fields[0].text)
         return
@@ -477,14 +484,177 @@ export def mark_unset_reads(f: Node):
     if len(tracked) > 0:
         unset_flow(body, [], tracked)
 
+# ---- a comprehension's assignment observed outside it, and a rebinding after a lambda has captured a local
+
+class LocalWarnings:
+    bound: dict[str, int] = {}       # 0 for a regular binding, or the line of a comprehension that may have overwritten it
+    captured: dict[str, int] = {}    # the latest capture on the paths seen so far
+
+def join_locals(into: LocalWarnings, from_: LocalWarnings):
+    for name in from_.bound:
+        into.bound[name] = max(into.bound.get(name, 0), from_.bound[name])
+    for name in from_.captured:
+        into.captured[name] = max(into.captured.get(name, 0), from_.captured[name])
+
+def copy_locals(state: LocalWarnings) -> LocalWarnings:
+    other = LocalWarnings()
+    join_locals(other, state)
+    return other
+
+def local_warning(found: list[Finding], line: int, kind: str, message: str):
+    for f in found:
+        if f.line == line and f.kind == kind and f.message == message:
+            return
+    found.append(finding(line, kind, message))
+
+def local_read(state: LocalWarnings, name: str, found: list[Finding]):
+    line = state.bound.get(name, 0)
+    if line > 0:
+        local_warning(found, line, 'comp-overwrite', f"this comprehension overwrites '{name}', a local variable read afterwards\nuse a different loop variable to keep the earlier value")
+        state.bound[name] = 0
+
+def local_store(state: LocalWarnings, name: str, line: int, found: list[Finding]):
+    if name in state.captured:
+        capture = state.captured[name]
+        local_warning(found, line, 'capture-rebind', f"this assignment to '{name}' is invisible to the lambda on line {capture}\nthe lambda kept the earlier value; create it after the assignment to capture the new value")
+    state.bound[name] = 0
+
+def local_expr(v: Val, state: LocalWarnings, found: list[Finding]):
+    if v.tag == 'l' or v.tag == 't':
+        for item in v.items:
+            local_expr(item, state, found)
+    if v.tag != 'n':
+        return
+    n = val_node(v)
+    if n.kind == 'Name':
+        local_read(state, n.fields[0].text, found)
+    elif n.kind == 'Lambda':
+        names: list[Node] = []
+        reads(v, names)
+        own: list[str] = []
+        comp_bound(n.fields[1], own, True)
+        for r in names:
+            name = r.fields[0].text
+            if name in state.bound and name not in own:
+                local_read(state, name, found)
+                state.captured[name] = n.line
+    elif n.kind == 'ListComp':
+        loop = val_node(n.fields[0])
+        local_expr(loop.fields[1], state, found)
+        inner = copy_locals(state)
+        targets = [loop.fields[0].text]
+        body = val_nodes(loop.fields[2])
+        # The parser lowers paired comprehension targets to leading assignments.
+        for stmt in body:
+            if stmt.kind == 'Assign' or stmt.kind == 'Multi':
+                comp_bound(vn(stmt), targets, True)
+        for name in targets:
+            inner.bound[name] = 0
+        for stmt in body:
+            if stmt.kind != 'Assign' and stmt.kind != 'Multi':
+                local_block([stmt], inner, found)
+        for name in targets:
+            if name in state.bound:
+                inner.bound[name] = n.line
+        join_locals(state, inner)  # the iterable may be empty
+    elif n.kind == 'Cond':
+        local_expr(n.fields[0], state, found)
+        yes = copy_locals(state)
+        local_expr(n.fields[1], yes, found)
+        local_expr(n.fields[2], state, found)
+        join_locals(state, yes)
+    else:
+        for f in n.fields:
+            local_expr(f, state, found)
+
+def local_block(body: list[Node], state: LocalWarnings, found: list[Finding], loop_line: int = 0):
+    for s in body:
+        k = s.kind
+        if k == 'Assign':
+            local_expr(s.fields[1], state, found)
+            target = val_node(s.fields[0])
+            if target.kind == 'Name':
+                value = val_node(s.fields[1])
+                if s.line == loop_line or (value.kind == 'BinOp' and len(value.fields) > 3 and value.fields[0].text == '+'):
+                    # Unpacked loop targets are implicit. A bytearray's += mutates the captured object.
+                    state.bound[target.fields[0].text] = 0
+                else:
+                    local_store(state, target.fields[0].text, s.line, found)
+            else:
+                local_expr(s.fields[0], state, found)
+        elif k == 'Declare':
+            local_expr(s.fields[2], state, found)
+            local_store(state, s.fields[0].text, s.line, found)
+        elif k == 'Multi':
+            local_block(val_nodes(s.fields[0]), state, found, loop_line)
+        elif k == 'If':
+            paths = LocalWarnings()
+            for branch in s.fields[0].items:
+                local_expr(branch.items[0], state, found)
+                inner = copy_locals(state)
+                block = val_nodes(branch.items[1])
+                local_block(block, inner, found)
+                if not block_exits(block, False):
+                    join_locals(paths, inner)
+            if s.fields[1].tag == 'l':
+                block = val_nodes(s.fields[1])
+                local_block(block, state, found)
+                if not block_exits(block, False):
+                    join_locals(paths, state)
+            else:
+                join_locals(paths, state)
+            state.bound = paths.bound
+            state.captured = paths.captured
+        elif k == 'While' or k == 'For' or k == 'AsyncFor':
+            head = 0 if k == 'While' else 1
+            local_expr(s.fields[head], state, found)
+            inner = copy_locals(state)
+            if k != 'While':
+                inner.bound[s.fields[0].text] = 0
+                if len(s.fields) > 3:
+                    for pair_target in s.fields[3].items:
+                        inner.bound[pair_target.text] = 0
+            local_block(val_nodes(s.fields[head + 1]), inner, found, s.line if k == 'For' else 0)
+            join_locals(state, inner)
+        elif k == 'Try':
+            # The handlers can start before the try body has finished, so do not assume its bindings there.
+            paths = copy_locals(state)
+            local_block(val_nodes(s.fields[0]), paths, found)
+            if s.fields[2].tag == 'l':
+                local_block(val_nodes(s.fields[2]), paths, found)
+            for handler in s.fields[1].items:
+                fork = copy_locals(state)
+                catch_name = handler.items[1].text
+                if handler.items[1].tag == 's':
+                    fork.bound[catch_name] = 0
+                local_block(val_nodes(handler.items[2]), fork, found)
+                if handler.items[1].tag == 's' and catch_name not in state.bound:
+                    fork.bound.remove(catch_name)
+                    if catch_name in fork.captured:
+                        fork.captured.remove(catch_name)
+                join_locals(paths, fork)
+            if s.fields[3].tag == 'l':
+                join_locals(paths, state)
+                local_block(val_nodes(s.fields[3]), paths, found)
+            state.bound = paths.bound
+            state.captured = paths.captured
+        else:
+            for f in s.fields:
+                local_expr(f, state, found)
+        if exits(s, False):
+            break
+
 # the checks for one function: its parameters are names that are bound already
-def lint_function(f: Node, module_names: list[str], found: list[Finding]):
+def lint_function(f: Node, module_names: dict[str, str], found: list[Finding]):
     if f.fields[3].tag != 'l':
         return
     body = val_nodes(f.fields[3])
     u = Usage()
+    local = LocalWarnings()
     for p in val_nodes(f.fields[1]):
-        note_other(u, p.fields[0].text, p.line)
+        name = p.fields[0].text
+        note_other(u, name, p.line)
+        local.bound[name] = 0
     for s in body:
         scan_node(s, u)
     for name in u.stored:
@@ -493,12 +663,15 @@ def lint_function(f: Node, module_names: list[str], found: list[Finding]):
     for name in u.stored + u.other:
         if name in builtin_names() or name in module_names:
             line = u.store_line.get(name, u.other_line.get(name, f.line))
-            found.append(finding(line, 'shadow', f"the variable '{name}' has the same name as a function or class, which it hides here\nchoose another name"))
+            hidden = module_names.get(name, 'built-in')
+            found.append(finding(line, 'shadow', f"the variable '{name}' has the same name as a {hidden}, which it hides here\nchoose another name"))
     unreachable(body, found)
     loop_changes(body, found)
     tracked = [name for name in u.stored if name not in u.other and name not in module_names]
     reported: list[str] = []
     flow(body, [], tracked, reported, found)
+    if u.scope_checks:
+        local_block(body, local, found)
 
 def scan_node(n: Node, u: Usage):
     scan(vn(n), u)
@@ -601,10 +774,11 @@ def any_starts(names: list[str], prefix: str) -> bool:
 # the warnings for the top-level items of one file, in line order
 export def lint_items(items: list[Node]) -> list[Finding]:
     found: list[Finding] = []
-    names: list[str] = []
+    names: dict[str, str] = {}
+    kinds = {'FuncDef': 'function', 'ClassDef': 'class', 'ConstDef': 'constant'}
     for item in items:
-        if item.kind == 'FuncDef' or item.kind == 'ClassDef' or item.kind == 'ConstDef':
-            names.append(item.fields[0].text)
+        if item.kind in kinds:
+            names[item.fields[0].text] = kinds[item.kind]
     used: list[str] = []
     for item in items:
         if item.kind == 'FuncDef':

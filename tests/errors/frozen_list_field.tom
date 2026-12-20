@@ -1,0 +1,7 @@
+@frozen  # allow: unstable
+class Basket:
+    const items: list[int] = [1]
+
+@main
+def main():
+    print(Basket().items)

@@ -62,7 +62,7 @@ def main():
     # by value: a later assignment is not seen
     k = 1
     f: fn(int) -> int = x -> x + k
-    k = 2
+    k = 2  # allow: capture-rebind
     print(f(0), k)
     # a loop variable: each lambda keeps the value of its own turn
     fs: list[fn() -> int] = []

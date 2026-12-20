@@ -124,7 +124,7 @@ async def main():
     print(pool.hits)
     k = 10
     add: async fn(int, int) -> int = async (a, b) -> a + b + k
-    k = 20
+    k = 20  # allow: capture-rebind
     print('add', await add(1, 2))
     gs: list[async fn() -> int] = []
     for i in range(3):

@@ -100,7 +100,7 @@ def main():
     # a list comprehension that reuses the variable's name in the index
     ll = [[7, 8], [9]]
     zs = [1, 2, 3]
-    print(zs[[len(zs) for zs in ll][1] - 1])
+    print(zs[[len(zs) for zs in ll][1] - 1])  # allow: comp-overwrite
     print(first(zs), pick(ll, 1))
 
     # appending to the list that is being read

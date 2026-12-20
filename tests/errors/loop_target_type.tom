@@ -1,0 +1,6 @@
+@main
+def main():
+    for key in {'a': 1}:
+        pass
+    key = 1
+    print(key)

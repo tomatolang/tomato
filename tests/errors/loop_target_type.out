@@ -1,0 +1,5 @@
+error[E324]: the assigned value has type int, but str is expected
+ --> tests/errors/loop_target_type.tom:5:11
+  |
+5 |     key = 1
+  |           ^

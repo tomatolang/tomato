@@ -1,0 +1,24 @@
+const GRID = [[1]]
+
+@main
+def main():
+    if 1 < 2:
+        inside = 5
+    print(inside)  # allow: unassigned
+    for key in {'a': 1}:
+        pass
+    print(key)
+    a = GRID
+    b = a[:]
+    b[0].append(2)
+    print(GRID, a, b)
+    c = a
+    length: fn() -> int = () -> len(a)
+    a.extend([[3]])
+    a += [[4]]
+    print(length(), len(a), len(c))
+    buf = bytearray(b'a')
+    alias = buf
+    size: fn() -> int = () -> len(buf)
+    buf += b'b'
+    print(size(), len(buf), len(alias))

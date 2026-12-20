@@ -92,6 +92,7 @@ math_builtins
 function_values
 lambdas
 closures
+capture_sharing
 async_function_values
 constants_computed
 sort_stable

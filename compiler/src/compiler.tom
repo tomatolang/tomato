@@ -16763,6 +16763,8 @@ def check_frozen_fields(mod: Mod):
                     message = f"field '{field.name}' of frozen class '{c.display}' must be const and have a sendable type"
                     if len(blocked_by) > 0:
                         message += f"\nthe subclass '{blocked_by[0]}' prevents a shared type in this field from being treated as sendable"
+                    elif field.is_const and is_list(field.ty):
+                        message += '\na const field still shares its mutable list with aliases; use a tuple of sendable values for fixed contents'
                     raise CompileError(message, c.line)
     mod.cur = saved
 

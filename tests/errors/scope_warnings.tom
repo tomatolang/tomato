@@ -1,0 +1,38 @@
+const LIMIT = 42
+
+@main
+def main():
+    LIMIT = 7
+    i = 42
+    keep: fn() -> int = () -> i
+    print([i for i in [1, 2] if i < 0])
+    print(i, keep())
+    offset = 1
+    add: fn(int) -> int = x -> x + offset
+    offset = 2
+    print(add(LIMIT), offset)
+    values = [5]
+    size: fn() -> int = () -> len(values)
+    values.append(6)
+    print(size())
+    print([j for j in [3, 4]])
+    print(j)
+    i = 10  # allow: capture-rebind
+    print([i for i in [1, 2]])
+    i = 9  # allow: capture-rebind
+    print(i)
+    pairs = [(1, 2)]
+    second = 10
+    print([first for first, second in pairs])
+    print(second)
+    branch = 10
+    if offset > 0:
+        print([branch for branch in [3, 4]])
+    print(branch)
+    untouched = 0
+    if offset > 0:
+        ignored: fn() -> int = () -> untouched
+        print(ignored())
+    else:
+        untouched = 3
+    print(untouched)

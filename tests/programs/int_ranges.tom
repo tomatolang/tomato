@@ -94,7 +94,7 @@ def with_try() -> int:
 
 def comprehension() -> int:
     i = EDGE
-    xs = [i * 2 for i in range(5)]
+    xs = [i * 2 for i in range(5)]  # allow: comp-overwrite
     return i + xs[4] + EDGE
 
 def evens(n: int) -> int:
