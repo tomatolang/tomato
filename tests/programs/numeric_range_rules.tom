@@ -1,0 +1,30 @@
+# D77a/b supersede the binary64 range rules for integer division.
+def unassigned_scalars(assign: bool):
+    if assign:
+        n = 5
+        f = 2.5
+        b = True
+    print(n, f, b)  # allow: unassigned
+
+@main
+def main():
+    print(b'A'[0])
+    unassigned_scalars(False)
+    unassigned_scalars(True)
+    try:
+        print(1.0e308 * 1.0e308)
+    catch OverflowError as e:
+        print('unexpected floating-point overflow', e.id)
+    print(10 ** 400 / 1)
+    print(1 / 10 ** 400)
+    if False:
+        print(10 ** 400 / 1)
+    print('past the dead branch')
+
+    # D05t: the literal and result use n's type unless an operand is widened.
+    n: int[length=32] = 5
+    try:
+        print(n * 1000000000)
+    catch OverflowError as e:
+        print(e.id)
+    print(int(n) * 1000000000)

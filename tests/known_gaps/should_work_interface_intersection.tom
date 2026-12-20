@@ -1,11 +1,12 @@
-# D23h: `A & B` is a type for a value that is every member (at least one an interface). Today it is refused (E313).
+# D23h: `Named & Measured` is a type for a value that is every member (at least one an interface). Today it is refused (E313).
+# The user interface is Measured so this gap stays distinct from the built-in Sized.
 interface Named:
     def name(self) -> str
 
-interface Sized:
+interface Measured:
     def size(self) -> int
 
-class Box implements Named, Sized:
+class Box implements Named, Measured:
     n: int
 
     @init
@@ -18,7 +19,7 @@ class Box implements Named, Sized:
     def size(self) -> int:
         return self.n
 
-def show(x: Named & Sized):
+def show(x: Named & Measured):
     print(x.name(), x.size())
 
 @main

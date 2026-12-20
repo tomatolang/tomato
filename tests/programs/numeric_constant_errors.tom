@@ -1,0 +1,16 @@
+from rational import rational
+
+@main
+def main():
+    if False:
+        print(uint[length=8](300))
+        print(rational(1, 0))
+    print('past the dead branch')
+    try:
+        print(uint[length=8](300))
+    catch OverflowError as e:
+        print(e.id)
+    try:
+        print(rational(1, 0))
+    catch ZeroDivisionError as e:
+        print(e.id)

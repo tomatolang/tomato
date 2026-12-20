@@ -19,7 +19,7 @@ This numbered list records open and historical questions. Question numbers stay 
 10. Processing phase: when are interface requirements checked relative to other declarations?
 11. ~~Inherited conformance~~ settled by D12bf (yes).
 12. ~~Member compatibility~~ settled by D12bg (exact types, names need not match).
-13. ~~Interface-to-class conversion~~ settled by D12bh (an explicit conversion that can fail). Open: the conversion's spelling beyond calling the class name, and the failure's form.
+13. ~~Interface-to-class conversion~~ settled by D12bh (an explicit conversion that can fail). Open: the conversion's spelling beyond calling the class name, and the failure's form. Deferred for 1.x (Davis, 2026-12-19): a class call constructs.
 14. Generic or container interface types (for example a list of an interface).
 15. Other interface member kinds (fields, class functions, operators).
 

@@ -348,6 +348,8 @@ Source: Davis's Dashboard message:
 - This catches constant mistakes early, at the cost of requiring valid constant calculations in dead code. It does not require proving arbitrary facts about runtime inputs.
 - This settles the constant-failure timing left open in earlier numeric decisions. Runtime-dependent failures still report errors; representation/handling, exact constant-expression rules/resource limits, and additional analysis of runtime-derived facts remain open.
 
+- **1.x timing (Davis, 2026-12-19):** Explicit fixed-width conversions with constant operands keep their runtime range checks. `uint[length=8](300)` compiles and raises E09 when executed. Revisit the compile-time conversion rule in a later major version.
+
 ### D05y — Fractional division for integer operands: accepted syntax and direction
 
 - Evidence: asked whether `/` between integers should mean fractional division or an integer quotient, Davis selected **“Fractional division”**.
@@ -474,6 +476,8 @@ Source: Davis's Dashboard message:
 - Reject such construction during compilation, including unreachable ordinary code, when the denominator is evaluable from integer literals, named compile-time integer constants, and built-in integer arithmetic/conversions. Both zero and nonzero numerators are covered.
 - Do not require proving arbitrary facts about runtime inputs. Chosen over reporting the error only if executed to catch constant mistakes early, at the cost of requiring valid constant constructions in unused branches.
 - D05aq settles two-integer construction spelling/order. Remaining construction details, error representation/handling, detailed constant-evaluation rules/resource limits, and remaining rational arithmetic operators beyond exact + in D05at remain open.
+
+- **1.x timing (Davis, 2026-12-19):** The library constructor keeps its runtime zero-denominator check, including for constant operands. `rational(1, 0)` compiles and raises E40 when executed. Revisit compile-time rejection in a later major version.
 
 ### D05aq — Rational type-call construction: accepted spelling and order
 
@@ -810,12 +814,16 @@ Source: Davis's Dashboard message:
 - Chosen over no conversion, which has no failing conversion but leaves subclass-only members unreachable from parent-typed values.
 - The failure error's form, conversions to interface types, and conversions between unrelated classes remain open.
 
+- **1.x (Davis, 2026-12-19):** A class call constructs. `Circle(s)` stays a compile error when no constructor accepts the value. `if s is Circle:` narrows the local. Revisit the checked conversion in a later major version.
+
 ### D12ba — the compiler rejects a class whose call is ambiguous: accepted
 
 - Evidence: Davis selected **“The compiler rejects the ambiguous class”** when asked which `Circle(x)` means when it could be creation or conversion.
 - A class whose `@init` takes a single parameter that accepts a value of its parent type, or of its own type, is a compile error. A call `Circle(x)` therefore never means both. Copying an instance needs a differently named method.
 - Chosen over letting creation win when `@init` accepts the argument, which allows copy-style `@init` but lets an `@init` parameter change silently change what existing calls mean.
 - The exact set of rejected parameter types (for example, types between the class and its ancestors, or interface types) and error wording remain open.
+
+- **1.x (Davis, 2026-12-19):** Not enforced. An `@init` that accepts a parent value still runs, so a constructor that copies the name of `Shape('round')` prints `5`. Revisit with the checked conversion in a later major version.
 
 ### D12bb — an instance can be used where an interface it implements is expected: accepted
 
@@ -1061,6 +1069,7 @@ Source: Davis's Dashboard message:
 - Evidence: asked whether a value of an interface type can be converted back to a specific class, Davis chose **“Yes, with an explicit conversion that can fail”**. His answer reached me late.
 - Same style as D12az. The prototype already did this by the object's real class (P15).
 - Open: the failure's form, the spelling beyond calling the class name, and error wording.
+- **1.x (Davis, 2026-12-19):** Deferred with D12az. `Tag(n)` stays a compile error when `@init` expects text. `if n is Tag:` narrows the local.
 
 ### D29c — weak references exist and debug mode reports leaks: accepted
 
@@ -1614,7 +1623,7 @@ The earlier public decision page, its password-protected chat and the chat bridg
 - Operations: `len`, `a[i]` and `a[i] = bit` (negative indexes count from the end; out of range is a `RuntimeError`), slices with the list rules (`a[1:3]`, `a[::-1]`), `for bit in a`, `bit in a`, `==`, `& | ^` (equal lengths) and `~`, `shift_left(n)`, `shift_right(n)`, `append`, `extend`, `count`, `any`, `all`, `find(bit, start)`, `copy`, `freeze`, `to_list`, `to_ints`, `to_hex`, `to_int`, and `str(a)` is the bits (`'1011'`).
 - `frozenbitarray` is a separate type with the reading operations, plus `hash()`, `key()` (the bits as text, usable as a dict key) and `thaw()`; it has no `a[i] = bit`, `append` or `extend`. The two types do not mix in operators (a compile error); `frozenbitarray(a)`, `a.freeze()` and `f.thaw()` convert. Since D78a it can be a dict key and a set member (its `hash()` is marked `@hash`); `key()` still gives the bits as text.
 - Language changes this needed: new operator markers `@bitand`, `@bitor`, `@bitxor` (for `& | ^` on a class), `@invert` and a new unary `~` (only for classes with `@invert`; `~` on a number was an error here and was added later by D67a), `@set` (for `obj[i] = value`), `@static` (a method called on the class, `bitarray.from_hex('A2')`; it runs on a throwaway object made by the class's `@init` called with no arguments, so the class needs an `@init` that works with no arguments) and `@bitarray` (a method with no arguments returning a bitarray: objects of that class are accepted wherever a bitarray is expected).
-- Not built: bit order choice (always big-endian within a byte), hashing for sets of a frozenbitarray, a binary file mode, a `bytes` type.
+- Not built in D64a: bit order choice (always big-endian within a byte), hashing for sets of a frozenbitarray, a binary file mode, a `bytes` type. D17e and D128a supersede this decision’s exclusion of `bytes` and `bytearray`.
 - Later the file moved from `std/bitarray.tom` into the built-ins folder, `std/builtin/bitarray.tom` (see D24a); it is still the module `bitarray`, loaded only when used, and every way of naming it works as before.
 ### D68a — `std/time.tom`: wall clock, monotonic clock, UTC calendar maths and formatting: accepted (the task asked for a `time` module "modelled on Python's `time`"; the choices below are the agent's, built on a draft a review of the code-cleanup task wrote unasked)
 
@@ -1707,7 +1716,7 @@ The earlier public decision page, its password-protected chat and the chat bridg
 
 - Evidence: Davis approved `docs/bigfloat-design.md` with all of its recommended answers: converting a huge `int` to `float` must not overflow, and **float exponents are arbitrary size**.
 - Decided: (1) `float` itself becomes arbitrary-size, with a 53-bit mantissa and a big-int exponent, stored as a plain double whenever it fits (no new `bigfloat` type); (2) tiny numbers get unlimited exponents too (`1e-300 * 1e-300` is `1e-600`); (3) the mantissa stays 53 bits, so `float(10**400 + 1)` still rounds; (4) **`float[length=64]` is the name of the plain IEEE binary64 double, with an overflow error as today** (matching `int[length=N]`; there is no `float[length=32]` yet); (5) no optional-returning conversion: an `OverflowError` is enough; (6) `int` and `float` compare exactly (`2**53 + 1 == float(2**53)` becomes `False`); (7) a float with an exponent above 4096 bits prints as `0x1.8p+E`, below that in decimal; (8) the rounding fixes of stage 0 first.
-- This replaces the part of D05aj that said a `float` has fixed range (the precision stays fixed), and the part of D05z and D05af that made `int / int` report an error when the result is too large for a binary64.
+- This replaces the part of D05aj that said a `float` has fixed range (the precision stays fixed), and the part of D05z and D05af that made `int / int` report an error when the result is too large for a binary64. It also supersedes D05ag (compile-time rejection on overflow) and D05ah (rounding tiny nonzero quotients to zero).
 - **Built in stage 1:** only the name. `float[length=64]` is accepted wherever `float` is (annotations, parameters, results, fields, containers, generics, tuples, unions, `float[length=64](x)` as a conversion) and means exactly today's plain double: the two are the same type, so a `list[float[length=64]]` is a `list[float]` and the compiled code is unchanged. Any other length, such as `float[length=32]`, is a compile error ("float[length=N] exists only with N = 64"). When `float` itself becomes arbitrary-size (stage 3 of the plan), `float[length=64]` stays the fixed-size double and a conversion from `float` to it will raise `OverflowError` when the value does not fit.
 - The arbitrary-size runtime (stage 2), the compiler (stage 3), the library and formats (stage 4) and the fast loops (stage 5) are built, see D77b, D77d and D77e.
 

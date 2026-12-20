@@ -192,6 +192,19 @@ start of a file says `unexpected byte order mark (U+FEFF), an invisible characte
 
 Only a type the compiler has no reason for at all still gets `this variable cannot be given a type automatically`.
 
+## Calls and entry types that 1.x does not build yet
+
+These decided forms still fail to compile. For `Circle(s)` and `Tag(n)`, Davis kept construction through 1.x (2026-12-19). The right-hand column is the program that works on the current compiler.
+
+| Written | Message | In 1.x |
+| --- | --- | --- |
+| `c = Circle(s)` with `s: Shape`, when `Circle`'s `@init` takes a name and a radius | `'Circle' takes 2 arguments, but 1 given` (E128) | `if s is Circle:` narrows that local to `Circle`, so `s.r` works in the branch. Checked: a `Circle` stored as a `Shape` prints `3` |
+| `t = Tag(n)` with `n: Named`, when `Tag`'s `@init` takes `str` | `argument 1 of Tag has type Named, but str is expected` (E324) | `if n is Tag:` narrows that local to `Tag`, so `n.t` works in the branch. Checked: it prints `x` |
+| `def show(x: Named & Measured)` | `this parameter type is not supported` (E313), with the help that a parameter can be an int, bool, str, float, list, set, dict or class | take the two interfaces as separate parameters and pass the same object to both: `def show(named: Named, measured: Measured)` then `show(b, b)`. Checked: that prints `box 3`. The built-in `Iterable[T] & Sized` is the intersection that already works |
+| `def main(x: int \| str = 'none')` | `the input 'x' of the entry 'main' cannot have the type int \| str` (E157), and the help says to take the text and read what you need from it inside the function | the entry takes `str` (`word: str = 'none'`) and calls a helper `parse(word: str) -> int \| str` that returns `int(word)` and catches `ValueError` by returning `word`. Checked: no argument is the text `none`, `42` is an int and `hello` stays text |
+
+A class call constructs. A `Circle` whose `@init` already takes a `Shape` compiles and runs that constructor: one that copies the parent's name prints `5` for `Shape('round')`. That is the 1.x rule. Checked conversion, and rejecting an `@init` that accepts the parent, wait for a later major version.
+
 ## Operator methods, checked where they are written
 
 A method marked `@add`, `@neg`, `@hash`, `@lt` and the other operator and protocol markers must have the shape its use needs, and the
@@ -268,7 +281,7 @@ The language raises these classes, all of them a `RuntimeError` (so `catch Runti
 | `KeyError` | a dict key or set element that is not there (`the key 'zz' is not there` for a text or int key of a dict) |
 | `ValueError` | `int("abc")`, `float("x")`, `chr`/`ord` with a bad argument, a step of 0, a negative shift count, a math domain error such as `sqrt(-1)` |
 | `ZeroDivisionError` | `/`, `//` or `%` by zero |
-| `OverflowError` | integer overflow, a number that does not fit its type, a float result that is infinite |
+| `OverflowError` | fixed-width integer overflow (E03), an out-of-range fixed-width conversion (E09), a float outside the range of an API requiring a C `double`, or a float operation that exceeds a resource limit (E528 or E529) |
 | `IOError`, `EOFError`, `CancelledError` | files, the end of input, a cancelled task |
 | `TimeoutError`, `ConnectionError` | a wait that ran out of time, a connection that failed; both are `IOError`s, and the libraries' own timeouts and connection failures are their subclasses (below, D114a) |
 | `AssertionError` | a failed `assert` statement or `testing` assertion; **not** a `RuntimeError`, a direct subclass of `Error` (E519), so `catch RuntimeError` does not catch it |
@@ -277,6 +290,10 @@ The language raises these classes, all of them a `RuntimeError` (so `catch Runti
 | `Interrupted` (`sys`, raised by `signal`, new, unstable U7) | a signal that `signal.watch()` recorded (INT, TERM, HUP by default) was taken at a place that looks (`signal.check()`, `sys.run`, `sys.run_async`, `Process.wait()`): E661, a direct subclass of `Error` (not a `RuntimeError`, so `catch RuntimeError` and `catch IOError` do not hide it), with the fields `number` and `name`. When nothing catches it the program ends without a message and with status 128 plus the signal number (130 for Ctrl-C). A name that is not a signal this module knows, or `KILL` to watch, is a `ValueError` (E662); `signal.send` to a process that is not there is an `IOError` (E515), to one that is not yours a `PermissionError` (E507) (D139a) |
 | the new `os`, `hashlib` and `requests` functions (new, unstable U7) | `os.copy`, `copytree`, `chmod`, `utime`, `symlink`, `readlink`, `realpath`, `mkdtemp`, `mkstemp`, `rmtree`, `exchange` raise the file classes above (`FileNotFoundError` E505, `FileExistsError` E506, `PermissionError` E507, `IsADirectoryError` E508, `NotADirectoryError` E509, `IOError` E515) with `could not WHAT: REASON`; a `/` in the prefix or suffix of `mkdtemp` or `mkstemp` is a `ValueError` (E659); `os.cache_dir` without `HOME` is an `IOError` (E660); `hashlib.sha256_file` raises the file classes; `requests.download` raises the errors of `requests` (`InvalidURL` E361 for an address or a redirect that is not https while `https_only` is on, `HTTPError` E358, `TimeoutError` E360, `ConnectionError` E364), a `RequestError` (E363) for a body larger than `max_bytes`, an `IOError` (E515) for a file that cannot be written, and a `ValueError` (E663) for a negative `max_bytes`. In the browser playground these raise `RuntimeError` (E514, `... is not available in the browser playground`) where they need the system (D139a) |
 | `GzipError`, `TarError` (`gzip`, `tarfile`, new, unstable U7) | `gzip.GzipError` (a `ValueError`) is bad gzip data: E664 it does not start like gzip, E665 damaged, E666 cut short, E667 the checksum or size does not match, E668 longer than `max_size`, E669 something after its end, E670 could not be read; a `gzip` level outside 1 to 9 (E671) or a `max_size` under 1 (E672) is a plain `ValueError`. `tarfile.TarError` (a `ValueError`): E673 the archive is damaged or is not a tar archive (a header that does not match its checksum, a cut header), E674 an entry that is not extracted (a hard link, a device, a pipe, a sparse file, any other kind), E675 an entry that would leave the folder (an absolute name, a `..` part, a link that points out, a write through a link, a folder or file in the way), E676 more than `max_size` bytes of files, E677 something in a folder that cannot be archived (a pipe, a socket, a file of 8 GiB or more); a negative `strip` is a `ValueError` (E678). A damaged `.tar.gz` raises the `GzipError` of its kind, a file that cannot be read the file classes (D140a) |
+
+For example, with `n: int[length=32] = 5`, `n * 1000000000` raises E03. The literal fits in 32 bits and the product exceeds that width. Convert an operand to the growing type before multiplying: `int(n) * 1000000000` gives `5000000000`. Ordinary finite `float` arithmetic has an arbitrary-size exponent.
+
+In 1.x, explicit `uint[length=8](300)` raises `OverflowError` (E09) and `rational(1, 0)` raises `ZeroDivisionError` (E40) when the call runs, including with constant arguments. An unreachable call raises neither error.
 
 An `IOError` from a file says what failed: `could not open 'PATH': REASON` (E25), `could not read ...` (E381) and
 `could not write ...` (E382). `f.write(text)` and `f.close()` on a file from `open(path, 'w')` raise E382 when the data cannot be
