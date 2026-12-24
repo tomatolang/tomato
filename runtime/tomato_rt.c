@@ -15299,6 +15299,52 @@ static BigFloat bf_open(int64_t w) {
 }
 
 static int64_t bi(int64_t v) { return int_mk_small(v); }
+
+/* Statistics on a list of plain floats. Each word is a signed significand times
+ * a power of two. Subnormals have no implicit leading bit and use the same
+ * scale as the smallest normal exponent. */
+static uint64_t bf_significand(uint64_t word, int exponent) {
+    return (word & UINT64_C(0x000fffffffffffff)) | ((uint64_t)(exponent != 0) << 52);
+}
+
+int64_t tomato_statistics_exact_inline(const List *xs, List *values) {
+    const int64_t *words = (const int64_t *)xs->data;
+    int common_shift = 0;
+    for (int64_t i = 0; i < xs->len; i++) {
+        uint64_t word = (uint64_t)words[i];
+        int exponent = (word >> 52) & 0x7ff;
+        /* Boxes and nonfinite words use the general path. Leave values empty. */
+        if (exponent == 0x7ff) return -1;
+        int scale = (exponent ? exponent : 1) - 1075;
+        if (scale >= -common_shift) continue;
+        uint64_t significand = bf_significand(word, exponent);
+        if (significand == 0) continue;
+        int needed = -scale - __builtin_ctzll(significand);
+        if (needed > common_shift) common_shift = needed;
+    }
+
+    int64_t *numerators = (int64_t *)tomato_list_reserve(values, xs->len, sizeof(*numerators));
+    values->len = 0;
+    for (int64_t i = 0; i < xs->len; i++) {
+        uint64_t word = (uint64_t)words[i];
+        int exponent = (word >> 52) & 0x7ff;
+        uint64_t significand = bf_significand(word, exponent);
+        int64_t numerator = bi(0);
+        if (significand != 0) {
+            int shift = common_shift + (exponent ? exponent : 1) - 1075;
+            /* The first pass guarantees that a right shift discards only zeros. */
+            if (shift < 0) significand >>= -shift;
+            int64_t signed_significand = words[i] < 0 ? -(int64_t)significand : (int64_t)significand;
+            numerator = bi(signed_significand);
+            if (shift > 0) numerator = tomato_int_shl(numerator, bi(shift));
+        }
+        numerators[i] = numerator;
+        /* Cleanup after a failed bigint allocation sees only initialized items. */
+        values->len = i + 1;
+    }
+    return common_shift;
+}
+
 /* int helpers that give up their operands (words of small numbers own nothing) */
 static int64_t bi_add(int64_t x, int64_t y) { return tomato_int_add_c(x, y, 3); }
 static int64_t bi_sub(int64_t x, int64_t y) { return tomato_int_sub_c(x, y, 3); }

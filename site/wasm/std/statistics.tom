@@ -28,7 +28,14 @@ class _Exact:
     values: list[int] = []
     shift: int = 0
 
+!tomato_statistics_exact_inline(xs: list[float], values: list[int]) -> int
+
 def _exact(xs: list[float]) -> _Exact:
+    result = _Exact()
+    result.shift = !tomato_statistics_exact_inline(xs, result.values)
+    if result.shift >= 0:
+        return result
+
     mantissas: list[int] = []
     shifts: list[int] = []
     biggest = 0
@@ -42,7 +49,6 @@ def _exact(xs: list[float]) -> _Exact:
         shifts.append(k)
         if k > biggest:
             biggest = k
-    result = _Exact()
     for i, m in enumerate(mantissas):
         result.values.append(m << (biggest - shifts[i]))
     result.shift = biggest
