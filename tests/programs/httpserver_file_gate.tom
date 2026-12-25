@@ -1,0 +1,96 @@
+# While the disk is slow (tests/file_read_gate.c holds each read), std/httpserver answers other requests, serves other files, SQLite
+# queries run, and a task that waits for a file can be cancelled.
+import httpserver
+import os                                                    # allow: unstable
+import socket
+import sqlite3
+from httpserver import Request, Response
+
+!file_gate_arm(reads: int)
+!file_gate_waiting() -> int
+!file_gate_release()
+
+@frozen                                                      # allow: unstable
+class Files:
+    const root: str
+
+    @init
+    def make(self, root: str):
+        self.root = root
+
+    async def handle(self, req: Request) -> Response:
+        if req.path == '/hello':
+            return httpserver.text('hello')
+        return await httpserver.file(self.root, req.path[1:])
+
+async def get(port: int, path: str) -> bytes:
+    c = await socket.connect('127.0.0.1', port)
+    await c.send_text(f'GET {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n')
+    parts: list[bytes] = []
+    while True:
+        got = await c.recv(1048576)
+        if len(got) == 0:
+            break
+        parts.append(got)
+    c.close()
+    reply = b''.join(parts)
+    return reply[reply.find(b'\r\n\r\n') + 4:]
+
+async def held(n: int):
+    for i in range(2000):
+        if !file_gate_waiting() == n:
+            return
+        await sleep(0.002)
+    raise RuntimeError(f'{!file_gate_waiting()} reads are held, not {n}')
+
+@main
+async def main():
+    root = os.mkdtemp()                                      # allow: unstable
+    db = await sqlite3.connect(':memory:')                   # allow: unstable
+    try:
+        big = b'0123456789' * 100000
+        os.write_bytes(root + '/big.bin', big)               # allow: unstable
+        os.write_text(root + '/small.txt', 'small')          # allow: unstable
+        server = await httpserver.listen('127.0.0.1', 0, log_errors=False)
+        serving = start httpserver.serve(server, Files(root))        # allow: unstable
+        p = server.port
+
+        !file_gate_arm(1)
+        slow = start get(p, '/small.txt')                    # allow: unstable
+        await held(1)
+        print('while a read is held:', (await get(p, '/hello')).decode(), (await get(p, '/small.txt')).decode(), await get(p, '/big.bin') == big)
+        print('still held:', !file_gate_waiting() == 1)
+        !file_gate_release()
+        print('then it is served:', (await slow).decode())
+
+        # the first piece of a large file is held, then every worker for files
+        !file_gate_arm(4)
+        waiting: list[task[bytes]] = []
+        for i in range(6):
+            waiting.append(start get(p, '/big.bin'))         # allow: unstable
+        await held(4)
+        rows = (await db.query('SELECT 6 * 7')).rows
+        print('SQLite with every file worker held:', rows[0][0].as_int(), (await get(p, '/hello')).decode())
+        !file_gate_release()
+        right = True
+        for w in waiting:
+            right = await w == big and right
+        print('all served:', right)
+
+        !file_gate_arm(1)
+        reading = start httpserver.file(root, 'small.txt')   # allow: unstable
+        await held(1)
+        reading.cancel()
+        try:
+            await reading
+            print('not cancelled')
+        catch CancelledError:
+            print('cancelled while the read is held:', !file_gate_waiting() == 1)
+        !file_gate_release()
+        print('and the next read works:', (await httpserver.file(root, 'small.txt')).body.decode())
+        server.stop()
+        await serving
+    finally:
+        !file_gate_release()
+        db.close()
+        os.rmtree(root)                                      # allow: unstable

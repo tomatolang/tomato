@@ -308,6 +308,8 @@ httpserver_basic
 httpserver_hostile
 httpserver_stop
 httpserver_files
+httpserver_large_files
+httpserver_file_timeout
 httpserver_stream
 python_call_forms
 dict_comprehensions

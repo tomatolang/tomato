@@ -219,6 +219,7 @@ export def build(fast: bool) -> Plan:
     p.reg('t', 'rest', ['t_sqlite3'])
     if sysname == 'Linux':
         p.reg('t', 'rest', ['t_sqlite3_detach'])
+        p.reg('t', 'rest', ['t_file_read_gate'])
     p.reg('t', 'rest', ['t_sha256_file_speed'])
     p.section('== requests (tests/http_server.c is a local server: no internet needed) ==')
     for part in ['1', '2', '3', '4']:

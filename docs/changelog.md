@@ -64,7 +64,8 @@ From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays 
   '/flights/{id}')`, answer with `text`, `json`, `html`, `redirect`, `file` or `raise HTTPError(404)`, and serve it with
   `server = await httpserver.listen('127.0.0.1', 8080)` then `await httpserver.serve(server, app)`. Mark the class
   `@frozen` and each connection can run on any worker (`TOMATO_THREADS`). `stream(req, ...)` sends a body piece by piece,
-  and Server-Sent Events. Keep-alive, chunked bodies, strict framing against request smuggling, limits on every size and
+  and Server-Sent Events. `file` reads on the blocking-call pool, so other tasks keep running, and sends a file larger than
+  256 KiB in pieces (its response's `body` is empty), so memory use does not grow with the file. Keep-alive, chunked bodies, strict framing against request smuggling, limits on every size and
   time with generous defaults, and a graceful stop on Ctrl-C or TERM. For TLS, put it behind a reverse proxy. Native only.
 
 ### Breaking changes

@@ -9384,6 +9384,7 @@ class Gen:
         if module != 'builtin' and module in self.mod.std_used:
             trusted = ((module == 'socket' and name.startswith('tomato_sock_')) or
                        (module == 'sqlite3' and name.startswith('tomato_sql_')) or
+                       (module == 'httpserver' and name.startswith('tomato_served_')) or
                        (module == 'utf8' and name in ['tomato_str_byte', 'tomato_str_nbytes']) or
                        (module == 'math' and name == 'tomato_bf_math1') or
                        (module == 'time' and name == 'tomato_time') or
@@ -16196,12 +16197,13 @@ def qualify_worker_starts(mod: Mod):
     runtime += ' sock_err_kind sock_err_text sock_open sock_connected sock_bind sock_udp_bind sock_accept sock_peer_host sock_peer_port sock_port'
     runtime += ' sock_send sock_text_size sock_send_text sock_recv sock_close sock_udp_send sock_udp_recv sock_udp_host sock_udp_port'
     runtime += ' sql_statement sql_submit sql_release sql_code sql_preparing sql_error sql_result sql_cleanup sql_transaction'
+    runtime += ' served_open served_read served_submit served_release served_state served_size served_modified served_error served_data served_file served_close'
     runtime += ' bytes_search bytes_decode_problem bytes_decode bytes_slice3 str_lower str_replace'
     runtime += ' box_str list_remove_at list_extend list_reverse bytes_into_list bytes_list_problem bytes_of_list range_cut range_late int_pow'
     runtime += ' bf_math1 bf_neg bf_str bf_text bf_to_int str_byte str_chr str_contains str_nbytes str_startswith'
     # Audited for the HTTP server (docs/http-server-design.md, section 6): each reads only its operands and writes only new objects
     # (the long-text index cache they may use belongs to the running island); time and clock read the system clocks.
-    runtime += ' str_slice3 str_ord str_split str_split_next str_join str_isdigit str_find str_endswith str_search str_encode str_repeat'
+    runtime += ' str_slice3 str_ord str_split str_split_next str_join str_isdigit str_find str_rfind str_endswith str_search str_encode str_repeat'
     runtime += ' int_str text_int dict_new dict_find dict_insert dict_keys list_slice bytes_join bytes_contains json_quote json_scan bf_is_boxed time clock key_message list_sorted'
     allowed: dict[str, bool] = {'@tomato.sched.step': True, '@tomato.task.raise': True, '@tomato_vtables': True}
     for fn in runtime.split(' '):

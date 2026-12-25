@@ -1,0 +1,18 @@
+big.bin: 200 OK, 1000003 bytes, right: True
+one-piece.bin: 200 OK, 262144 bytes, right: True
+one-more.bin: 200 OK, 262145 bytes, right: True
+empty.bin: 200 OK, 0 bytes, right: True
+exact: 200 OK, 1000003 bytes, right: True
+HEAD: 200 OK, Content-Length 1000003
+same date: 304 Not Modified, Content-Length []
+status 204: 204 No Content, Content-Length []
+status 404: 404 Not Found, X-Kind page, right: True
+another body: 200 OK, another body
+body set to b'': 200 OK, still the file: True
+removed: 404 Not Found, 404 Not Found
+over max_bytes: 500 Internal Server Error, 500 Internal Server Error
+pipelined: 200 OK, right: True, close: []
+pipelined: 200 OK, right: True, close: [close]
+then closed: True
+shorter: True True True
+after a client left: 200 OK 262144

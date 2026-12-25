@@ -1,0 +1,69 @@
+# write_timeout is one budget for a whole response of httpserver.file, however many pieces the file is sent in; for a stream it is
+# for each write. One client reads both at the same steady pace: every write ends well within the limit, all of them together do not.
+import httpserver
+import os                                                    # allow: unstable
+import socket
+import time
+from httpserver import Request, Response
+
+const _size = 41943040                                       # 160 pieces, and more than the sockets hold
+const _limit = 2.0                                           # write_timeout, in seconds
+const _pace = 8388608.0                                      # bytes a second, so the whole takes 5 seconds
+
+@frozen                                                      # allow: unstable
+class Files:
+    const root: str
+
+    @init
+    def make(self, root: str):
+        self.root = root
+
+    async def handle(self, req: Request) -> Response:
+        if req.path == '/stream':
+            out = await httpserver.stream(req, 'application/octet-stream')
+            piece = b'x' * 262144
+            for i in range(160):
+                await out.write(piece)
+            return out.done()
+        return await httpserver.file(self.root, 'big.bin')
+
+# How many bytes came, reading at most `pace` bytes a second (0: as fast as they come), and how long it took.
+async def fetch(port: int, path: str, pace: float) -> tuple[int, float]:
+    c = await socket.connect('127.0.0.1', port)
+    await c.send_text(f'GET {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n')
+    began = time.monotonic()
+    total = 0
+    try:
+        while True:
+            got = await c.recv(262144)
+            if len(got) == 0:
+                break
+            total += len(got)
+            if pace > 0.0:
+                ahead = float(total) / pace - (time.monotonic() - began)
+                if ahead > 0.0:
+                    await sleep(ahead)
+    catch socket.SocketError:
+        pass                                                 # the server closed with bytes unsent
+    c.close()
+    return (total, time.monotonic() - began)
+
+@main
+async def main():
+    root = os.mkdtemp()                                      # allow: unstable
+    try:
+        os.write_bytes(root + '/big.bin', b'x' * _size)      # allow: unstable
+        server = await httpserver.listen('127.0.0.1', 0, write_timeout=_limit, idle_timeout=_limit, log_errors=False)
+        serving = start httpserver.serve(server, Files(root))        # allow: unstable
+        fast = await fetch(server.port, '/file', 0.0)
+        print('file, read at once: whole:', fast[0] > _size)
+        slow_file = start fetch(server.port, '/file', _pace)         # allow: unstable
+        slow_stream = start fetch(server.port, '/stream', _pace)     # allow: unstable
+        file_got = await slow_file
+        stream_got = await slow_stream
+        print('file, read slowly: cut off:', file_got[0] < _size)
+        print('stream, read slowly: whole:', stream_got[0] > _size, 'and longer than the limit:', stream_got[1] > 2.0 * _limit)
+        server.stop()
+        await serving
+    finally:
+        os.rmtree(root)                                      # allow: unstable

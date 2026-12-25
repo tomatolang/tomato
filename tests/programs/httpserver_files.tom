@@ -1,8 +1,10 @@
 # std/httpserver serves static files: content types, Last-Modified and 304, and no way out of the folder (dot segments, encoded
-# dots, dot files, symbolic links, backslashes, folders) and no listings.
+# dots, dot files, symbolic links, backslashes, folders) and no listings; a named pipe is not a file and is not opened (that would
+# wait for a writer). The root itself may be a symbolic link.
 import httpserver
 import os                                                    # allow: unstable
 import socket
+import sys
 from httpserver import Request, Response
 
 @frozen                                                      # allow: unstable
@@ -16,6 +18,10 @@ class Files:
     async def handle(self, req: Request) -> Response:
         if req.match('GET', '/static/{rest...}') is not None:
             return await httpserver.file(self.root + '/public', req.param('rest'), max_bytes=1000)
+        if req.match('GET', '/linked/{rest...}') is not None:
+            return await httpserver.file(self.root + '/public/up/public/', req.param('rest'))
+        if req.match('GET', '/noroot/{rest...}') is not None:
+            return await httpserver.file(self.root + '/nowhere', req.param('rest'))
         raise httpserver.HTTPError(404)
 
 async def get(port: int, path: str, extra: str = '') -> str:
@@ -58,6 +64,7 @@ async def main():
         os.write_text(root + '/secret.txt', 'outside')                       # allow: unstable
         os.symlink(root + '/secret.txt', root + '/public/link.txt')          # allow: unstable
         os.symlink(root, root + '/public/up')                                # allow: unstable
+        assert sys.run(['mkfifo', root + '/public/pipe']).status == 0
 
         server = await httpserver.listen('127.0.0.1', 0, log_errors=False)
         serving = start httpserver.serve(server, Files(root))                 # allow: unstable
@@ -66,8 +73,9 @@ async def main():
                      '/static/css', '/static/css/', '/static/../secret.txt', '/static/%2e%2e/secret.txt',
                      '/static/css/../../secret.txt', '/static/.env', '/static/link.txt', '/static/up/secret.txt',
                      '/static/css%2F..%2F..%2Fsecret.txt', '/static/css%5C..%5Csecret.txt', '/static/big.txt',
-                     '/secret.txt']:
+                     '/secret.txt', '/static/pipe', '/static/index.html/x', '/linked/css/site.css', '/linked/link.txt', '/noroot/a.txt']:
             print(f'{path}: {show(await get(p, path))}')
+        print('a name of 300 characters:', show(await get(p, '/static/' + 'n' * 300)))
         first = await get(p, '/static/index.html')
         stamp = header(first, 'Last-Modified')
         print('Last-Modified ends in GMT:', stamp.endswith(' GMT'))

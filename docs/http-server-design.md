@@ -149,10 +149,16 @@ where being lenient makes request smuggling or ambiguity possible.
   5.2.4: a `..` can never climb above `/`). An encoded slash (`%2F`) stays `%2F` in `path`, so it cannot form a new segment.
   A NUL anywhere, or invalid percent-escapes, is 400.
 - **Static files** (`httpserver.file(root, relpath)`): `relpath` is split on `/`; an empty, `.`, `..` or dot-file segment, a backslash or a
-  NUL is 404; every component below `root` is checked with `ospath.islink` and a link is 404; a directory is 404 (no listings,
+  NUL is 404; a symbolic link anywhere below `root` is 404 (each folder is opened without following one, so a file that is swapped for
+  a link during the check is refused too); a directory, a named pipe or a device is 404 (no listings,
   no `index.html` by default; a program does that itself). The content type comes from a small built-in table of extensions
   (`.html .css .js .json .txt .svg .png .jpg .gif .webp .ico .wasm .pdf`, otherwise `application/octet-stream`). It sends
-  `Last-Modified` and answers `If-Modified-Since` with 304. A file larger than `max_file_bytes` is 500 with an explicit error id.
+  `Last-Modified` and answers `If-Modified-Since` with 304. A file larger than `max_bytes` is 500 with an explicit error id.
+  All of it runs on the blocking-call pool, on four workers of its own, so a slow disk holds up no other task and slow SQLite queries
+  hold up no file. A file of at most 256 KiB is the response's `body`. For a larger one `body` is empty and the connection opens the
+  file again when it sends: the head with `Content-Length`, then a piece of 256 KiB at a time, so memory use does not grow with the
+  file. Bytes a handler puts in `body` are sent instead. The pieces share one `write_timeout`. A file removed by then is 404; one that becomes shorter while it is sent
+  ends the connection, since the promised length cannot be kept.
 
 ---
 
@@ -171,8 +177,8 @@ enough that one client cannot hold the server.
 | `header_timeout` (from the first byte of a request to the end of its headers) | 30 s | 408, then close: the defence against slow-header (slowloris) clients, since it is a total, not a per-read, time |
 | `body_timeout` (to read the whole body) | 60 s | 408, then close |
 | `idle_timeout` (keep-alive wait for the next request) | 75 s | close, with no response |
-| `write_timeout` (to send one response) | 60 s | close |
-| `max_file_bytes` (`httpserver.file`) | 64 MiB | 500, E-numbered |
+| `write_timeout` (to send one response: for a large file, all its pieces together, reading them included) | 60 s | close |
+| `max_bytes` (`httpserver.file`) | 64 MiB | 500, E-numbered |
 | `drain_timeout` (graceful stop) | 10 s | connections still busy are closed |
 
 Each limit is also a `const` field of `Server` (read only). A value of 0 means no limit for the counts and sizes; the timeouts
@@ -222,7 +228,8 @@ is an error (E-numbered). The `idle_timeout` does not apply while a stream is op
   - The runtime operations on the path are proven: the compiler's list of worker-safe operations grew by an audit of the string,
     dict, list, clock and JSON functions the parser and typical handlers use (each reads only its operands and writes only new
     objects; the long-text index cache belongs to the running island). A handler that parses JSON, queries `sqlite3` and answers
-    JSON stays eligible; one that calls `requests`, `os` or `httpserver.file` pins its connections to one thread for now.
+    JSON, or one that answers with `httpserver.file`, stays eligible; one that calls `requests` or `os` pins its connections to
+    one thread for now.
   - The app is a class with a `handle` method (D186a). The general worker-placement rules also support forwarding proven callback
     parameters through nested starts.
   - **Throughput does not grow with workers yet.** Even a bare Tomato socket echo server with free connection tasks barely scales
@@ -249,10 +256,11 @@ the same way at each slice, against the same baselines.
 
 ---
 
-## 7. Pure Tomato, no runtime change
+## 7. Pure Tomato, except for reading files
 
-Everything is Tomato over `socket`, `asyncio`, `signal`, `urlparse`, `json`, `value`, `os`, `ospath` and `time`. **No runtime change
-and so no rebuild of `site/wasm/*.wasm`** for the server itself. If profiling later shows header scanning in Tomato is the bottleneck,
+Everything is Tomato over `socket`, `asyncio`, `signal`, `urlparse`, `json`, `value` and `time`. **No runtime change
+and so no rebuild of `site/wasm/*.wasm`** for the server itself; `httpserver.file` came later to use file jobs on the runtime's
+blocking-call pool (`tomato_served_*`). If profiling later shows header scanning in Tomato is the bottleneck,
 a C helper is possible, but it is not in this plan. The multicore list (Q12) is a compiler change.
 
 Graceful shutdown: `serve` calls `signal.watch(['INT', 'TERM'])` unless `serve(server, app, signals=False)`. A watched signal does not

@@ -1,0 +1,175 @@
+# std/httpserver streams a large file: every byte arrives, on a connection that stays open, with a Content-Length; HEAD and 304 send
+# no body; a handler can change the response; a file that is removed, or becomes shorter, after the handler looked; max_bytes.
+import httpserver
+import os                                                    # allow: unstable
+import socket
+from httpserver import Request, Response
+
+const _size = 1000003                                        # not a whole number of pieces
+
+@frozen                                                      # allow: unstable
+class Files:
+    const root: str
+
+    @init
+    def make(self, root: str):
+        self.root = root
+
+    async def handle(self, req: Request) -> Response:
+        name = req.path[1:]
+        if name == 'limited':
+            return await httpserver.file(self.root, 'big.bin', max_bytes=999999)
+        if name == 'exact':
+            return await httpserver.file(self.root, 'big.bin', max_bytes=1000003)
+        if name == 'missing-page':
+            r = await httpserver.file(self.root, 'big.bin')
+            r.status = 404
+            r.set_header('X-Kind', 'page')
+            return r
+        if name == 'replaced':
+            r = await httpserver.file(self.root, 'big.bin')
+            r.body = b'another body'
+            return r
+        if name == 'emptied':
+            r = await httpserver.file(self.root, 'big.bin')
+            r.body = b''
+            return r
+        if name == 'no-content':
+            r = await httpserver.file(self.root, 'big.bin')
+            r.status = 204
+            return r
+        if name == 'removed':
+            r = await httpserver.file(self.root, 'removed.bin')
+            os.remove(self.root + '/removed.bin')            # allow: unstable
+            return r
+        return await httpserver.file(self.root, name, max_bytes=0)
+
+# Reads responses from one connection: the head, then as many body bytes as its Content-Length says.
+class Client:
+    conn: socket.Socket
+    left: bytes = b''
+
+    @init
+    def make(self, conn: socket.Socket):
+        self.conn = conn
+
+    async def ask(self, method: str, path: str, extra: str = ''):
+        await self.conn.send_text(f'{method} {path} HTTP/1.1\r\nHost: t\r\n{extra}\r\n')
+
+    async def head(self) -> str:
+        while b'\r\n\r\n' not in self.left:
+            got = await self.conn.recv(65536)
+            if len(got) == 0:
+                return ''
+            self.left = self.left + got
+        end = self.left.find(b'\r\n\r\n') + 4
+        out = self.left[:end].decode()
+        self.left = self.left[end:]
+        return out
+
+    # n bytes, or fewer when the connection ends
+    async def body(self, n: int) -> bytes:
+        parts = [self.left]
+        have = len(self.left)
+        while have < n:
+            got = await self.conn.recv(1048576)
+            if len(got) == 0:
+                break
+            parts.append(got)
+            have += len(got)
+        everything = b''.join(parts)
+        self.left = everything[n:]
+        return everything[:n]
+
+def header(head: str, name: str) -> str:
+    for line in head.split('\r\n'):
+        if line.startswith(name + ': '):
+            return line[len(name) + 2:]
+    return ''
+
+def status(head: str) -> str:
+    return head[9:head.find('\r\n')]
+
+@main
+async def main():
+    root = os.mkdtemp()                                      # allow: unstable
+    try:
+        line = b'0123456789abcdefghijklmnopqrstuvwxyz.\n'
+        data = b''.join([line for _ in range(_size // len(line) + 1)])[:_size]
+        os.write_bytes(root + '/big.bin', data)              # allow: unstable
+        os.write_bytes(root + '/removed.bin', data)          # allow: unstable
+        os.write_bytes(root + '/one-piece.bin', data[:262144])       # allow: unstable
+        os.write_bytes(root + '/one-more.bin', data[:262145])        # allow: unstable
+        os.write_bytes(root + '/empty.bin', b'')             # allow: unstable
+
+        server = await httpserver.listen('127.0.0.1', 0, log_errors=False)
+        serving = start httpserver.serve(server, Files(root))        # allow: unstable
+        c = Client(await socket.connect('127.0.0.1', server.port))
+        for name in ['big.bin', 'one-piece.bin', 'one-more.bin', 'empty.bin', 'exact']:
+            await c.ask('GET', '/' + name)
+            head = await c.head()
+            n = int(header(head, 'Content-Length'))
+            print(f'{name}: {status(head)}, {n} bytes, right: {await c.body(n) == data[:n]}')
+
+        # HEAD, 304, 204: a head only, and the next answer follows at once
+        await c.ask('HEAD', '/big.bin')
+        head = await c.head()
+        print(f"HEAD: {status(head)}, Content-Length {header(head, 'Content-Length')}")
+        await c.ask('GET', '/big.bin', f"If-Modified-Since: {header(head, 'Last-Modified')}\r\n")
+        head = await c.head()
+        print(f"same date: {status(head)}, Content-Length [{header(head, 'Content-Length')}]")
+        await c.ask('GET', '/no-content')
+        head = await c.head()
+        print(f"status 204: {status(head)}, Content-Length [{header(head, 'Content-Length')}]")
+
+        # what the handler changed
+        await c.ask('GET', '/missing-page')
+        head = await c.head()
+        n = int(header(head, 'Content-Length'))
+        print(f"status 404: {status(head)}, X-Kind {header(head, 'X-Kind')}, right: {await c.body(n) == data}")
+        await c.ask('GET', '/replaced')
+        head = await c.head()
+        print(f"another body: {status(head)}, {(await c.body(int(header(head, 'Content-Length')))).decode()}")
+        await c.ask('GET', '/emptied')
+        head = await c.head()
+        print(f"body set to b'': {status(head)}, still the file: {await c.body(int(header(head, 'Content-Length'))) == data}")
+        await c.ask('GET', '/removed')
+        head = await c.head()
+        print(f"removed: {status(head)}, {(await c.body(int(header(head, 'Content-Length')))).decode().strip()}")
+        await c.ask('GET', '/limited')
+        head = await c.head()
+        print(f"over max_bytes: {status(head)}, {(await c.body(int(header(head, 'Content-Length')))).decode().strip()}")
+
+        # two requests at once: the answers come in order, each whole
+        await c.conn.send_text('GET /big.bin HTTP/1.1\r\nHost: t\r\n\r\nGET /one-more.bin HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n')
+        for want in [_size, 262145]:
+            head = await c.head()
+            print(f"pipelined: {status(head)}, right: {await c.body(want) == data[:want]}, close: [{header(head, 'Connection')}]")
+        print('then closed:', len(await c.body(1)) == 0)
+        c.conn.close()
+
+        # The file becomes shorter while a client that does not read holds it open: the connection ends early instead of
+        # sending other bytes for the missing ones. The file is larger than what the sockets hold.
+        big = b''.join([data for _ in range(40)])
+        os.write_bytes(root + '/shorter.bin', big)           # allow: unstable
+        s = Client(await socket.connect('127.0.0.1', server.port))
+        await s.ask('GET', '/shorter.bin')
+        n = int(header(await s.head(), 'Content-Length'))
+        os.write_bytes(root + '/shorter.bin', b'')           # allow: unstable
+        got = await s.body(n)
+        print('shorter:', n == len(big), len(got) < n, got == big[:len(got)])
+        s.conn.close()
+
+        # a client that leaves in the middle ends only its own connection
+        s = Client(await socket.connect('127.0.0.1', server.port))
+        await s.ask('GET', '/big.bin')
+        await s.head()
+        s.conn.close()
+        s = Client(await socket.connect('127.0.0.1', server.port))
+        await s.ask('GET', '/one-piece.bin')
+        print('after a client left:', status(await s.head()), len(await s.body(262144)))
+        s.conn.close()
+        server.stop()
+        await serving
+    finally:
+        os.rmtree(root)                                      # allow: unstable

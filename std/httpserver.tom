@@ -34,8 +34,6 @@
 # The browser playground has no sockets: listen raises socket.SocketError there.
 
 import asyncio
-import os                                                      # allow: unstable
-import ospath                                                  # allow: unstable
 import signal                                                  # allow: unstable
 import socket
 import sys
@@ -43,6 +41,20 @@ import time
 from json import dumps, loads
 from value import Value
 from urlparse import parse_qs
+
+# files are read on the runtime's blocking-call pool (runtime/tomato_rt.c, "the files std/httpserver.tom serves"): a job is made,
+# submitted, waited for with `await _fd_wait(token, 3)` and always released
+!tomato_served_open(root: str, path: str, most: int, keep: int) -> int
+!tomato_served_read(handle: int, offset: int, most: int) -> int
+!tomato_served_submit(job: int) -> int
+!tomato_served_release(job: int)
+!tomato_served_state(job: int) -> int
+!tomato_served_size(job: int) -> int
+!tomato_served_modified(job: int) -> int
+!tomato_served_error(job: int) -> str
+!tomato_served_data(job: int) -> bytes
+!tomato_served_file(job: int) -> int
+!tomato_served_close(handle: int)
 
 # ---- errors -------------------------------------------------------------------------------------------------------------------------
 
@@ -365,6 +377,20 @@ def _match_path(pattern: str, path: str) -> dict[str, str] | None:
 
 # ---- responses ----------------------------------------------------------------------------------------------------------------------
 
+# A file whose response is sent piece by piece: file() made sure it is there, and the connection opens it when it sends.
+class _Large:
+    const root: str
+    const path: str
+    const max_bytes: int
+    size: int
+
+    @init
+    def make(self, root: str, path: str, max_bytes: int, size: int):
+        self.root = root
+        self.path = path
+        self.max_bytes = max_bytes
+        self.size = size
+
 # What a handler answers. Make one with text(), html(), json(), redirect() or Response(status, body, content_type).
 export class Response:
     status: int = 200
@@ -372,6 +398,7 @@ export class Response:
     private names: list[str] = []
     private values: list[str] = []
     private streamed: bool = False
+    private large: _Large | None = None
 
     @init
     def make(self, status: int = 200, body: bytes = b'', content_type: str = ''):
@@ -415,6 +442,15 @@ export class Response:
 
     def _mark_stream(self):
         self.streamed = True
+
+    # the large file that is the body, unless the handler has set another body since (internal)
+    def _file(self) -> _Large | None:
+        if len(self.body) > 0:
+            return None
+        return self.large
+
+    def _set_file(self, large: _Large):
+        self.large = large
 
     # the headers as they are sent (internal)
     def _lines(self) -> str:
@@ -500,29 +536,72 @@ def _content_type(name: str) -> str:
         return 'audio/mpeg'
     return 'application/octet-stream'
 
+# How much of a file is read, held and sent at a time. A file of at most this size is the body of its response.
+const _piece = 262144
+
+# Runs a job on the pool, while other tasks run. A file that is not there is 404; a failure to read it is an IOError.
+async def _run_job(job: int, path: str):
+    token = !tomato_served_submit(job)
+    if token != 0:
+        await _fd_wait(token, 3)
+    state = !tomato_served_state(job)
+    if state == 1:
+        raise HTTPError(404, '', 'E738')
+    if state != 0:
+        raise IOError(f"could not read '{path}': {!tomato_served_error(job)}", 'E381')
+
+def _check_size(path: str, size: int, max_bytes: int):
+    if max_bytes > 0 and size > max_bytes:
+        raise IOError(f"the file '{path}' is {size} bytes, more than max_bytes ({max_bytes})", 'E737')
+
 # The file `relpath` under the folder `root`, as a response with its content type and Last-Modified (a request whose
 # If-Modified-Since is that date is answered 304 by the server). relpath is a path such as req.param('rest'): a part that is empty,
 # '.', '..' or starts with a dot, a backslash or NUL, a symbolic link anywhere below root, a folder or a missing file is 404 (no
-# listings). A file larger than max_bytes is an IOError (so a 500). The file is read whole.
+# listings). A file larger than max_bytes (0: no limit) is an IOError (so a 500). Other tasks run while the file is read.
+#
+# body holds a file of at most 256 KiB. For a larger file body is empty (b''): the server reads the file and sends it in pieces, so
+# it is never in memory whole, and a handler that needs its bytes reads the file itself. What a handler sets on the response counts
+# for either kind: status and headers are sent as they are set, and bytes put in body are sent instead of the file. Setting body to
+# b'' leaves a larger file in place; answer with Response(200) to send nothing. write_timeout is for the whole response, however many
+# pieces it takes: listen with a longer one when clients on slow lines fetch large files.
 export async def file(root: str, relpath: str, max_bytes: int = 67108864) -> Response:
     if relpath == '' or '\\' in relpath or chr(0) in relpath or chr(0) in root:
         raise HTTPError(404, '', 'E738')
-    path = root
     for part in relpath.split('/'):
         if part == '' or part.startswith('.'):
             raise HTTPError(404, '', 'E738')
-        path = path + '/' + part
-        if ospath.islink(path):                                # allow: unstable
-            raise HTTPError(404, '', 'E738')
-    if not ospath.isfile(path):                                # allow: unstable
-        raise HTTPError(404, '', 'E738')
-    info = os.stat(path)                                       # allow: unstable
-    if max_bytes > 0 and info.size > max_bytes:
-        raise IOError(f"the file '{relpath}' is {info.size} bytes, more than max_bytes ({max_bytes})", 'E737')
-    data = os.read_bytes(path)                                 # allow: unstable
-    r = Response(200, data, _content_type(relpath))
-    r.set_header('Last-Modified', time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime(int(info.mtime))))
-    return r
+    job = !tomato_served_open(root, relpath, _piece, 0)
+    try:
+        await _run_job(job, relpath)
+        size = !tomato_served_size(job)
+        _check_size(relpath, size, max_bytes)
+        r = Response(200, !tomato_served_data(job), _content_type(relpath))
+        if size > _piece:
+            r._set_file(_Large(root, relpath, max_bytes, size))
+        r.set_header('Last-Modified', time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime(!tomato_served_modified(job))))
+        return r
+    finally:
+        !tomato_served_release(job)
+
+# Opens a large file to send it: the open file, which the caller closes, and its first piece. The file may have changed since
+# file() looked, so its size is the one it has now.
+async def _open_large(large: _Large) -> tuple[int, bytes]:
+    job = !tomato_served_open(large.root, large.path, _piece, 1)
+    try:
+        await _run_job(job, large.path)
+        large.size = !tomato_served_size(job)
+        _check_size(large.path, large.size, large.max_bytes)
+        return (!tomato_served_file(job), !tomato_served_data(job))
+    finally:
+        !tomato_served_release(job)
+
+async def _read_piece(handle: int, offset: int, most: int, path: str) -> bytes:
+    job = !tomato_served_read(handle, offset, most)
+    try:
+        await _run_job(job, path)
+        return !tomato_served_data(job)
+    finally:
+        !tomato_served_release(job)
 
 # ---- streaming responses ------------------------------------------------------------------------------------------------------------
 
@@ -976,13 +1055,17 @@ def _not_modified(resp: Response) -> Response:
 def _http_date() -> str:
     return time.strftime('%a, %d %b %Y %H:%M:%S GMT', time.gmtime(time.time()))
 
-# Head and body of one answer. A HEAD request, 1xx, 204 and 304 send no body.
+def _no_body(status: int) -> bool:
+    return status < 200 or status == 204 or status == 304
+
+# Head and body of one answer; of a large file, the head. A HEAD request, 1xx, 204 and 304 send no body.
 def _encode(resp: Response, method: str, close: bool, old: bool, date: str) -> bytes:
     reason = _reason(resp.status)
     head = f'HTTP/1.1 {resp.status} {reason}\r\nDate: {date}\r\n' + resp._lines()
-    no_body = resp.status < 200 or resp.status == 204 or resp.status == 304
+    no_body = _no_body(resp.status)
     if not no_body:
-        head += f'Content-Length: {len(resp.body)}\r\n'
+        large = resp._file()
+        head += f'Content-Length: {len(resp.body) if large is None else large.size}\r\n'
     if close:
         head += 'Connection: close\r\n'
     elif old:
@@ -1054,6 +1137,41 @@ async def _body(inp: _Input, framing: int, limits: Limits) -> bytes:
     if len(parts) == 1:
         return parts[0]
     return b''.join(parts)
+
+# Answers with a large file: its head and first piece, then a piece at a time, so a slow client holds one piece in memory and no
+# thread of the pool. The caller has set the deadline, which is for the whole response: a piece never moves it. False when the
+# connection cannot go on, because the body it promised is cut short.
+async def _send_large(server: _Hub, conn: socket.Socket, w: _Watch, req: Request, resp: Response, large: _Large, close: bool) -> bool:
+    handle = 0
+    piece = b''
+    try:
+        try:
+            opened = await _open_large(large)
+            handle = opened[0]
+            piece = opened[1]
+        catch HTTPError as e:                                  # removed since file() saw it
+            resp = text(f'{e.status} {_reason(e.status)}\n', e.status)
+        catch IOError as e:
+            await _log(server, f'500 for {req.method} {req.raw_path}: {e.message} ({e.id})')
+            resp = text('500 Internal Server Error\n', 500)
+        size = large.size if handle != 0 else 0
+        sent = len(piece)
+        await conn.send(_encode(resp, req.method, close, req.version == 'HTTP/1.0', _http_date()) + piece)
+        while sent < size:
+            try:
+                piece = await _read_piece(handle, sent, min(_piece, size - sent), large.path)
+            catch IOError as e:
+                await _log(server, f'{req.method} {req.raw_path}: stopped after {sent} of {size} bytes: {e.message} ({e.id})')
+                return False
+            if len(piece) == 0:
+                await _log(server, f'{req.method} {req.raw_path}: stopped after {sent} of {size} bytes: the file became shorter')
+                return False
+            await conn.send(piece)
+            sent += len(piece)
+        return True
+    finally:
+        if handle != 0:
+            !tomato_served_close(handle)
 
 # One connection: read a request, run the handler, answer; again while the connection is kept alive.
 async def _connection[A](server: _Hub, conn: socket.Socket, app: A):
@@ -1135,8 +1253,12 @@ async def _connection[A](server: _Hub, conn: socket.Socket, app: A):
                 close = True
             w.phase = 5
             w.deadline = time.monotonic() + limits.write_timeout
-            data = _encode(resp, req.method, close, old, _http_date())
-            await conn.send(data)
+            large = resp._file()
+            if large is not None and req.method != 'HEAD' and not _no_body(resp.status):
+                if not await _send_large(server, conn, w, req, resp, large, close):
+                    return
+            else:
+                await conn.send(_encode(resp, req.method, close, old, _http_date()))
             if close:
                 return
     catch socket.SocketError:

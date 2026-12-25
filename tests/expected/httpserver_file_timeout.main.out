@@ -1,0 +1,3 @@
+file, read at once: whole: True
+file, read slowly: cut off: True
+stream, read slowly: whole: True and longer than the limit: True

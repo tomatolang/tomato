@@ -4075,12 +4075,14 @@ struct BlockingJob {
     size_t slot;                         /* admission lock, one-based while registered */
     int owned, complete, releases_resource; /* admission lock once submitted */
     int cancelled, running;              /* pool mutex */
+    int reads_file;                      /* fixed: runs on the file workers, so neither slow queries nor a slow disk delay the other */
 };
 typedef struct { BlockingJob *head, *tail; size_t count; } BlockingQueue;
-enum { BLOCKING_WORKERS = 4 };
+enum { BLOCKING_WORKERS = 4, FILE_WORKERS = 4 };
 static pthread_mutex_t blocking_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t blocking_work = PTHREAD_COND_INITIALIZER;
-static BlockingQueue blocking_pending, blocking_urgent, blocking_done;
+static pthread_cond_t blocking_file_work = PTHREAD_COND_INITIALIZER;
+static BlockingQueue blocking_pending, blocking_urgent, blocking_files, blocking_done;
 static size_t blocking_idle;             /* pool mutex, regular workers waiting for work */
 static BlockingJob *blocking_waiters;
 static int blocking_events[2] = {-1, -1};
@@ -4161,6 +4163,18 @@ static void *blocking_worker(void *unused) {
     return NULL;
 }
 
+static void *blocking_file_worker(void *unused) {
+    (void)unused;
+    for (;;) {
+        pthread_mutex_lock(&blocking_lock);
+        while (!blocking_files.head) pthread_cond_wait(&blocking_file_work, &blocking_lock);
+        BlockingJob *job = blocking_take(&blocking_files);
+        pthread_mutex_unlock(&blocking_lock);
+        blocking_run(job);
+    }
+    return NULL;
+}
+
 static int blocking_launch(void *(*start)(void *), void *arg) {
     pthread_attr_t attr;
     int error = pthread_attr_init(&attr);
@@ -4210,9 +4224,22 @@ static int blocking_start(void) {
     return 0;
 }
 
+/* The file workers start with the first file job, after blocking_start. Called with the admission lock. */
+static int blocking_start_files(void) {
+    static int started;
+    while (started < FILE_WORKERS && blocking_launch(blocking_file_worker, NULL) == 0) started++;
+    return started ? 0 : EAGAIN;
+}
+
 static void blocking_dispatch(BlockingJob *job) {
     blocking_active++;
     pthread_mutex_lock(&blocking_lock);
+    if (job->reads_file) {
+        blocking_append(&blocking_files, job);
+        pthread_cond_signal(&blocking_file_work);
+        pthread_mutex_unlock(&blocking_lock);
+        return;
+    }
     int urgent = job->releases_resource || (job->lane && job->lane->holds_locks);
     if (urgent && blocking_idle <= blocking_urgent.count && blocking_launch(blocking_urgent_worker, job) == 0) {
         pthread_mutex_unlock(&blocking_lock);
@@ -6541,6 +6568,228 @@ void *tomato_sql_error(int64_t id) { (void)id; return tomato_str_from_cstr("SQLi
 void *tomato_sql_result(int64_t id) { (void)id; return bytes_new("", 0); }
 int64_t tomato_sql_connection(int64_t id) { (void)id; return 0; }
 int64_t tomato_sql_transaction(int64_t h) { (void)h; return 0; }
+#endif
+
+/* ---- the files std/httpserver.tom serves, read on the blocking-call pool. An open job walks to a file below a root without
+ * following a symbolic link and reads it when it is at most `most` bytes. With keep it reads the first `most` bytes and leaves the
+ * file open for later jobs, which read a piece each. A job owns its memory and shares the open file, so the caller may let go of
+ * either while a worker still reads. */
+#if !defined(TOMATO_WASM) && !defined(__wasi__)
+#include <fcntl.h>
+#if defined(O_PATH)
+#define FOLDER_ONLY O_PATH           /* walking through a folder needs only search permission, as in a path */
+#elif defined(__O_PATH)
+#define FOLDER_ONLY __O_PATH         /* (glibc's name for it without _GNU_SOURCE) */
+#elif defined(O_SEARCH)
+#define FOLDER_ONLY O_SEARCH
+#else
+#define FOLDER_ONLY O_RDONLY
+#endif
+enum { SERVED_OK, SERVED_MISSING, SERVED_FAILED };
+typedef struct { int fd, refs; } ServedFile;         /* refs: admission lock */
+typedef struct {
+    BlockingJob job;
+    char *root, *path;                               /* an open job; a read job has neither */
+    ServedFile *file;
+    int64_t offset, most, size, modified;
+    char *data;
+    size_t data_len;
+    int keep, state, error;
+} ServedJob;
+
+static void served_fail(ServedJob *job, int error) {
+    job->state = SERVED_FAILED;
+    job->error = error ? error : EIO;
+}
+
+/* The errors that mean there is no such file for a client. Others, such as too many open files, are the server's. */
+static void served_missing(ServedJob *job, int error) {
+    if (error == ENOENT || error == ENOTDIR || error == ELOOP || error == EACCES || error == ENAMETOOLONG) job->state = SERVED_MISSING;
+    else served_fail(job, error);
+}
+
+/* up to n bytes from offset, fewer only at the end of the file */
+static void served_read(ServedJob *job, int fd, int64_t offset, int64_t n) {
+    if (n <= 0) return;
+    job->data = malloc((size_t)n);
+    if (!job->data) { served_fail(job, ENOMEM); return; }
+    while ((int64_t)job->data_len < n) {
+        ssize_t got = pread(fd, job->data + job->data_len, (size_t)n - job->data_len, (off_t)(offset + (int64_t)job->data_len));
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { served_fail(job, errno); return; }
+        if (got == 0) return;
+        job->data_len += (size_t)got;
+    }
+}
+
+static void served_open(ServedJob *job) {
+    const int folder = FOLDER_ONLY | O_DIRECTORY | O_CLOEXEC;
+    int dir = open(*job->root ? job->root : "/", folder);
+    if (dir < 0) { served_missing(job, errno); return; }
+    char *name = job->path;
+    for (char *slash; (slash = strchr(name, '/')) != NULL; name = slash + 1) {
+        *slash = 0;
+        int next = openat(dir, name, folder | O_NOFOLLOW), why = errno;
+        close(dir);
+        if (next < 0) { served_missing(job, why); return; }
+        dir = next;
+    }
+    /* Look before opening, since opening a device can act on it. The open file is checked again: the name may change in between. */
+    struct stat st;
+    int fd = -1, why = 0;
+    if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) < 0) served_missing(job, errno);
+    else if (!S_ISREG(st.st_mode)) job->state = SERVED_MISSING;
+    else {
+        fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+        why = errno;
+    }
+    close(dir);
+    if (job->state) return;
+    if (fd < 0) {
+        if (why == EACCES) served_fail(job, why);     /* it is there, and the server may not read it */
+        else served_missing(job, why);
+        return;
+    }
+    if (fstat(fd, &st) < 0) served_fail(job, errno);
+    else if (!S_ISREG(st.st_mode)) job->state = SERVED_MISSING;
+    else {
+        job->size = (int64_t)st.st_size;
+        job->modified = (int64_t)st.st_mtime;
+        if (job->size <= job->most) served_read(job, fd, 0, job->size);
+        else if (job->keep) served_read(job, fd, 0, job->most);
+        if (job->keep && !job->state) {
+            job->file = malloc(sizeof *job->file);
+            if (job->file) { *job->file = (ServedFile){fd, 1}; return; }
+            served_fail(job, ENOMEM);
+        }
+    }
+    close(fd);
+}
+
+static void served_run(BlockingJob *base) {
+    ServedJob *job = (ServedJob *)base;
+    if (job->path) served_open(job);
+    else served_read(job, job->file->fd, job->offset, job->most);
+}
+
+/* A read cannot be cut short. Having an interrupt lets the pool skip a cancelled job that has not started. */
+static void served_interrupt(BlockingJob *base) { (void)base; }
+
+static void served_unref(ServedFile *file) {
+    if (--file->refs) return;
+    close(file->fd);
+    free(file);
+}
+
+static void served_dispose(BlockingJob *base) {
+    ServedJob *job = (ServedJob *)base;
+    if (job->file) served_unref(job->file);
+    free(job->root);
+    free(job->path);
+    free(job->data);
+    free(job);
+}
+
+static ServedJob *served_job(int64_t most) {
+    ServedJob *job = calloc(1, sizeof *job);
+    if (!job) out_of_memory();
+    job->most = most;
+    job->job.owned = 1;
+    job->job.run = served_run;
+    job->job.interrupt = served_interrupt;
+    job->job.dispose = served_dispose;
+    job->job.reads_file = 1;
+    return job;
+}
+
+int64_t tomato_served_open(void *root, void *path, int64_t most, int64_t keep) {
+    ServedJob *job = served_job(most);
+    job->root = sql_copy(root);
+    job->path = sql_copy(path);
+    job->keep = keep != 0;
+    return (int64_t)(intptr_t)job;
+}
+
+int64_t tomato_served_read(int64_t handle, int64_t offset, int64_t most) {
+    ServedJob *job = served_job(most);
+    job->offset = offset;
+    job->file = (ServedFile *)(intptr_t)handle;
+    blocking_enter();
+    job->file->refs++;
+    blocking_leave();
+    return (int64_t)(intptr_t)job;
+}
+
+/* The token to wait for (_fd_wait mode 3), or 0 when the job has already run here: a REPL cell is a process without the pool's
+ * threads, and a system that gives no thread still serves files. */
+int64_t tomato_served_submit(int64_t id) {
+    ServedJob *job = (ServedJob *)(intptr_t)id;
+    int64_t token = 0;
+    int here = 0;
+#ifdef TOMATO_REPL_HOST
+    here = repl_sql_socket >= 0;
+#endif
+    if (!here) {
+        blocking_enter();
+        here = blocking_start() != 0 || blocking_start_files() != 0;
+        if (!here) {
+            blocking_submit(&job->job);
+            token = blocking_handle(&job->job);
+        }
+        blocking_leave();
+    }
+    if (here) {
+        served_run(&job->job);
+        job->job.complete = 1;
+    }
+    return token;
+}
+
+/* The caller has finished with the job, or gives up waiting for it. */
+void tomato_served_release(int64_t id) {
+    ServedJob *job = (ServedJob *)(intptr_t)id;
+    blocking_enter();
+    if (job->job.slot || job->job.complete) blocking_release(&job->job, !job->job.complete);
+    else served_dispose(&job->job);                  /* never submitted */
+    blocking_leave();
+}
+
+int64_t tomato_served_state(int64_t id) { return ((ServedJob *)(intptr_t)id)->state; }
+int64_t tomato_served_size(int64_t id) { return ((ServedJob *)(intptr_t)id)->size; }
+int64_t tomato_served_modified(int64_t id) { return ((ServedJob *)(intptr_t)id)->modified; }
+void *tomato_served_error(int64_t id) { return tomato_str_from_cstr(strerror(((ServedJob *)(intptr_t)id)->error)); }
+void *tomato_served_data(int64_t id) {
+    ServedJob *job = (ServedJob *)(intptr_t)id;
+    return bytes_new(job->data, (int64_t)job->data_len);
+}
+
+/* the open file of an open job with keep; the caller closes it */
+int64_t tomato_served_file(int64_t id) {
+    ServedFile *file = ((ServedJob *)(intptr_t)id)->file;
+    blocking_enter();
+    file->refs++;
+    blocking_leave();
+    return (int64_t)(intptr_t)file;
+}
+
+void tomato_served_close(int64_t handle) {
+    blocking_enter();
+    served_unref((ServedFile *)(intptr_t)handle);
+    blocking_leave();
+}
+#else
+/* the browser has no server and no pool: httpserver.file says so */
+int64_t tomato_served_open(void *root, void *path, int64_t most, int64_t keep) { (void)root; (void)path; (void)most; (void)keep; return 0; }
+int64_t tomato_served_read(int64_t handle, int64_t offset, int64_t most) { (void)handle; (void)offset; (void)most; return 0; }
+int64_t tomato_served_submit(int64_t id) { (void)id; return 0; }
+void tomato_served_release(int64_t id) { (void)id; }
+int64_t tomato_served_state(int64_t id) { (void)id; return 2; }
+int64_t tomato_served_size(int64_t id) { (void)id; return 0; }
+int64_t tomato_served_modified(int64_t id) { (void)id; return 0; }
+void *tomato_served_error(int64_t id) { (void)id; return tomato_str_from_cstr("serving files is not available in the browser playground"); }
+void *tomato_served_data(int64_t id) { (void)id; return bytes_new("", 0); }
+int64_t tomato_served_file(int64_t id) { (void)id; return 0; }
+void tomato_served_close(int64_t handle) { (void)handle; }
 #endif
 
 /* ---- sockets (std/socket.tom): TCP over non-blocking descriptors. Every call returns at once; when it would block it
