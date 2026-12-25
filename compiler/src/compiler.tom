@@ -8885,8 +8885,10 @@ class Gen:
         if key == '' and name == 'round':
             return self.round_call(args, n.fields[2].items, n.line)
         if key == '' and name in ['divmod', 'any', 'all']:
-            # written in Tomato, in std/builtin/ (_divmod in numbers.tom, _any and _all in lists.tom)
+            # written in Tomato, in std/builtin/ (_divmod in numbers.tom, _any, _all, _any_iter and _all_iter in lists.tom)
             self.kw = n.fields[2].items
+            if name != 'divmod':
+                return self.any_all(name, args, n.line)
             return self.helper_call('_' + name, name, ex('', ''), args, n.line)
         if key == '' and name == 'sorted' and len(n.fields[2].items) > 0:
             return self.sorted_by(args, n.fields[2].items, n.line)
@@ -9149,8 +9151,9 @@ class Gen:
 
     # a call of a function of the built-ins (std/builtin/) under the built-in name `public` (messages and keywords use it); when recv
     # is a value, it is the first parameter of the function (the object of a text method) and the others are `args`
-    def helper_call(self, helper: str, public: str, recv: Ex, args: list[Node], line: int) -> Ex:
-        key = self.mod.resolve(helper)
+    def helper_call(self, helper: str, public: str, recv: Ex, args: list[Node], line: int, core: bool = False) -> Ex:
+        # core: the built-in helper, even when the program has a function of the helper's name
+        key = self.mod.resolve_core(helper) if core else self.mod.resolve(helper)
         info = self.mod.find(key, line)
         shown_info = FuncInfo()
         shown_info.name = public
@@ -9165,6 +9168,26 @@ class Gen:
         shown_info.key = key
         shown_info.module = info.module
         return self.call_function(shown_info, '@tomato.' + key, recv, args, line)
+
+    def any_all(self, name: str, args: list[Node], line: int) -> Ex:
+        # any(xs) and all(xs) of a list[bool], or of an Iterator[bool], which is read up to the item that decides the answer
+        what = f"argument 1 of '{name}' (the parameter 'xs')"
+        arg: Node | None = None
+        if len(args) == 1 and len(self.kw) == 0 and args[0].kind != 'Spread':
+            arg = args[0]
+        elif len(args) == 0 and len(self.kw) == 1 and self.kw[0].items[0].text == 'xs':
+            arg = val_node(self.kw[0].items[1])
+            what = f"argument 'xs' of '{name}'"
+        if arg is None or (arg.kind == 'Name' and arg.fields[0].text in self.slots and self.types[arg.fields[0].text] == 'list[bool]'):
+            return self.helper_call('_' + name, name, ex('', ''), args, line, True)      # (a list variable is borrowed)
+        self.kw = []
+        v = self.expr(arg, 'list[bool]')
+        helper = '_' + name
+        ty = 'list[bool]'
+        if is_iterator(v.ty):
+            helper += '_iter'
+            ty = 'Iterator[bool]'
+        return self.call_helper(self.mod.find(self.mod.resolve_core(helper), line), [self.want(v, ty, line, what)])
 
     def hash_call(self, args: list[Node], line: int) -> Ex:
         # hash(x): an int that is the same for equal values, for anything that can be a dict key; an object's is its @hash method's

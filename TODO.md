@@ -25,9 +25,6 @@
 - Spread positional arguments from a list or variable-length tuple
   Fixed-length tuples can expand into direct calls with `f(*pair)`. Support runtime-length operands once the rules for argument counts, default parameters and variadic calls are decided.
   Source: [Add missing Python lookalikes](byre-app://task/tsknNvnrvmWxib?server=https://byre-biggie-davis.tailcecab.ts.net)
-- Let any and all consume boolean iterators
-  Generator expressions now produce iterators for `for` and `list()`. The review's `any(x < 0 for x in xs)` example still needs `any(list(x < 0 for x in xs))` because `any` and `all` take boolean lists. Extend these built-ins with short-circuit iterator consumption as its own API decision.
-  Source: [Add missing Python lookalikes](byre-app://task/tsknNvnrvmWxib?server=https://byre-biggie-davis.tailcecab.ts.net)
 - Let the client install large registry seeds that have no `hash`
   The service leaves `hash` out of an index entry when it did not compute one, by default for a seed over 500 files, and gives only git's `tree` id (`service/src/registry/tree.ts`, `service/src/settings.ts`). The client drops any version without a `hash` (`compiler/src/index.tom`, near line 497), so such a seed can be published but not installed. Accept `tree` alone and check it with git, as D177a in `docs/registry.md` describes.
   Source: [Reconcile Seeds service TODO](byre-app://task/tskoVB7CjoIGq6?server=https://byre-biggie-davis.tailcecab.ts.net)
@@ -43,3 +40,9 @@
 - Correct the seed-limit error for accounts that are already verified
   `capError` in `service/src/routes/registry-seeds.ts` tells an already verified account at its limit to ask a person to verify it. Approving another request does not raise the limit; a reviewer must set a higher one separately (`service/src/review/queues.ts`). Say how a verified account can ask for a higher limit.
   Source: [Seed-limit verification link](byre-app://task/tskPq65iQCLn50?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Stop a program's own `_divmod` from replacing the built-in
+  `divmod` still looks up its internal helper by name in the program's scope, so a program that defines `_divmod` has it called in place of the built-in. `any` and `all` had the same problem and now resolve the built-in helper directly (`helper_call(..., core=True)` in compiler.tom). Check the other internal helpers called this way too.
+  Source: [Let any and all consume boolean iterators](byre-app://task/tskpdI5ewSJC1T?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Fix the six suite failures already on main
+  At `30a9b5cf5` these fail without any local change: `iterator_values` has warnings, `init_const_receiver` (native and WebAssembly), the island help text for `input`, `tomato` compiling itself to the same IR, and three optional-access warnings in the compiler's own source (`request_iterator`, `for_iterator` and `inline_gen` in `for_value`).
+  Source: [Let any and all consume boolean iterators](byre-app://task/tskpdI5ewSJC1T?server=https://byre-biggie-davis.tailcecab.ts.net)

@@ -1,0 +1,36 @@
+True False False
+True False True
+seen 1
+seen 2
+True
+seen 2
+seen 1
+False
+check False
+check False
+end
+check True
+check True
+end
+False True
+True
+check False
+check True
+True
+check False
+False
+check True
+end
+[True]
+False True
+True False True
+True
+True True
+kept 2
+any broken check
+all False
+all broken check
+seen 2
+seen 3
+True False True
+True False True False own! mine 3

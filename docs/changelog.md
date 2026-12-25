@@ -14,6 +14,11 @@ none (`docs/releasing.md`, Compatibility). When the Unicode version behind the t
 
 ## Unreleased
 
+### Language
+
+- `any` and `all` accept an `Iterator[bool]` as well as a `list[bool]`, so `any(x < 0 for x in xs)` works without
+  building a list. They stop at the item that decides the answer.
+
 ### Breaking changes
 
 - Initializers must assign fields without declared values on every successful path, including inherited fields (D12x).

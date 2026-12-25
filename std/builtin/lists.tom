@@ -29,6 +29,19 @@ def _all(xs: list[bool]) -> bool:
             return False
     return True
 
+# of an iterator: the items after the one that decides the answer are not computed, and a later loop can go on from there
+def _any_iter(xs: Iterator[bool]) -> bool:
+    for x in xs:
+        if x:
+            return True
+    return False
+
+def _all_iter(xs: Iterator[bool]) -> bool:
+    for x in xs:
+        if not x:
+            return False
+    return True
+
 def _tuple_list[T](t: tuple[T]) -> list[T]:
     # list(t) for a tuple whose items all have one type
     out: list[T] = []

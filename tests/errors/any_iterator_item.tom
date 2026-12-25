@@ -1,0 +1,4 @@
+@main
+def main():
+    xs = [1, 0]
+    print(any(x for x in xs))
