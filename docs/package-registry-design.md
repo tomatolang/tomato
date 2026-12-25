@@ -2,8 +2,8 @@
 
 Status: **proposal for Davis to review. The local part is built (the manifest, path and git seeds, the store and the `tomato seed`
 commands: D95a, D101a). The registry client (stage 4) is built against the registry described here, a signed index read over HTTPS
-(D158a); the registry service itself is designed in this document and is not built: nothing exists on Cloudflare, and no language rule
-changes until Davis answers the questions at the end.** The source facts about the compiler were read on `main` at `a58ae90b` (v0.51).
+(D158a). The registry service is built and live at `https://seeds.tomatolang.com` since 2026-12-10 UTC, on Biggie behind a Cloudflare Tunnel rather than as a
+Worker (`service/origin/README.md`). The author's commands are not built, and no language rule changes until Davis answers the questions at the end.** The source facts about the compiler were read on `main` at `a58ae90b` (v0.51).
 
 **Update, 2026-11-29 (D157a in `docs/decisions.md`): the registry is a service with its own accounts.** Davis's direction: the registry is a
 **Cloudflare Worker** at `https://seeds.tomatolang.com` (the address is a setting), **nothing requires GitHub or any git host**, and the
@@ -832,8 +832,8 @@ trust"). Seeds do not change that, and nothing in this design should make the se
 stronger than the compiler's own.
 ## 9. The registry service and its index
 
-**The client (section 9.3 and 9.4) is built (D158a). Everything else in this section is a proposal for the service, which is not built and not
-deployed; no account, bucket, database or domain exists on Cloudflare.** The numbers are settings of the service and the shapes are a
+**The client (section 9.3 and 9.4) is built (D158a). The service is built too, and production runs it in Node with SQLite on Biggie, not on
+Cloudflare Workers (`service/origin/README.md`). The rest of this section is the original proposal.** The numbers are settings of the service and the shapes are a
 starting point (Davis: freeze less). **The detailed architecture, schema, limits and build plan are in `docs/seed-registry-architecture.md`; where this
 section and that document differ (sections 9.5 to 9.9 especially), that document is the newer** (D165a to D169a: versions come from git tags, which
 the registry reads itself; the abuse controls; the cap and manual verification).
@@ -995,8 +995,8 @@ only then replace its local copy (`seeds/index/NAME/tree`). A failure at any ste
 ### 9.4 Signing, mirrors, and rolling back
 
 - **The registry key.** One ed25519 key (OpenSSH format, as `ssh-keygen -t ed25519` makes) signs every head. **A client takes the keys from its own
-  settings, never from the index**: the default registry's key ships with the release (the constant is empty until the service exists, so
-  the default registry does nothing before then), and another registry's key is given at `tomato seed registry add NAME URL --key KEY`. More
+  settings, never from the index**: the default registry's key ships with the release (`builtin_keys()` in
+  `compiler/src/regclient.tom`), and another registry's key is given at `tomato seed registry add NAME URL --key KEY`. More
   than one key may be listed, so a key can be replaced: the new release lists both, the service signs with the new one.
 - **Where the private key lives.** The signing key is a Worker secret that can do one thing, sign a head. A second key, **kept offline**, is the one
   clients list as the long-term key when the service has one (**proposed**: the offline key signs a short statement naming the online key and
@@ -1017,7 +1017,7 @@ only then replace its local copy (`seeds/index/NAME/tree`). A failure at any ste
 
 JSON over https at `/api/v1/`, `Authorization: Bearer TOKEN` (or the session cookie from the website, which also needs a CSRF token). Every write
 is **idempotent** with an `Idempotency-Key` header. None of it is read by the client; the commands of section 12 that call it (`login`, `publish`,
-`refresh`, `yank`, `request-name`, `verify-request`) are **not built** in this repository (TODO), and the website does the same through forms.
+`refresh`, `yank`, `request-name`, `verify-request`) are **not built** in this repository (TODO). The website has forms for listing, refresh, short names, verification and tokens, but not for yank or unyank.
 **No endpoint takes a version, a commit or a hash from the client** (D167a): the registry reads them from git itself (section 9.6).
 
 | Request | Scope | Does |
@@ -1160,7 +1160,7 @@ and gates nothing at launch (section 18.4), so this rule about the verifier stay
 
 `tomato seed` is a subcommand of the existing command; the others keep working unchanged. `OWNER/NAME` is the full name (the owner is a registry
 username, section 1.2); an alias or a short name (section 1.7) is also accepted wherever a name is added. **Marked "not built"** are the commands that
-call the service's write API (section 9.5), which does not exist.
+call the service's write API (section 9.5).
 
 ```
 tomato seed init [OWNER/NAME]               start a seed (`[seed]`, src/), or with no name a project (`[project]`)
@@ -1185,7 +1185,7 @@ tomato seed registry add NAME URL --key KEY... [--default]   add a registry (the
 tomato seed registry update [NAME] [--allow-older]           fetch the signed head and the pieces again (section 9.3)
 tomato seed registry list                   the registries, the serial each local copy is at, and how many keys
 
-# for a seed's author (not built: they call the service, section 9.5; the website does the same):
+# for a seed's author (not built: they call the service, section 9.5; the website has forms for all but yank, unyank, endorse and score):
 tomato seed login [--token] | logout        store or remove a token (section 1.3)
 tomato seed check                           the seed checks (section 11);  tomato seed hash    print the content hash
 tomato seed publish GIT_URL                 list a seed once (D167a); versions then come from its git tags (a name from the local tomato.toml)
@@ -1265,7 +1265,7 @@ needs no `tomato-seed config get`, because the compiler (written in Tomato) alre
   default = "tomato"
 
   # With no [registries.tomato] the built-in one is used: index = "https://seeds.tomatolang.com/index" and the keys that ship with the release
-  # (none until the service exists). A [registries.tomato] of your own replaces it.
+  # (one production key today). A [registries.tomato] of your own replaces it.
   [registries.tomato]
   index = "https://seeds.tomatolang.com/index"  # the address is a setting: https, a file:// URL or a folder (a mirror on a disk)
   keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... the registry's key"]   # the keys a head must verify against (section 9.4)
@@ -1650,7 +1650,7 @@ service with its own accounts (question 2, again), listing is automatic for an a
 11. **MOOT (D117a).**
 12. **Sign-in methods (D157a, D170a).** Email link plus passkey, and **optional GitHub, GitLab, Google, Apple and Microsoft (decided, D170a)**, none required (section 1.3). *Open:* whether a hardware-key-only account is wanted later; whether publishing should always need a passkey-approved token; the details in the architecture's questions 25 to 28. *Recommended: tokens with scopes.*
 13. **Username rules (D157a).** `[a-z][a-z0-9-]{1,31}`, immutable, never reissued, the skeleton rule refuses and edit distance one flags (section 1.2). *Open:* whether to allow renaming once (with a redirect of `[moved]`), the reserved words, and the abandoned-name rule (two years, 90-day hold).
-14. **The signing key (D157a).** One online key (a Worker secret) at launch, an offline key later (section 9.4). *Open:* who holds the offline key, and whether the client's default key list ships empty until launch (it does: the default registry does nothing before the service exists).
+14. **The signing key (D157a).** One online key (a Worker secret) at launch, an offline key later (section 9.4). The client ships with the production key. *Open:* who holds the offline key.
 15. **Unlisted seeds in a header (D157a).** A bare unlisted name is refused (section 1.7). *Open:* an explicit form for an unlisted seed in `# seeds:` (for instance `dave/thing=URL#COMMIT`), or none for ever (a project is then required). *Recommended: none for now.*
 16. **Verifier and the hosts (D157a).** The verifier fetches by commit id over https (section 9.6). *Open:* what to do for a host that does not allow it (a tag, a bundle, the author uploads a tarball); whether the service ever stores a copy of the source by hash (archives, stage 6).
 17. **Where the index is served.** Through the Worker at `/index/` (section 9.1) or from a bucket's own domain. *Not frozen;* the client takes any URL.

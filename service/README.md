@@ -1,13 +1,13 @@
 # service/: the seed registry service
 
-A Cloudflare Worker (TypeScript, D1, R2, one Queue, three Cron Triggers). **Read `docs/seed-registry-architecture.md` first**; this folder is built in the
-stages of its section 20, each from its brief in section 21. This is **stage 5: accounts and sign-in** on top of stage 0's scaffold and test harness and stage 1's schema and domain rules (see `NOTES.md`). Nothing here is deployed, nothing exists on
-Cloudflare, and nothing in this folder is part of `dev/test.tom` or of any release.
+This is the code of Tomato Seeds, live at `https://seeds.tomatolang.com`. Production runs it in Node with SQLite, in rootless Podman on Biggie behind a
+Cloudflare Tunnel: `origin/README.md` is its runbook. The same code also runs as a Cloudflare Worker (TypeScript, D1, R2, one Queue, three Cron Triggers),
+which the unit tests use and which is not deployed. **Read `docs/seed-registry-architecture.md` first**; this folder is built in the
+stages of its section 20, each from its brief in section 21. `NOTES.md` records each stage. Nothing in this folder is part of `dev/test.tom` or of any release.
 
 ## Rules of this folder
 
-- **No deploy.** There is no `deploy` script, no `account_id`, no real resource id, no route. `test/node/static/no-deploy.test.ts` fails if one appears. Davis does the
-  launch (stage 13).
+- **No Worker deploy.** There is no `deploy` script, no `account_id`, no real resource id, no route. `test/node/static/no-deploy.test.ts` fails if one appears.
 - **No network in any test.** `npm ci` from the public npm registry is the only networked step; after it everything runs offline.
 - **No secret in the repository.** Secrets are named in `src/env.ts` and never given a value. Never run `wrangler login`; never set `CLOUDFLARE_API_TOKEN`.
 - **Every number is a setting** (`src/settings.ts`). **Every outside call goes through an interface** (`src/seams/`) **with a fake** (`test/fakes/`).

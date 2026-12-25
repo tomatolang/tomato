@@ -1,8 +1,8 @@
 # The seed registry service: architecture and build plan
 
-Status: **proposal for Davis to review. Docs only: nothing in this document is built, nothing exists on Cloudflare or any other network host, and no
-agent that builds from it may create one** (section 21: every brief says so). The client of the registry (stage 4) is built; the service
-described here is stage 5 of `docs/package-registry-design.md`, which says *what* the registry is for and why. **This document says how the service
+Status: **the service is built (`service/`) and live at `https://seeds.tomatolang.com` since 2026-12-10 UTC (`service/docs/AUDIT.md`). Production runs in Node with SQLite on Biggie behind a
+Cloudflare Tunnel, not as the Worker with D1 and R2 planned here** (`service/origin/README.md`). The author's commands in the client (stage 10) are not built.
+The rest of this text is the plan as written before the launch. The client of the registry (stage 4) is built; the service described here is stage 5 of `docs/package-registry-design.md`, which says *what* the registry is for and why. **This document says how the service
 is built, in what order, and how each part is tested with no network and no Cloudflare account.** Where the two differ, the design document is
 the older text and this one carries Davis's decisions of 2026-11-29 (D165a to D176a in `docs/decisions.md`: D165a to D169a first, and D170a to D176a added later the same day: optional sign-in providers, security rules with an audit stage, a transparency log, mail through Cloudflare Email Service, owner notifications, refresh on view with a daily poll floor, and the seed page; they are sections 24 to 28 and the edits listed in section 1).
 

@@ -1,7 +1,7 @@
 # The registry client: what is built
 
 The sheet of the index client of `docs/package-registry-design.md` (stage 4; decisions D141a and D158a in `docs/decisions.md`). The design says what the
-registry is for and why; this sheet says what the code does today, and gives the **formats** that the registry service (stage 5, **not built**) must write.
+registry is for and why; this sheet says what the code does today, and gives the **formats** that the registry service (`service/`, live at `https://seeds.tomatolang.com`) writes.
 Where the two differ this sheet is the code. Nothing here is promised stable in 1.x unless a decision says so (D126a): the index format has a version
 (`format = 1` in the head and in the index's `config.toml`) so that a later one can change it, and a client that reads another format stops.
 
@@ -21,7 +21,7 @@ Authors create an account and submit a public Git repository through [Tomato See
 | Built into the client | Outside this client coverage |
 | --- | --- |
 | the signed head and pieces: `registry add`, `update`, `list`; the signature check through `ssh-keygen -Y verify`; the pieces checked against the head's hashes; a serial that does not go back | the registry website, account management, publication API, verification jobs and reviewer console |
-| the files of the tree: owners with their pins, seeds, versions, owner yanks, short names, reviewer yanks, the policy level | `tomato seed login`, `logout`, `publish`, `yank`, `unyank`, `request-name`, `endorse`, `score` (they call the service's write API, design section 9.5) |
+| the files of the tree: owners with their pins, seeds, versions, owner yanks, short names, reviewer yanks, the policy level | `tomato seed login`, `logout`, `publish`, `refresh`, `yank`, `unyank`, `request-name`, `verify-request`, `endorse`, `score` (they call the service's write API, design section 9.5) |
 | `tomato seed add NAME[@VERSION]` for a **listed** seed (an alias, a short name, `owner/name`), `--registry`, `--allow-yanked`, `--test` | the snapshot tar for mirrors, the offline key, a warning for a head much older than the clock (design section 9.4) |
 | `--unlisted --git URL` for a seed the registry does not list; a bare unlisted `owner/name` refused with one line; a host shortcut names a listed seed by its repository | an explicit form of an unlisted seed in a `# seeds:` header (design section 19, question 15) |
 | the `# seeds:` header of a single file: listed seeds only | `[git-hosts]` (the user's own shortcuts) |
@@ -172,7 +172,7 @@ A tree has no signatures inside: the head's signature covers the hash of every p
 
 ## The transparency log (D172a)
 
-The registry keeps an **append-only Merkle tree** (RFC 6962 hashing) of every recorded version and every yank, unyank and takedown, and the signed head carries its size and root (`[log]`). The Worker serves the checkpoints, tiles and proofs. Client verification is **stage 10 work**. The exact **proof format and paths are not promised** in 1.x. The client will check (`docs/seed-registry-architecture.md` section 24):
+The registry keeps an **append-only Merkle tree** (RFC 6962 hashing) of every recorded version and every yank, unyank and takedown, and the signed head carries its size and root (`[log]`). The service serves the checkpoints, tiles and proofs. Client verification is **stage 10 work**. The exact **proof format and paths are not promised** in 1.x. The client will check (`docs/seed-registry-architecture.md` section 24):
 
 - **`tomato seed registry update`** keeps the last log head it accepted and, for a larger size, verifies a **consistency proof** from it; a smaller size, the same size with another root, or a head with no log after one with a log is refused (E687) and the old copy keeps working. The first fetch of a registry stores its head.
 - **`tomato seed verify OWNER/NAME@VERSION`** rebuilds the version's leaf from the local index and verifies its **inclusion proof** against the stored head, fetching the proof from the registry (and storing it, so a later offline check works). Offline with no stored proof it says "not checked" and exits with a status that is not success. (`verify` with no argument keeps its meaning: it re-hashes the store against the lock.)
@@ -180,7 +180,7 @@ The registry keeps an **append-only Merkle tree** (RFC 6962 hashing) of every re
 
 ## Errors
 
-E679 the settings (`[registry]`, `[registries.NAME]`, `[aliases]`, a registry name, an index address or a key, the words of `registry`, `alias`, `unalias`; a registry with no key, or the built-in one before the registry has its key); E680 the index (no
+E679 the settings (`[registry]`, `[registries.NAME]`, `[aliases]`, a registry name, an index address or a key, the words of `registry`, `alias`, `unalias`; a registry with no key); E680 the index (no
 `config.toml`, another format, not TOML); E681 `ssh-keygen` is missing; E682 a name or version that the registry does not list (a seed it does not have is unlisted), or a word that is not an alias, a short name or a seed name; E683 requirements that cannot
 all be met; E684 a seed that is not what its entry says, or a lock and an index that disagree about a published version; E685 an owner's malware yank without `--allow-yanked`; E686 the owner's pin changed (`update`); E687 the registry's index cannot be fetched or does
 not verify (a file cannot be read or downloaded, the head is not signed by a key you set, a piece does not match the head's hash, the serial went back); E688 and E689 are retired. E571 is also raised when a name needs a registry and none can be used. E621 is a word
