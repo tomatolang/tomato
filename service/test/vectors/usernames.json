@@ -477,6 +477,26 @@
   },
   {
    "handle_problem": "that name is reserved",
+   "name": "httpserver",
+   "owner_problem": "that name is reserved"
+  },
+  {
+   "handle_problem": "",
+   "name": "httpserverx",
+   "owner_problem": ""
+  },
+  {
+   "handle_problem": "",
+   "name": "httpserver-1",
+   "owner_problem": ""
+  },
+  {
+   "handle_problem": "",
+   "name": "xhttpserver",
+   "owner_problem": ""
+  },
+  {
+   "handle_problem": "that name is reserved",
    "name": "io",
    "owner_problem": "that name is reserved"
   },
@@ -2276,7 +2296,7 @@
    "owner_problem": "a username is 2 to 32 characters"
   }
  ],
- "count": 455,
+ "count": 459,
  "made_by": "tools/make_vectors.tom: handle_problem and owner_problem of compiler/src/manifest.tom and compiler/src/index.tom",
  "rule": "usernames"
 }

@@ -13,7 +13,7 @@ describe('src/rules/reserved-std.ts against std/reserved.txt', () => {
     expect((check as () => boolean)()).toBe(true);
   });
 
-  it('says what the file says: 36 std modules and the planned names, in the file\'s own words', () => {
+  it('says what the file says: the std modules and the planned names, in the file\'s own words', () => {
     const lines = fs.readFileSync(path.join(ROOT, '..', 'std', 'reserved.txt'), 'utf8').split('\n').filter((l) => l.trim() !== '' && !l.startsWith('#'));
     expect(STD_MODULES.length + PLANNED_MODULES.length).toBe(lines.length);
     expect(lines.filter((l) => l.endsWith(' std')).map((l) => l.split(' ')[0])).toEqual([...STD_MODULES]);

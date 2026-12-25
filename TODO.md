@@ -28,9 +28,6 @@
 - Let any and all consume boolean iterators
   Generator expressions now produce iterators for `for` and `list()`. The review's `any(x < 0 for x in xs)` example still needs `any(list(x < 0 for x in xs))` because `any` and `all` take boolean lists. Extend these built-ins with short-circuit iterator consumption as its own API decision.
   Source: [Add missing Python lookalikes](byre-app://task/tsknNvnrvmWxib?server=https://byre-biggie-davis.tailcecab.ts.net)
-- Reserve `httpserver` in the Seeds registry
-  `std/reserved.txt` gained `httpserver` in a0bec2b56, but `service/src/rules/reserved-std.ts` and the registry vectors were not regenerated. The registry source would accept a seed or username with that name, which current clients refuse. The registry vector CI has not passed on main since that commit. Run `node service/tools/sync-reserved.mjs` and regenerate the vectors with `service/tools/make-vectors.mjs`: updating only the vectors would turn CI green without fixing the service. Also run `service/test/node/static/reserved-sync.test.ts` in CI. The live registry needs a separately approved deployment to pick it up.
-  Source: [Reconcile Seeds service TODO](byre-app://task/tskoVB7CjoIGq6?server=https://byre-biggie-davis.tailcecab.ts.net)
 - Let the client install large registry seeds that have no `hash`
   The service leaves `hash` out of an index entry when it did not compute one, by default for a seed over 500 files, and gives only git's `tree` id (`service/src/registry/tree.ts`, `service/src/settings.ts`). The client drops any version without a `hash` (`compiler/src/index.tom`, near line 497), so such a seed can be published but not installed. Accept `tree` alone and check it with git, as D177a in `docs/registry.md` describes.
   Source: [Reconcile Seeds service TODO](byre-app://task/tskoVB7CjoIGq6?server=https://byre-biggie-davis.tailcecab.ts.net)
@@ -40,3 +37,6 @@
 - Finish the registry client checks planned for stage 10
   Still unbuilt from the stage 10 plan in `docs/seed-registry-architecture.md`: asking the registry for a version the local index lacks during `tomato seed add`, transparency-log checks in `registry update` and `tomato seed verify OWNER/NAME@VERSION`, one retry when the index head and signature do not match, reuse of unchanged index pieces, the `[unreachable]` warning and `tomato seed info --online`.
   Source: [Reconcile Seeds service TODO](byre-app://task/tskoVB7CjoIGq6?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Keep existing Seeds accounts working when their name becomes reserved
+  The service uses one check, `handleProblem` in `service/src/rules/names.ts`, both for new usernames and for reading existing `owner/name` values. If std later reserves a name someone already has, `fullName` in `service/src/routes/registry-input.ts` rejects their seeds, and `seedField` in `service/src/translog/leaf.ts` throws, so reviewers cannot yank them, even for malware. Separate "may be registered" from "is a valid existing name", and test a reviewer yank for an owner whose name was reserved later. Tomato clients also refuse such owners (`compiler/src/index.tom`, near line 422), so decide what they should do.
+  Source: [Reserve httpserver in Seeds](byre-app://task/tsk8AKGo2Jx23g?server=https://byre-biggie-davis.tailcecab.ts.net)

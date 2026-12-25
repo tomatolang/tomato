@@ -17,6 +17,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Check the service's reserved names against std/reserved.txt
+        working-directory: service
+        run: |
+          npm ci
+          npx vitest run --project static test/node/static/reserved-sync.test.ts
       - name: Build Tomato from the checked-in bootstrap
         run: clang -O1 -Wno-override-module -o tomato compiler/bootstrap/tomato.ll runtime/tomato_rt.c -pthread -lm -ldl
       - name: Regenerate vectors and check for drift

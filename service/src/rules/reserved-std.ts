@@ -15,6 +15,7 @@ export const STD_MODULES: readonly string[] = [
   'hex',
   'hmac',
   'html',
+  'httpserver',
   'io',
   'itertools',
   'json',

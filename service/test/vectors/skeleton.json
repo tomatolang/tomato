@@ -481,6 +481,26 @@
    "skeleton": "html"
   },
   {
+   "name": "httpserver",
+   "skeleton": "httpserver"
+  },
+  {
+   "name": "httpserver",
+   "skeleton": "httpserver"
+  },
+  {
+   "name": "httpserver",
+   "skeleton": "httpserver"
+  },
+  {
+   "name": "httpserver",
+   "skeleton": "httpserver"
+  },
+  {
+   "name": "httpserver",
+   "skeleton": "httpserver"
+  },
+  {
    "name": "io",
    "skeleton": "io"
   },
@@ -2081,7 +2101,7 @@
    "skeleton": "smtplib"
   }
  ],
- "count": 520,
+ "count": 525,
  "made_by": "tools/make_vectors.tom: this script: an independent implementation of design 1.2 (hyphens dropped first, one pass left to right)",
  "rule": "skeleton"
 }
