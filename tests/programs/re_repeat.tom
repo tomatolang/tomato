@@ -1,0 +1,68 @@
+# re: a repeat of one character, dot, class or category is one step of the matcher (greedy, lazy, and with one possible end).
+# Each line must be what Python's re gives, except the last lines, which are about the step limit.
+from re import compile, Match, RegexError, IGNORECASE, ASCII, DOTALL
+
+def show(m: Match | None) -> str:
+    if m is None:
+        return 'None'
+    parts: list[str] = []
+    for i in range(m.re.groups + 1):
+        parts.append(f'{m.start(i)}-{m.end(i)}' if m.matched(i) else 'x')
+    return ' '.join(parts)
+
+def spans(pattern: str, text: str, flags: int = 0) -> str:
+    parts: list[str] = []
+    for m in compile(pattern, flags).finditer(text):
+        parts.append(show(m))
+    return ', '.join(parts)
+
+@main
+def main():
+    # a literal the item cannot take, one it can, one matched ignoring case, a class, and nothing known after the repeat
+    print(spans('[0-9]+\\.[0-9][0-9]', '12.34 5.6 .78 123.456'), '|', spans('[0-9]+?\\.[0-9]', '12.34 5.6'), '|', spans('a*a', 'aaa ba'))
+    print(spans('.*b', 'abab\nab a'), '|', spans('.*?b', 'abab\nab a'), '|', spans('.*b', 'ab\nab', DOTALL), '|', spans('\\w*K', 'xkk1 k', IGNORECASE))
+    print(spans('\\w+[a-c]', 'xxabz ca'), '|', spans('\\w+?[a-c]', 'xxabz ca'), '|', spans('a+(?:b|c)', 'aab aad ac'), '|', spans('a+?(?:b|)', 'aab'))
+    # minimum and maximum
+    print(spans('a{2,3}', 'a aa aaaaa'), '|', spans('a{2,3}?', 'aaaaa'), '|', spans('a{2,}b', 'ab aaab'), '|', spans('a{,2}b', 'aaab b'), '|', spans('[ab]{3}', 'ababab a'))
+    print(spans('a{2,3}?b', 'ab aab aaaab'), '|', spans('a{0}b', 'ab'), '|', spans('x?y??z', 'xyz z'), '|', spans('\\d{1,3}\\d', '12345 1'))
+    # captures, and captures given back
+    print(spans('(a*)(ab)*(b*)', 'aabb'), '|', spans('(\\w+),(\\d+)', 'ab,12 c,3'), '|', spans('(a+)(a+)(a*)', 'aaaa'), '|', spans('(a+?)(a*?)a$', 'aaaa'))
+    print(spans('(?:(a+)b?)+c', 'aabac ac'), '|', spans('(?:a*)*b', 'aab b'), '|', spans('(?:a*?)+b', 'aab'), '|', spans('(a*)+', 'aa b'), '|', spans('(?:(\\w*?)x){2}', 'axbx'))
+    # assertions, lookarounds and references after a repeat or around it
+    print(spans('a+$', 'aa\naa\n'), '|', spans('\\w+\\b.', 'ab cd'), '|', spans('a+(?=b)', 'aab aa'), '|', spans('a+(?!b)', 'aab aa'), '|', spans('\\w+(?<=a)', 'baab'))
+    print(spans('(?=(\\w+)c)\\w', 'abcd'), '|', spans('(?<=a{2})b', 'aab ab'), '|', spans('(?!\\w+c)\\w+', 'abc'), '|', spans('(a+)\\1b', 'aaaab'), '|', spans('(a+)b\\1', 'aabab'))
+    # case partners, other scripts, ASCII, and pos and endpos inside a run
+    print(spans('k+', 'kK' + chr(8490) + 'x', IGNORECASE), '|', spans('[^k]+', 'aK' + chr(8490) + 'b', IGNORECASE), '|', spans('s+?t', 'S' + chr(383) + 't', IGNORECASE), '|', spans('é*É', 'éÉé', IGNORECASE))
+    print(spans('\\d+', '1٣2'), '|', spans('\\d+', '1٣2', ASCII), '|', spans('[^a]+', 'aé' + chr(128512) + 'a'), '|', spans(chr(128512) + '+', 'a' + chr(128512) * 3))
+    p = compile('a+b?')
+    print(show(p.search('aaab', 1, 3)), '|', show(p.match('aaab', 0, 2)), '|', show(p.fullmatch('aaab', 1)), '|', show(p.fullmatch('aaab', 0, 3)), '|', show(compile('a*?').fullmatch('aaa')))
+    # a search that fails inside a run goes on behind it
+    print(spans('a+c', 'aaab aac'), '|', spans('a*c', 'aaab c'), '|', spans('\\w*?!', 'abc d!'), '|', show(compile('[a-z]+[0-9]').search('a' * 100000 + ' b1')))
+    print(show(compile('\\w+,').search('a' * 100000)), '|', show(compile('(.*)x').search('a' * 100000)), '|', len(compile('.*?,').findall('ab,' * 20000)))
+    # characters that a lazy repeat passes without finding an end are steps, and a repeat counts as its copies in the program
+    try:
+        compile('.*?.*?b').match('a' * 100000)
+        print('limit missed')
+    catch RegexError as e:
+        print(e.id)
+    # an exact count costs no more steps than its copies written out
+    for pattern in ['(?:a{2}|a{2})*b', '(?:a{2}?|a{2}?)*b', '(?:aa|aa)*b']:
+        p = compile(pattern)
+        p.step_limit = 9
+        try:
+            print(show(p.fullmatch('aaaaaa')))
+        catch RegexError as e:
+            print(e.id)
+    # nor does an optional item that is taken and given back
+    p = compile('(?:a?$|a?$|a)*b')
+    p.step_limit = 39
+    try:
+        print(show(p.fullmatch('aaaaaaaa')))
+    catch RegexError as e:
+        print(e.id)
+    for pattern in ['(?:a{1000}){400}', '(?:a{1000}){500}', '(?:a{0,1000}?){300}']:
+        try:
+            compile(pattern)
+            print(pattern, 'ok')
+        catch RegexError as e:
+            print(pattern, e.id)

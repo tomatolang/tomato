@@ -213,6 +213,7 @@ re_errors
 re_limits
 re_corpus
 re_first
+re_repeat
 re_fuzz
 re_scan
 wave2_bytes

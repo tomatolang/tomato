@@ -488,19 +488,35 @@ class _Parser:
 # repetition share one continuation without patch lists.
 class _Compiler:
     nodes: list[int] = []
+    classes: list[list[int]] = []
     code: list[int] = []
     guards: int = 0
+    references: bool = False
+    size: int = 0
+    # which ASCII code points an item accepts, one table for each item that needs one; table 0 is empty (no table)
+    tables: list[list[bool]] = []
+    table_index: dict[tuple[int, int, int], int] = {}
 
     @init
-    def make(self, nodes: list[int]):
+    def make(self, nodes: list[int], classes: list[list[int]]):
         self.nodes = nodes
+        self.classes = classes
         self.code = []
+        self.tables = [[]]
+        self.table_index = {}
+
+    # nested counted repeats multiply, so the size of the whole program is limited as well
+    def charge(self, instructions: int):
+        self.size += instructions
+        if self.size > 500000:
+            raise RegexError('pattern is too large', 0, 'E491')
 
     def emit(self, op: int, a: int = 0, b: int = 0, flags: int = 0) -> int:
+        self.charge(1)
+        return self.place(op, a, b, flags)
+
+    def place(self, op: int, a: int = 0, b: int = 0, flags: int = 0) -> int:
         at = len(self.code) // 4
-        # nested counted repeats multiply, so the size of the whole program is limited as well
-        if at >= 500000:
-            raise RegexError('pattern is too large', 0, 'E491')
         self.code.extend([op, a, b, flags])
         return at
 
@@ -558,6 +574,64 @@ class _Compiler:
             return self.nodes[at + 3] == 0 or self.nullable(a)
         return True
 
+    # The table of an item (see _accepts); 0 for the items that are decided faster without one.
+    def table(self, kind: int, a: int, flags: int) -> int:
+        if kind == 2 or (kind == 1 and (flags & IGNORECASE) == 0):
+            return 0
+        key: tuple[int, int, int] = (kind, a, flags)
+        if key not in self.table_index:
+            table: list[bool] = []
+            for c in range(128):
+                table.append(_equal(c, a, flags) if kind == 1 else (_class_match(self.classes[a], c, flags) if kind == 3 else _category(c, a, flags)))
+            self.table_index[key] = len(self.tables)
+            self.tables.append(table)
+        return self.table_index[key]
+
+    # A repeat of an item that takes exactly one character is one step of the matcher (see _run), as Python's REPEAT_ONE is. It
+    # takes three instructions in a row:
+    #     what the character after the repeat has to be: an item, or kind 0 when that is not known
+    #     the repeated item
+    #     the repeat: 15 greedy, 16 lazy or 17 single; minimum, next instruction, maximum (-1 for none)
+    # A single repeat can end in one place only, so it never leaves a choice behind.
+    def repeat_one(self, item: int, next: int, lo: int, hi: int, lazy: bool) -> int:
+        kind = self.nodes[item * 6]
+        a = self.nodes[item * 6 + 1]
+        flags = self.nodes[item * 6 + 3]
+        # it counts as the copies it stands for, so the size limit does not depend on what is repeated
+        self.charge(lo + 3 if hi < 0 else lo + (hi - lo) * 2)
+        table = self.table(kind, a, flags)
+        # find the item that has to match right after the repeat, passing over the steps that take no characters; only so many of
+        # them, since thousands of repeats can share one long tail (not knowing what follows is always right, only slower)
+        pc = next
+        op = self.code[pc * 4]
+        looked = 0
+        while looked < 32 and (op == 8 or op == 12 or op == 14 or op == 4 or op == 10):
+            pc = self.code[pc * 4 + 2]
+            op = self.code[pc * 4]
+            looked += 1
+        if (op == 15 or op == 16 or op == 17) and self.code[pc * 4 + 1] > 0:
+            pc -= 1
+            op = self.code[pc * 4]
+        single = False
+        if op == 1 or op == 2 or op == 3 or op == 9:
+            want = self.code[pc * 4 + 1]
+            want_flags = self.code[pc * 4 + 3]
+            self.place(op, want, self.table(op, want, want_flags), want_flags)
+            # when the item never takes the literal that follows ([0-9]+[.]), the literal can only be where the run ends
+            if op == 1 and (want_flags & IGNORECASE) == 0:
+                single = not _accepts(kind, a, flags, self.tables[table], self.classes, want)
+        else:
+            self.place(0)
+            # a greedy repeat at the end of the pattern: when the longest run is not a match, no shorter one is
+            pc = next
+            looked = 0
+            while looked < 32 and self.code[pc * 4] == 8:
+                pc = self.code[pc * 4 + 2]
+                looked += 1
+            single = self.code[pc * 4] == 0 and not lazy
+        self.place(kind, a, table, flags)
+        return self.place(17 if single else (16 if lazy else 15), lo, next, hi)
+
     def build(self, index: int, next: int) -> int:
         at = index * 6
         kind = self.nodes[at]
@@ -567,6 +641,8 @@ class _Compiler:
         if kind == 0:
             return next
         if kind == 1 or kind == 2 or kind == 3 or kind == 4 or kind == 9 or kind == 11:
+            if kind == 11:
+                self.references = True
             return self.emit(kind, a, next, flags)
         if kind == 5:
             right = self.build(b, next)
@@ -583,6 +659,9 @@ class _Compiler:
             lo = self.nodes[at + 3]
             hi = self.nodes[at + 4]
             lazy = self.nodes[at + 5] != 0
+            body = self.nodes[a * 6]
+            if (body == 1 or body == 2 or body == 3 or body == 9) and hi != 0 and not (lo == 1 and hi == 1):
+                return self.repeat_one(a, next, lo, hi, lazy)
             result = next
             if hi < 0:
                 branch = self.emit(6)
@@ -722,21 +801,111 @@ def _class_match(spec: list[int], c: int, flags: int) -> bool:
         i += 2
     return not found if spec[0] != 0 else found
 
+# Does a one-character item (kind 1 a character, 2 a dot, 3 a class, 9 a category) take the code point c? The table answers for
+# ASCII; it is empty for a dot and for a character that is not matched ignoring case.
+def _accepts(kind: int, a: int, flags: int, table: list[bool], classes: list[list[int]], c: int) -> bool:
+    if kind == 2:
+        return c != 10 or (flags & DOTALL) != 0
+    if len(table) == 0:
+        return c == a
+    if c < 128:
+        return table[c]
+    if kind == 1:
+        return _equal(c, a, flags)
+    if kind == 3:
+        return _class_match(classes[a], c, flags)
+    return _category(c, a, flags)
+
+# the end of the run of characters from start that the item at code[at] takes, at most stop
+def _run_end(code: list[int], at: int, tables: list[list[bool]], classes: list[list[int]], chars: list[int], start: int, stop: int) -> int:
+    kind = code[at]
+    a = code[at + 1]
+    flags = code[at + 3]
+    table = tables[code[at + 2]]
+    i = start
+    if kind == 2:
+        if (flags & DOTALL) != 0:
+            return stop
+        while i < stop and chars[i] != 10:
+            i += 1
+    elif len(table) == 0:
+        while i < stop and chars[i] == a:
+            i += 1
+    else:
+        while i < stop:
+            c = chars[i]
+            if c < 128:
+                if not table[c]:
+                    break
+            elif not _accepts(kind, a, flags, table, classes, c):
+                break
+            i += 1
+    return i
+
+# the last position from last down to first where the item at code[at] takes the character, or -1; any position does when the
+# item is of kind 0
+def _last_place(code: list[int], at: int, tables: list[list[bool]], classes: list[list[int]], chars: list[int], first: int, last: int, endpos: int) -> int:
+    kind = code[at]
+    if kind == 0:
+        return last if last >= first else -1
+    a = code[at + 1]
+    flags = code[at + 3]
+    table = tables[code[at + 2]]
+    i = min(last, endpos - 1)
+    if kind == 1 and len(table) == 0:
+        while i >= first and chars[i] != a:
+            i -= 1
+    else:
+        while i >= first and not _accepts(kind, a, flags, table, classes, chars[i]):
+            i -= 1
+    return i if i >= first else -1
+
+# the first position from start where what follows a lazy repeat can match, taking a character of the repeated item to pass each
+# position before it; the repeat ends at stop at the latest. When there is none the result is -1 - i, where i is how far it looked
+# (the caller charges those characters as steps, so that the step limit bounds a scan that finds nothing). at is the byte offset of the item that follows; the repeated
+# item is the instruction after it.
+def _next_place(code: list[int], at: int, tables: list[list[bool]], classes: list[list[int]], chars: list[int], start: int, stop: int, endpos: int) -> int:
+    kind = code[at]
+    if kind == 0:
+        return start
+    a = code[at + 1]
+    flags = code[at + 3]
+    table = tables[code[at + 2]]
+    item = code[at + 4]
+    item_a = code[at + 5]
+    item_flags = code[at + 7]
+    item_table = tables[code[at + 6]]
+    i = start
+    while i < endpos:
+        c = chars[i]
+        if _accepts(kind, a, flags, table, classes, c):
+            return i
+        if i >= stop or not _accepts(item, item_a, item_flags, item_table, classes, c):
+            return -1 - i
+        i += 1
+    return -1 - i
+
+# What the attempts of one call share: the steps, and the stack of choices, which is empty between attempts and keeps its memory.
 class _Budget:
     steps: int = 0
     limit: int = 0
+    stack: list[int] = []
 
     @init
     def make(self, limit: int):
         self.limit = limit
+        self.stack = []
 
 # Returns the capture slots, or an empty list when no path matches. Every choice
 # stores a complete snapshot, so captures and loop guards are restored on failure.
-def _run(code: list[int], classes: list[list[int]], entry: int, chars: list[int], start: int, endpos: int, groups: int, guards: int, full: bool, nonempty: bool, budget: _Budget) -> list[int]:
+# A choice on the stack is three integers and the slots: where to go on, the position, and -1. For a repeat of one item (see
+# repeat_one) the three are the repeat, the next position to try and the last one there is: one entry stands for every length
+# the repeat can still take.
+def _run(code: list[int], classes: list[list[int]], tables: list[list[bool]], entry: int, chars: list[int], start: int, endpos: int, groups: int, guards: int, full: bool, nonempty: bool, budget: _Budget) -> list[int]:
     slots: list[int] = []
     for i in range((groups + 1) * 2 + guards):
         slots.append(-1)
-    stack: list[int] = []
+    stack = budget.stack
     pc = entry
     pos = start
     steps = budget.steps
@@ -751,9 +920,21 @@ def _run(code: list[int], classes: list[list[int]], entry: int, chars: list[int]
         b = code[at + 2]
         flags = code[at + 3]
         failed = False
-        if op == 0:
+        # the most frequent instruction is decided first
+        if op == 1:
+            if pos < endpos and (chars[pos] == a or (flags != 0 and _equal(chars[pos], a, flags))):
+                pos += 1
+                pc = b
+            else:
+                failed = True
+        elif op == 8:
+            slots[a] = pos
+            pc = b
+        elif op == 0:
             if (not full or pos == endpos) and (not nonempty or pos != start):
                 budget.steps = steps
+                while len(stack) > 0:
+                    stack.pop()
                 return slots
             failed = True
         elif op == 10:
@@ -767,6 +948,7 @@ def _run(code: list[int], classes: list[list[int]], entry: int, chars: list[int]
             else:
                 stack.append(-(b * 4 + kind))
                 stack.append(pos)
+                stack.append(-1)
                 stack.extend(slots)
                 steps += len(slots) // 8      # a choice copies every capture slot, so it costs more than one step when there are many groups
                 if kind >= 3:
@@ -783,6 +965,7 @@ def _run(code: list[int], classes: list[list[int]], entry: int, chars: list[int]
                 for i in range(len(slots)):
                     old.append(stack.pop())
                 old.reverse()
+                stack.pop()
                 saved_pos = stack.pop()
                 marker = stack.pop()
                 if marker < 0:
@@ -800,12 +983,55 @@ def _run(code: list[int], classes: list[list[int]], entry: int, chars: list[int]
         elif op == 6:
             stack.append(b)
             stack.append(pos)
+            stack.append(-1)
             stack.extend(slots)
             steps += len(slots) // 8
             pc = a
-        elif op == 8:
-            slots[a] = pos
-            pc = b
+        elif op >= 15:
+            # a repeat of one item: a is the minimum, flags the maximum; a character costs a step, once when it is counted and
+            # once when the repeat gives it back; an exact count ({n}) costs its characters and nothing for itself, as n copies
+            # of the item would, so that it never needs a higher step limit than they do
+            stop = endpos if flags < 0 or flags > endpos - pos else pos + flags
+            least = pos + a
+            place = -1
+            rest = -1
+            if least > endpos:
+                failed = True
+            elif op == 16:
+                reached = _run_end(code, at - 4, tables, classes, chars, pos, least)
+                if reached == least:
+                    if flags == a:
+                        steps -= 1
+                    place = _next_place(code, at - 8, tables, classes, chars, least, stop, endpos)
+                    reached = place if place >= 0 else -1 - place
+                steps += reached - pos
+                if place >= 0:
+                    if place < stop:
+                        rest = stop
+                        stack.append(pc)
+                        stack.append(place)
+                else:
+                    failed = True
+            else:
+                end = _run_end(code, at - 4, tables, classes, chars, pos, stop)
+                steps += end - pos
+                if end >= least:
+                    if flags == a:
+                        steps -= 1
+                    place = _last_place(code, at - 8, tables, classes, chars, end if op == 17 else least, end, endpos)
+                if place < 0:
+                    failed = True
+                elif op == 15 and place > least:
+                    rest = least
+                    stack.append(pc)
+                    stack.append(place - 1)
+            if rest >= 0:
+                stack.append(rest)
+                stack.extend(slots)
+                steps += len(slots) // 8
+            if not failed:
+                pos = place
+                pc = b
         elif op == 14:
             slots[(groups + 1) * 2 + a] = -1
             pc = b
@@ -858,9 +1084,7 @@ def _run(code: list[int], classes: list[list[int]], entry: int, chars: list[int]
         else:
             c = chars[pos]
             valid = False
-            if op == 1:
-                valid = _equal(c, a, flags)
-            elif op == 2:
+            if op == 2:
                 valid = c != 10 or (flags & DOTALL) != 0
             elif op == 3:
                 valid = _class_match(classes[a], c, flags)
@@ -876,8 +1100,44 @@ def _run(code: list[int], classes: list[list[int]], entry: int, chars: list[int]
                 if len(stack) == 0:
                     budget.steps = steps
                     return []
+                top = len(stack) - len(slots)
+                rest = stack[top - 1]
+                if rest >= 0:
+                    # a repeat of one item: go on from the next length it can take, and keep the entry while others remain
+                    pc = stack[top - 3]
+                    pos = stack[top - 2]
+                    at = pc * 4
+                    place = -1
+                    if code[at] == 15:
+                        place = _last_place(code, at - 8, tables, classes, chars, rest, pos, endpos)
+                        # the lengths that were passed over cost a step each; what is tried after this one counts for itself
+                        steps += pos - place if place >= 0 else pos - rest + 1
+                        more = place > rest
+                        stack[top - 2] = place - 1
+                    else:
+                        steps += 1
+                        if _run_end(code, at - 4, tables, classes, chars, pos, pos + 1) > pos:
+                            place = _next_place(code, at - 8, tables, classes, chars, pos + 1, rest, endpos)
+                            steps += (place if place >= 0 else -1 - place) - pos - 1
+                        more = place >= 0 and place < rest
+                        stack[top - 2] = place
+                    if more:
+                        for i in range(len(slots)):
+                            slots[i] = stack[top + i]
+                    else:
+                        for i in range(len(slots) - 1, -1, -1):
+                            slots[i] = stack.pop()
+                        stack.pop()
+                        stack.pop()
+                        stack.pop()
+                    if place < 0:
+                        continue
+                    pos = place
+                    pc = code[at + 2]
+                    break
                 for i in range(len(slots) - 1, -1, -1):
                     slots[i] = stack.pop()
+                stack.pop()
                 pos = stack.pop()
                 pc = stack.pop()
                 if pc >= 0:
@@ -935,6 +1195,11 @@ def _first_chars(code: list[int], classes: list[list[int]], entry: int, table: l
         elif op == 6:
             work.append(a)
             work.append(b)
+        elif op >= 15:
+            # a repeat of one item, which is the instruction before it
+            work.append(pc - 1)
+            if a == 0:
+                work.append(b)
         elif op == 1:
             for c in range(128):
                 if _equal(c, a, flags):
@@ -1036,12 +1301,14 @@ export class Pattern:
     step_limit: int = 20000000
     private code: list[int] = []
     private classes: list[list[int]] = []
+    private tables: list[list[bool]] = []
     private entry: int = 0
     private guards: int = 0
     private prefix: list[int] = []
     private literal: str = ''
     private first: list[bool] = []
     private first_kind: int = -1
+    private leading: int = -1
     private cached_text: str = ''
     private cached_chars: list[int] = []
     private cached: bool = False
@@ -1053,13 +1320,14 @@ export class Pattern:
         self.pattern = pattern
         parser = _Parser(pattern, flags)
         root = parser.parse()
-        compiler = _Compiler(parser.nodes)
+        compiler = _Compiler(parser.nodes, parser.classes)
         end = compiler.emit(0)
         close = compiler.emit(8, 1, end)
         body = compiler.build(root, close)
         self.entry = compiler.emit(8, 0, body)
         self.code = compiler.code
         self.classes = parser.classes
+        self.tables = compiler.tables
         self.guards = compiler.guards
         self.groups = parser.groups
         self.groupindex = parser.groupindex
@@ -1072,6 +1340,14 @@ export class Pattern:
                 pc = self.code[pc * 4 + 2]
             elif op == 1 and (self.code[pc * 4 + 3] & IGNORECASE) == 0:
                 prefix.append(self.code[pc * 4 + 1])
+                pc = self.code[pc * 4 + 2]
+            elif op >= 15 and self.code[pc * 4 - 4] == 1 and (self.code[pc * 4 - 1] & IGNORECASE) == 0:
+                # a repeated character: the copies it has to have, and what follows when it cannot have more
+                least = self.code[pc * 4 + 1]
+                for i in range(least):
+                    prefix.append(self.code[pc * 4 - 3])
+                if self.code[pc * 4 + 3] != least:
+                    break
                 pc = self.code[pc * 4 + 2]
             else:
                 break
@@ -1088,6 +1364,13 @@ export class Pattern:
         self.first_kind = _first_chars(self.code, self.classes, self.entry, self.first)
         if self.first_kind == 1 and False not in self.first:
             self.first_kind = -1
+        # a pattern that begins with a repeat of one item without a maximum: the item, for locate; a group reference can make a
+        # match depend on where the repeat started
+        pc = self.entry
+        while self.code[pc * 4] == 8:
+            pc = self.code[pc * 4 + 2]
+        if self.code[pc * 4] >= 15 and self.code[pc * 4 + 3] < 0 and not compiler.references:
+            self.leading = pc * 4 - 4
 
     # match, search and fullmatch keep the code points of the last text they saw, so a loop that advances `pos` over one
     # text converts it once instead of once per call
@@ -1113,11 +1396,15 @@ export class Pattern:
                 candidate = _find_first(chars, self.first, self.first_kind == 1, candidate, endpos)
                 if candidate < 0:
                     break
-            slots = _run(self.code, self.classes, self.entry, chars, candidate, endpos, self.groups, self.guards, full, nonempty, budget)
+            slots = _run(self.code, self.classes, self.tables, self.entry, chars, candidate, endpos, self.groups, self.guards, full, nonempty, budget)
             if len(slots) != 0:
                 return Match(text, pos, endpos, self, slots)
             if not scan:
                 break
+            if self.leading >= 0:
+                # every place where the leading repeat could end was tried; a start further on in the same run of characters can
+                # only end it in one of those places, so the search goes on behind the run
+                candidate = _run_end(self.code, self.leading, self.tables, self.classes, chars, candidate, endpos)
             candidate += 1
         return None
 
