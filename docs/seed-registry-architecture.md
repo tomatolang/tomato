@@ -705,8 +705,8 @@ When an ordinary mailbox limit blocks email sign-in, a browser that confirmed a 
 - **The cap:** an account may hold at most `package_cap` (default **25**; **a server setting, not a promise**) seeds in the states `pending`, `active` or `suspended`
   (a `withdrawn` seed does not count). **The cap counts the account's seeds however the account was made**: by email link, passkey or a provider (D170a). `accounts.package_cap_override` lets a reviewer set another number for one account.
 - **Past the cap, the listing is refused** with HTTP 403 and
-  `{"error":"package_cap_reached","cap":25,"used":25,"verify_url":"https://seeds.tomatolang.com/account/verify"}`. The command prints one line that says how to ask:
-  `You have 25 seeds, the most an unverified account may list. To list more, ask a person to verify the account: tomato seed verify-request, or https://seeds.tomatolang.com/account/verify.`
+  `{"error":"package_cap_reached","cap":25,"used":25,"verify_url":"https://seeds.tomatolang.com/account/verification"}`. The command prints one line that says how to ask:
+  `You have 25 seeds, the most an unverified account may list. To list more, ask a person to verify the account at https://seeds.tomatolang.com/account/verification.`
 - **A verified account** has `verified_cap` (setting; default 500, and `package_cap_override` beyond). Verification **lifts the cap only**; it does not exempt anyone from the other rules.
 - **The request.** The owner opens a **verification request** on the website or with `tomato seed verify-request` (which sends the same form) and submits **whatever
   evidence they have and choose to give**, any of: a link to a known profile or site; **a domain they control** (the registry offers a challenge string to put at

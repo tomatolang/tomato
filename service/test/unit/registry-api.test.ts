@@ -181,14 +181,21 @@ describe('registry routes', () => {
   });
 
   it('enforces the default cap and a live setting change, and lifts the cap after verification', async () => {
-    const h = harness();
-    const { username, write } = await signedIn(h);
+    const h = harness({ settings: { 'turnstile.site_key': TURNSTILE_TEST_SITEKEY_PASS } });
+    const { username, b, write } = await signedIn(h);
     const account = (await one<{ id: number }>('SELECT id FROM accounts WHERE username = ?', username))!;
     const stmt = 'INSERT INTO seeds (owner_id, name, name_key, git_url, read_url, created_at) VALUES (?, ?, ?, ?, ?, 1)';
     await h.env.DB.batch(Array.from({ length: 25 }, (_, i) => h.env.DB.prepare(stmt).bind(account.id, `fixture-${i}`, `fixture_${i}`, GIT, GIT)));
     const res = await write('POST', '/seeds', { name: 'cap-fixture', git: GIT });
     expectStatus(res, 403, h);
-    expect(await res.json()).toMatchObject({ error: 'package_cap_reached', cap: 25, used: 25, verify_url: `${ORIGIN}/account/verify` });
+    const refused = await res.json() as { verify_url: string };
+    expect(refused).toMatchObject({
+      error: 'package_cap_reached', cap: 25, used: 25, verify_url: `${ORIGIN}/account/verification`,
+      message: `You have 25 seeds, the most an unverified account may list. To list more, ask a person to verify the account at ${ORIGIN}/account/verification.`,
+    });
+    const page = await b.get(new URL(refused.verify_url).pathname);
+    expectStatus(page, 200, h);
+    expect(await page.text()).toContain('Send verification request');
     await h.env.DB.prepare('UPDATE accounts SET verified_at = 100 WHERE id = ?').bind(account.id).run();
     expectStatus(await write('POST', '/seeds', { name: 'cap-fixture', git: GIT }), 202, h);
     await h.env.DB.prepare('UPDATE accounts SET verified_at = NULL WHERE id = ?').bind(account.id).run();

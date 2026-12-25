@@ -31,12 +31,15 @@
 - Let the client install large registry seeds that have no `hash`
   The service leaves `hash` out of an index entry when it did not compute one, by default for a seed over 500 files, and gives only git's `tree` id (`service/src/registry/tree.ts`, `service/src/settings.ts`). The client drops any version without a `hash` (`compiler/src/index.tom`, near line 497), so such a seed can be published but not installed. Accept `tree` alone and check it with git, as D177a in `docs/registry.md` describes.
   Source: [Reconcile Seeds service TODO](byre-app://task/tskoVB7CjoIGq6?server=https://byre-biggie-davis.tailcecab.ts.net)
-- Fix the verification link in the Seeds seed-limit error
-  The error for an account at its seed limit links to `/account/verify`, which returns 404 on the live site. The page is `/account/verification`. Fix `capError` in `service/src/routes/registry-seeds.ts` and the expected address in `service/test/unit/registry-api.test.ts`. The same message suggests `tomato seed verify-request`, which does not exist yet. The live registry needs a separately approved deployment to pick it up.
-  Source: [Reconcile Seeds service TODO](byre-app://task/tskoVB7CjoIGq6?server=https://byre-biggie-davis.tailcecab.ts.net)
 - Finish the registry client checks planned for stage 10
   Still unbuilt from the stage 10 plan in `docs/seed-registry-architecture.md`: asking the registry for a version the local index lacks during `tomato seed add`, transparency-log checks in `registry update` and `tomato seed verify OWNER/NAME@VERSION`, one retry when the index head and signature do not match, reuse of unchanged index pieces, the `[unreachable]` warning and `tomato seed info --online`.
   Source: [Reconcile Seeds service TODO](byre-app://task/tskoVB7CjoIGq6?server=https://byre-biggie-davis.tailcecab.ts.net)
 - Keep existing Seeds accounts working when their name becomes reserved
   The service uses one check, `handleProblem` in `service/src/rules/names.ts`, both for new usernames and for reading existing `owner/name` values. If std later reserves a name someone already has, `fullName` in `service/src/routes/registry-input.ts` rejects their seeds, and `seedField` in `service/src/translog/leaf.ts` throws, so reviewers cannot yank them, even for malware. Separate "may be registered" from "is a valid existing name", and test a reviewer yank for an owner whose name was reserved later. Tomato clients also refuse such owners (`compiler/src/index.tom`, near line 422), so decide what they should do.
   Source: [Reserve httpserver in Seeds](byre-app://task/tsk8AKGo2Jx23g?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Return people to the page they asked for after signing in to Seeds
+  A signed-out visitor who opens an account page, such as the `/account/verification` link in the seed-limit error, is sent to plain `/signin` (`service/src/routes/guard.ts`) and lands on `/account` afterwards. Someone publishing with a token is likely to hit this. Remember the requested page through every sign-in method, and accept only paths on the site itself.
+  Source: [Seed-limit verification link](byre-app://task/tskPq65iQCLn50?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Correct the seed-limit error for accounts that are already verified
+  `capError` in `service/src/routes/registry-seeds.ts` tells an already verified account at its limit to ask a person to verify it. Approving another request does not raise the limit; a reviewer must set a higher one separately (`service/src/review/queues.ts`). Say how a verified account can ask for a higher limit.
+  Source: [Seed-limit verification link](byre-app://task/tskPq65iQCLn50?server=https://byre-biggie-davis.tailcecab.ts.net)

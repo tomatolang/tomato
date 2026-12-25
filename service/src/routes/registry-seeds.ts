@@ -72,9 +72,9 @@ export async function capOf(r: Req, accountId: number) {
 
 async function capError(r: Req, accountId: number) {
   const { limit, used, verified } = await capOf(r, accountId);
-  const url = `${r.svc.settings.get('site_origin')}/account/verify`;
+  const url = `${r.svc.settings.get('site_origin')}/account/verification`;
   return apiError('package_cap_reached',
-    `You have ${used} seeds, the most ${verified ? 'this' : 'an unverified'} account may list. To list more, ask a person to verify the account: tomato seed verify-request, or ${url}.`,
+    `You have ${used} seeds, the most ${verified ? 'this' : 'an unverified'} account may list. To list more, ask a person to verify the account at ${url}.`,
     { cap: limit, used, verify_url: url },
   );
 }
