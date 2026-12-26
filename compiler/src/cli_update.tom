@@ -13,7 +13,7 @@ from ospath import isfile, isdir, islink, dirname
 from cli_term import Settings, die, die_usage
 from manifest import compare_versions
 from cli_sys import which, mkdtemp, mkdtemp_in, rmtree, physical_dir, sha256_file, untar_gz, download, fetch_text, watch_signals, run_nested, exe_path, check_folder_variables
-from cli_install import Source, install_tree, package_binary, read_version, swap_dirs, clean_leftovers, is_install_program
+from cli_install import Source, install_tree, package_binary, read_version, swap_dirs, clean_leftovers, finish_backup, is_install_program
 
 def getenv_or(name: str, default: str) -> str:
     v = os.getenv(name)
@@ -127,6 +127,7 @@ export async def update_command(s: Settings, words: list[str], home: str, versio
         if minor or pre:
             die(s, 'tomato update --rollback takes no other option')
         watch_signals()
+        finish_backup(s, th)
         return rollback(s, th)
     url = getenv_or('TOMATO_UPDATE_URL', 'https://tomato.davismcd.com/latest.json')
     pre_url = getenv_or('TOMATO_UPDATE_PRE_URL', 'https://tomato.davismcd.com/latest-pre.json')
@@ -136,6 +137,7 @@ export async def update_command(s: Settings, words: list[str], home: str, versio
     # everything is downloaded and checked in a temporary folder, which goes on any exit or error. The install itself is replaced as a whole
     # (cli_install.tom: staged beside the old one, run, then one swap), so an update that fails or is interrupted leaves the old install as it was.
     watch_signals()
+    finish_backup(s, th)
     work = mkdtemp('tomato-update-')
     try:
         # the site's own HTTPS may not be ready (GitHub issues its certificate after DNS is set up), so fall back to the same manifest attached

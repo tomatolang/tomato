@@ -29,7 +29,7 @@ export class Source:
     version: str = ''
 
 # the options of the tests (TOMATO_INSTALL_TEST, words separated by commas): no-exchange (swap with two renames, as on a file system that
-# cannot exchange), fail-rename (the second of those renames fails)
+# cannot exchange), fail-rename (the second of those renames fails), fail-drop and fail-previous (backup rotation)
 def test_option(word: str) -> bool:
     given = os.getenv('TOMATO_INSTALL_TEST')
     return given is not None and word in given.split(',')
@@ -178,17 +178,59 @@ export def swap_dirs(th: str, a: str, b: str):
         os.rename(spare, a)
         raise
 
-# the old install becomes `previous`; the one that was there goes. Failing here is not a failure of the install (the new one is in place).
-def keep_previous(th: str, lies: str, drop: str):
-    if lies == '':
-        return
+# The marker travels with the new install in the swap. Only a committed swap can
+# leave it in native. Finish its two renames before cleanup or choosing a rollback
+# target, even when the installer exited between the two steps.
+const PENDING = '.pending-backup.'
+
+def keep_previous(s: Settings, th: str, pid: str):
     prev = th + '/previous'
+    drop = th + '/.native.drop.' + pid
+    lies = th + '/.native.old.' + pid
+    if not exists(lies) and not islink(lies):
+        lies = th + '/.native.new.' + pid
+    older = ''
+    if exists(drop) or islink(drop):
+        older = drop
     try:
-        if exists(prev) or islink(prev):
-            os.rename(prev, drop)
-        os.rename(lies, prev)
-    catch IOError:
-        pass
+        if exists(lies) or islink(lies):
+            if exists(prev) or islink(prev):
+                if older != '':
+                    die(s, f'cannot rotate backups: check {lies}, {prev} and {drop}')
+                older = prev
+                if test_option('fail-drop'):
+                    raise IOError('stand-in failure', 'E515')
+                os.rename(prev, drop)
+                older = drop
+            if test_option('fail-previous'):
+                raise IOError('stand-in failure', 'E515')
+            os.rename(lies, prev)
+            lies = prev
+        else:
+            # Interrupted after promotion but before removing the marker.
+            if not exists(prev) and not islink(prev):
+                die(s, f'cannot find the replaced install in {th}: leaving backups untouched')
+            lies = prev
+        os.remove(th + '/native/' + PENDING + pid)
+    catch IOError as e:
+        extra = f', older backup at {older}' if older != '' else ''
+        die(s, f'new install active at {th}/native but backup rotation failed: replaced install at {lies}{extra} ({e.message}). Retry tomato update --rollback to restore the replaced install')
+    rmtree(drop)
+
+export def finish_backup(s: Settings, th: str):
+    native = th + '/native'
+    if not isdir(native):
+        return
+    try:
+        for name in os.listdir(native):
+            if name.startswith(PENDING):
+                pid = name[len(PENDING):]
+                if pid.isdigit():
+                    if int(pid) != os.getpid() and pid_alive(int(pid)):
+                        die(s, f'backup rotation in progress in {th}')
+                    keep_previous(s, th, pid)
+    catch IOError as e:
+        die(s, f'cannot check for pending backups in {native}: {e.message}')
 
 # Writes the whole install into `stage` from a package or checkout. Any failure to write (a full disk, a folder that cannot be written) is an IOError.
 def populate(src: Source, stage: str, with_edit: bool):
@@ -288,9 +330,9 @@ export def install_tree(s: Settings, src: Source, th: str, bindir: str):
     pid = os.getpid()
     stage = f'{th}/.native.new.{pid}'
     old = f'{th}/.native.old.{pid}'
-    drop = f'{th}/.native.drop.{pid}'
     native = th + '/native'
     smoke = ''
+    owns_stage = False
     try:
         try:
             os.makedirs(th, True)
@@ -300,9 +342,11 @@ export def install_tree(s: Settings, src: Source, th: str, bindir: str):
             die(s, f'cannot make {e.message}')
         if isdir(bindir + '/tomato') and not islink(bindir + '/tomato'):
             die(s, f'{bindir}/tomato is a folder, so the tomato link cannot go there: move it away, or set TOMATO_BIN to another folder')
+        finish_backup(s, th)
         clean_leftovers(th)
         try:
             os.mkdir(stage)
+            owns_stage = True
         catch IOError:
             die(s, f'cannot write to {th}: the install is replaced as a whole, so the folder needs to be writable')
         try:
@@ -311,18 +355,20 @@ export def install_tree(s: Settings, src: Source, th: str, bindir: str):
             die(s, f'cannot write the new install in {th}: {e.message}')
         smoke = smoke_test(s, stage, src.version, work)
         check_signals()
-        lies = ''
         try:
+            if exists(native) or islink(native):
+                os.write_text(stage + '/' + PENDING + str(pid), '')
             lies = swap_in(th, stage, native, old)
+            owns_stage = False
         catch IOError as e:
             die(s, f'cannot put the new install in place: the old one is kept ({e.message})')
-        keep_previous(th, lies, drop)
+        if lies != '':
+            keep_previous(s, th, str(pid))
     finally:
-        # the staged folder (the old install, after an exchange), the old install moved aside and the dropped previous one all go; a first
-        # install has none of them
-        rmtree(stage)
-        rmtree(old)
-        rmtree(drop)
+        # After a swap the stage may hold the only copy of the replaced install.
+        # Only keep_previous may dispose of a backup.
+        if owns_stage:
+            rmtree(stage)
         rmtree(work)
     print(f'installed to {native}')
     link_command(s, native, bindir)

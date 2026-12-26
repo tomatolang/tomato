@@ -333,3 +333,58 @@ async def atomic_update(r: Run, t: Test):
         res = await sig_run(r, t, sg, [rh + '/bin/tomato', 'run', t.work + '/p.tom'], env)
         want = '7' if sg == 'INT' else '143'
         t.check('run: ' + sg + ' while the program runs: status ' + want + ', the program stopped, no temporary folder left', want + '  yes', str(res.rc) + ' ' + lsa(s.tmpd, False) + ' ' + res.gone)
+    await backup_rotation(r, t, s)
+
+# Three runnable generations, distinguished by VERSION. Exercise the installed
+# updater, including an equal-version retry that would otherwise do no work.
+async def backup_rotation(r: Run, t: Test, s: Setup):
+    v = cat('VERSION')
+    arc = t.work + '/rotation'
+    root = arc + '/tomato-' + v
+    pre = root + '/prebuilt/' + plat()
+    host.make_dir(pre)
+    host.make_dir(root + '/std')
+    os.copy(r.shared + '/c1/tomato', pre + '/tomato')    # allow: unstable
+    os.write_text(root + '/VERSION', v + '\n')
+    archive = arc + '/release.tar.gz'
+    _tar = await host.run(['tar', '-czf', archive, '-C', arc, 'tomato-' + v], r.root, None, r.cpu_of(t))
+    os.write_text(arc + '/manifest', manifest(v, 'file://' + archive, host.sha256_files([archive])[0]))
+    env = base_env(r, t, s)
+    env['TOMATO_UPDATE_URL'] = 'file://' + arc + '/manifest'
+    env['TOMATO_UPDATE_ALLOW_ANY_URL'] = '1'
+    env['TOMATO_HOME'] = s.th
+    env['TOMATO_BIN'] = t.work + '/b'
+    env['FAKE_PROGRAM'] = 'echo "hello from the new tomato"'
+    exe = s.th + '/native/bin/tomato'
+    out = t.work + '/rotation.out'
+    for mode in ['exchange', 'no-exchange']:
+        for fault in ['fail-drop', 'fail-previous']:
+            label = 'backup rotation ' + mode + ' ' + fault
+            host.rmtree(s.th)
+            for name in ['previous', 'native']:
+                folder = s.th + '/' + name
+                host.make_dir(folder + '/bin')
+                os.copy(r.shared + '/c1/tomato', folder + '/bin/tomato')    # allow: unstable
+                os.write_text(folder + '/VERSION', '0.1\n' if name == 'previous' else '0.2\n')
+            env['TOMATO_INSTALL_TEST'] = mode + ',' + fault
+            rc = await host.redirect([exe, 'update'], out, r.root, env, r.cpu_of(t))
+            older = s.th + '/previous'
+            replaced = ''
+            for n in os.listdir(s.th):
+                if n.startswith('.native.drop.'):
+                    older = s.th + '/' + n
+                if n.startswith('.native.new.') or n.startswith('.native.old.'):
+                    replaced = s.th + '/' + n
+            if replaced == '' or not contains(out, replaced) or not contains(out, older) or not contains(out, 'backup rotation failed'):
+                t.bad(label + ' names both backups', cat(out))
+                continue
+            t.check(label + ' keeps both backups', '1 ' + v + ' 0.2 0.1', f'{rc} {cat(s.th + "/native/VERSION")} {cat(replaced + "/VERSION")} {cat(older + "/VERSION")}')
+            back = [exe, 'update', '--rollback']
+            rc = await host.redirect(back, out, r.root, env, r.cpu_of(t))
+            t.check(label + ' persistent failure refuses stale rollback', '1 ' + v + ' 0.2 0.1', f'{rc} {cat(s.th + "/native/VERSION")} {cat(replaced + "/VERSION")} {cat(older + "/VERSION")}')
+            env['TOMATO_INSTALL_TEST'] = mode
+            if fault == 'fail-drop':
+                rc = await host.redirect([exe, 'update'], out, r.root, env, r.cpu_of(t))
+                t.check(label + ' retry completes rotation', '0 0.2 native previous', f'{rc} {cat(s.th + "/previous/VERSION")} {lsa(s.th, True)}')
+            rc = await host.redirect(back, out, r.root, env, r.cpu_of(t))
+            t.check(label + ' rollback recovers immediate predecessor', '0 0.2 ' + v + ' native previous', f'{rc} {cat(s.th + "/native/VERSION")} {cat(s.th + "/previous/VERSION")} {lsa(s.th, True)}')
