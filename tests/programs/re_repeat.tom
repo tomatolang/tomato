@@ -66,3 +66,15 @@ def main():
             print(pattern, 'ok')
         catch RegexError as e:
             print(pattern, e.id)
+    # A leading single-end repeat can finish, fail, or resume at a suffix.
+    # A group under {0} has no instructions but still needs its capture slots.
+    print(spans('\\d+', '1 ٢٣'), '|', spans('a+(x){0}', 'aa'), '|', spans('a+:(b|c)', 'aa:x a:c'))
+    print(spans('a*', 'aa!'), '|', spans('a{3,}b', 'aab aaaab'))
+    # A short tail cannot fit the minimum. Skipping it costs no character steps.
+    p = compile('[0-9]{4,}:(a|a)*b')
+    for limit in [785, 786]:
+        p.step_limit = limit
+        try:
+            print(show(p.search('1234:aaaaaa 1 2')))
+        catch RegexError as e:
+            print(e.id)

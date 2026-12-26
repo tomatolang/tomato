@@ -901,13 +901,14 @@ class _Budget:
 # A choice on the stack is three integers and the slots: where to go on, the position, and -1. For a repeat of one item (see
 # repeat_one) the three are the repeat, the next position to try and the last one there is: one entry stands for every length
 # the repeat can still take.
-def _run(code: list[int], classes: list[list[int]], tables: list[list[bool]], entry: int, chars: list[int], start: int, endpos: int, groups: int, guards: int, full: bool, nonempty: bool, budget: _Budget) -> list[int]:
+def _run(code: list[int], classes: list[list[int]], tables: list[list[bool]], entry: int, chars: list[int], start: int, pos: int, endpos: int, groups: int, guards: int, full: bool, nonempty: bool, budget: _Budget) -> list[int]:
     slots: list[int] = []
     for i in range((groups + 1) * 2 + guards):
         slots.append(-1)
     stack = budget.stack
     pc = entry
-    pos = start
+    # A search may have already executed the opening save and a leading repeat.
+    slots[0] = start
     steps = budget.steps
     limit = budget.limit
     while True:
@@ -1309,6 +1310,7 @@ export class Pattern:
     private first: list[bool] = []
     private first_kind: int = -1
     private leading: int = -1
+    private direct_repeat: int = -1
     private cached_text: str = ''
     private cached_chars: list[int] = []
     private cached: bool = False
@@ -1371,6 +1373,10 @@ export class Pattern:
             pc = self.code[pc * 4 + 2]
         if self.code[pc * 4] >= 15 and self.code[pc * 4 + 3] < 0 and not compiler.references:
             self.leading = pc * 4 - 4
+            # Only the whole-match save precedes this repeat. Opcode 17 has no
+            # backtracking choice, so locate can resume directly at its successor.
+            if pc == body and self.code[pc * 4] == 17:
+                self.direct_repeat = pc * 4
 
     # match, search and fullmatch keep the code points of the last text they saw, so a loop that advances `pos` over one
     # text converts it once instead of once per call
@@ -1396,12 +1402,40 @@ export class Pattern:
                 candidate = _find_first(chars, self.first, self.first_kind == 1, candidate, endpos)
                 if candidate < 0:
                     break
-            slots = _run(self.code, self.classes, self.tables, self.entry, chars, candidate, endpos, self.groups, self.guards, full, nonempty, budget)
+            pc = self.entry
+            resume = candidate
+            at = self.direct_repeat
+            if scan and at >= 0:
+                # Same charges as _run: opening save, unbounded repeat, then
+                # each character. A failed repeat has no further step check.
+                budget.steps += 2
+                if budget.steps > budget.limit:
+                    raise RegexError('too many steps (catastrophic backtracking?)', 0, 'E493')
+                resume = _run_end(self.code, at - 4, self.tables, self.classes, chars, candidate, endpos)
+                # When the minimum cannot fit, _run fails before counting any
+                # characters. The scan above only advances the next candidate.
+                least = candidate + self.code[at + 1]
+                if least <= endpos:
+                    budget.steps += resume - candidate
+                if resume < least or _last_place(self.code, at - 8, self.tables, self.classes, chars, resume, resume, endpos) < 0:
+                    candidate = resume + 1
+                    continue
+                pc = self.code[at + 2]
+                # The whole-match close is followed by accept. Scanning never
+                # requires a full or nonempty match.
+                if self.groups == 0 and self.code[pc * 4] == 8 and self.code[pc * 4 + 1] == 1:
+                    budget.steps += 2
+                    if budget.steps > budget.limit:
+                        raise RegexError('too many steps (catastrophic backtracking?)', 0, 'E493')
+                    return Match(text, pos, endpos, self, [candidate, resume])
+            slots = _run(self.code, self.classes, self.tables, pc, chars, candidate, resume, endpos, self.groups, self.guards, full, nonempty, budget)
             if len(slots) != 0:
                 return Match(text, pos, endpos, self, slots)
             if not scan:
                 break
-            if self.leading >= 0:
+            if at >= 0:
+                candidate = resume
+            elif self.leading >= 0:
                 # every place where the leading repeat could end was tried; a start further on in the same run of characters can
                 # only end it in one of those places, so the search goes on behind the run
                 candidate = _run_end(self.code, self.leading, self.tables, self.classes, chars, candidate, endpos)
