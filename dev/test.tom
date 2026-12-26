@@ -84,7 +84,7 @@ def needs_runtime(func: str) -> bool:
     for name in ['t_install', 't_compiler_build', 't_error_templates', 't_highlighter_lists', 't_error_raises', 't_errors_append_only', 't_sys_version', 't_builtin_folder', 't_docs_in_sync', 't_versions', 't_pkg_scripts', 't_release_versions', 't_release_resume', 't_release_build', 't_benchmark', 't_cli_update', 't_cli_update_versions', 't_update_swap', 't_atomic_install', 't_atomic_update']:
         if func == name:
             return False
-    return not func.startswith('t_wasm_')
+    return func == 't_wasm_output' or not func.startswith('t_wasm_')
 
 def short_name(t: Test) -> str:
     name = t.func

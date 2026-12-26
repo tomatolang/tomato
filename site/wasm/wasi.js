@@ -24,7 +24,8 @@
   WasiHost.prototype.view = function () { return new DataView(this.memory.buffer); };
   WasiHost.prototype.bytes = function () { return new Uint8Array(this.memory.buffer); };
   WasiHost.prototype.str = function (ptr, len) { return new TextDecoder().decode(this.bytes().subarray(ptr, ptr + len)); };
-  WasiHost.prototype.text = function (which) { return new TextDecoder().decode(concat(which === "out" ? this.stdout : this.stderr)); };
+  // Output is program data. Keep an initial U+FEFF just like any other character.
+  WasiHost.prototype.text = function (which) { return new TextDecoder("utf-8", { ignoreBOM: true }).decode(concat(which === "out" ? this.stdout : this.stderr)); };
 
   function concat(chunks) {
     var n = 0; chunks.forEach(function (c) { n += c.length; });

@@ -1,0 +1,6 @@
+import sys
+
+@main
+def main():
+    sys.write_stdout(chr(65279) + "A" + chr(65279) + "B\n\n")
+    sys.write_stderr(chr(65279) + "E ")

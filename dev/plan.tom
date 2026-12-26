@@ -316,6 +316,7 @@ export def build(fast: bool) -> Plan:
         p.reg('t', 'free', ['t_wasm_seeds_line'])
         p.reg('t', 'free', ['t_wasm_site_errors'])
         p.reg('t', 'free', ['t_wasm_repl_import'])
+        p.reg('t', 'rest', ['t_wasm_output'])
         p.reg('t', 'free', ['t_wasm_play_repl'])
         p.reg('t', 'free', ['t_wasm_site_editor'])
     else:

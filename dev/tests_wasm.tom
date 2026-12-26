@@ -293,7 +293,7 @@ def replace_first(text: str, old: str, new: str) -> str:
 
 # the tests (t_NAME) that this module has
 export def names() -> list[str]:
-    return ['t_wasm_program', 't_wasm_neg', 't_wasm_rt', 't_wasm_config', 't_wasm_unstable', 't_wasm_browser', 't_wasm_sockets', 't_wasm_sqlite3', 't_wasm_repl_import', 't_wasm_test_entry', 't_wasm_seeds_line', 't_wasm_play_repl', 't_wasm_sections', 't_wasm_missing', 't_wasm_rebuild']
+    return ['t_wasm_program', 't_wasm_neg', 't_wasm_rt', 't_wasm_config', 't_wasm_unstable', 't_wasm_browser', 't_wasm_sockets', 't_wasm_sqlite3', 't_wasm_repl_import', 't_wasm_test_entry', 't_wasm_seeds_line', 't_wasm_output', 't_wasm_play_repl', 't_wasm_sections', 't_wasm_missing', 't_wasm_rebuild']
 
 export async def run(r: Run, t: Test, rt_o: str) -> bool:
     if t.func == 't_wasm_program':
@@ -318,6 +318,15 @@ export async def run(r: Run, t: Test, rt_o: str) -> bool:
         await native_wasm_test_entry(r, t)
     elif t.func == 't_wasm_seeds_line':
         await native_wasm_seeds_line(r, t)
+    elif t.func == 't_wasm_output':
+        if host.which('node') is None:
+            t.text += 'skip: exact wasm output needs node\n'
+        else:
+            res = await host.run(['node', 'tests/wasm_output.js', r.shared + '/c1/tomatoc', rt_o, t.work], r.root, None, r.cpu_of(t), 60.0)
+            if res.status == 0:
+                t.ok('wasm output and exit match native')
+            else:
+                t.bad('wasm output and exit', res.stdout + res.stderr)
     elif t.func == 't_wasm_play_repl':
         await native_wasm_play_repl(r, t)
     elif t.func == 't_wasm_sections':

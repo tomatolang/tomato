@@ -146,7 +146,7 @@
           if (stream !== "tty") written += bytes.length;
           if (options.onOutput) {
             if (stream !== "out" && flushStd) flushStd();
-            var d = decoders[stream] || (decoders[stream] = new TextDecoder()), t = d.decode(bytes, { stream: true }), l = pending[pending.length - 1];
+            var d = decoders[stream] || (decoders[stream] = new TextDecoder("utf-8", { ignoreBOM: stream !== "tty" })), t = d.decode(bytes, { stream: true }), l = pending[pending.length - 1];
             if (t && stream === "tty" && l && l[0] === "tty" && t.charAt(0) === "\r" && t.indexOf("\n") < 0 && l[1].indexOf("\n") < 0) l[1] = t;
             else if (t) pending.push([stream, t]);
             flush(false);
