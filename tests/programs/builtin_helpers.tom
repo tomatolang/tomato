@@ -1,0 +1,30 @@
+# Explicit calls use these functions. Compiler-generated calls use std/builtin.
+def _divmod(a: int, b: int) -> tuple[int, int]:
+    return (91, 92)
+
+def _bytes_fromhex(text: str) -> bytes:
+    return b'X'
+
+def _bytes_hex(b: bytes, sep: str = '') -> str:
+    return 'hex'
+
+def _str_center(s: str, width: int, fillchar: str = ' ') -> str:
+    return 'center'
+
+def _abs_int(x: int) -> int:
+    return 99
+
+def _range1(stop: int) -> range:
+    return range(5, 6, 1)
+
+def _list_eq[T](a: list[T], b: list[T]) -> bool:
+    return False
+
+@main
+def main():
+    print(divmod(-7, 3), _divmod(-7, 3), divmod(b=3, a=7))
+    print(bytes.fromhex('41').hex(), _bytes_fromhex('41').hex(), _bytes_hex(b'A'))
+    print('x'.center(3, '-'), _str_center('x', 3))
+    print(abs(-7), _abs_int(-7))
+    print(list(range(2)), list(_range1(2)))
+    print([1] == [1], _list_eq([1], [1]))

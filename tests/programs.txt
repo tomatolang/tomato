@@ -183,6 +183,7 @@ datetime_extra
 csv_module
 textwrap_module
 statistics_module
+builtin_helpers
 round_divmod_any_all
 text_methods_more
 math_more

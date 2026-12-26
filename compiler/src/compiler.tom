@@ -6628,7 +6628,7 @@ class Gen:
         if is_set(v.ty) or is_dict(v.ty):
             return self.keys_list(v)         # list(a_set) and list(a_dict): the items, the keys (fifth audit 8)
         if v.ty.startswith('tuple['):
-            return self.call_helper(self.mod.instance_func(self.mod.resolve('_tuple_list'), [elem_of(v.ty)], line), [v])
+            return self.call_helper(self.mod.instance_func(self.mod.resolve_core('_tuple_list'), [elem_of(v.ty)], line), [v])
         if is_list(v.ty):
             rc = list_flags(v.ty)
             r = self.tmp('copy')
@@ -6707,7 +6707,7 @@ class Gen:
             if (is_set(lst.ty) or is_dict(lst.ty)) and name != 'reversed':
                 lst = self.keys_list(lst)                                # sorted(s), min(s), max(s), sum(s) of a set; of a dict's keys (fifth audit 8)
             if name == 'sorted' and lst.ty.startswith('tuple['):
-                lst = self.call_helper(self.mod.instance_func(self.mod.resolve('_tuple_list'), [elem_of(lst.ty)], line), [lst])      # (sorted gives a list)
+                lst = self.call_helper(self.mod.instance_func(self.mod.resolve_core('_tuple_list'), [elem_of(lst.ty)], line), [lst])      # (sorted gives a list)
         if is_class(lst.ty):
             if name == 'reversed':
                 rf = self.mod.find_op(lst.ty[1:], 'reversed')
@@ -6743,7 +6743,7 @@ class Gen:
                 hint = f"\nadd a method marked {marker} to '{elem[1:]}'" + (' (it says whether one object is less than another)' if name != 'sum' else ' (it adds two objects)')
             raise CompileError(f'{name}() needs a list of {wanted}{more}, but this is {shown(lst.ty)}{hint}', line)
         if name == 'sorted' and by_op:
-            return self.call_helper(self.mod.instance_func(self.mod.resolve('_sorted_lt'), [elem], line), [lst])
+            return self.call_helper(self.mod.instance_func(self.mod.resolve_core('_sorted_lt'), [elem], line), [lst])
         if name == 'sorted':
             # the runtime sorts a copy: 0 = int, 1 = float, 2 = str (and bytes, compared the same way, by their bytes)
             kind = '0' if elem == 'int' else ('3' if elem == 'float' else '2')
@@ -6762,7 +6762,7 @@ class Gen:
         if is_set(lst.ty) or is_dict(lst.ty):
             lst = self.keys_list(lst)
         if name == 'sorted' and lst.ty.startswith('tuple['):
-            lst = self.call_helper(self.mod.instance_func(self.mod.resolve('_tuple_list'), [elem_of(lst.ty)], line), [lst])
+            lst = self.call_helper(self.mod.instance_func(self.mod.resolve_core('_tuple_list'), [elem_of(lst.ty)], line), [lst])
         if not is_list(lst.ty):
             raise CompileError(f'{name}() takes a list or a range, but this is {shown(lst.ty)}', line)
         return lst
@@ -6792,7 +6792,7 @@ class Gen:
         if kname == 'cmp':
             if fv.ty != want_fn:
                 raise CompileError(f'cmp= needs a function of two {shown(elem)} items that returns an int, but this is {shown(fv.ty)}\nit returns a negative number, zero or a positive number', line)
-            info = self.mod.instance_func(self.mod.resolve('_sorted_cmp'), [elem], line)
+            info = self.mod.instance_func(self.mod.resolve_core('_sorted_cmp'), [elem], line)
             et = llvm_type(elem)
             if item_width(lst.ty) != 8 or (et != 'i64' and et != 'ptr'):
                 return self.call_helper(info, [lst, fv])
@@ -6830,7 +6830,7 @@ class Gen:
         if kt != 'int' and not is_float(kt) and kt != 'str' and kt != 'bytes':
             raise CompileError(f'the key function must return an int, a float, text or bytes, but this one returns {shown(kt)}', line)
         # the keys are worked out here, once per item; the runtime sorts them (stable) and builds the result
-        info = self.mod.instance_func(self.mod.resolve('_keys'), [elem, kt], line)
+        info = self.mod.instance_func(self.mod.resolve_core('_keys'), [elem, kt], line)
         keys = self.tmp('keys')
         self.emit(f'{keys} = call ptr {function_symbol(self.mod, info)}(ptr {lst.reg}, ptr {fv.reg})')
         self.check_error([lst, fv])
@@ -6861,10 +6861,10 @@ class Gen:
         if name == 'filter':
             if res != 'bool':
                 raise CompileError(f'the function given to filter() must return a bool, but this one returns {shown(res)}', line)
-            return self.call_helper(self.mod.instance_func(self.mod.resolve('_filter'), [elem], line), [fv, lst])
+            return self.call_helper(self.mod.instance_func(self.mod.resolve_core('_filter'), [elem], line), [fv, lst])
         if res == 'None' or is_fixed(res):
             raise CompileError(f'the function given to map() must return a value, but this one returns {shown(res)}', line)
-        return self.call_helper(self.mod.instance_func(self.mod.resolve('_map'), [elem, res], line), [fv, lst])
+        return self.call_helper(self.mod.instance_func(self.mod.resolve_core('_map'), [elem, res], line), [fv, lst])
 
     def list_slot(self, lst: Ex, i: Ex, live: list[Ex] = []) -> str:
         # the address of item i, after a bounds check
@@ -8529,7 +8529,7 @@ class Gen:
             self.release(b)
             r = self.bool_of(i1)
         else:
-            info = self.mod.instance_func(self.mod.resolve('_list_eq'), [elem_of(a.ty)], line)
+            info = self.mod.instance_func(self.mod.resolve_core('_list_eq'), [elem_of(a.ty)], line)
             r = self.call_helper(info, [a, b])
         if op == '!=':
             return ex(self.arith('xor', r.reg, '1'), 'bool')
@@ -8904,7 +8904,7 @@ class Gen:
             if len(args) < 1 or len(args) > 3 or len(n.fields[2].items) > 0:
                 raise CompileError('range() takes 1 to 3 whole-number arguments: range(stop), range(start, stop) or range(start, stop, step)', n.line)
             if len(args) < 3:
-                helper = self.mod.resolve(f'_range{len(args)}')
+                helper = self.mod.resolve_core(f'_range{len(args)}')
                 self.kw = []
                 return self.call_function(self.mod.find(helper, n.line), '@tomato.' + helper, ex('', ''), args, n.line)
         if key == '' and name == 'list':
@@ -9153,9 +9153,8 @@ class Gen:
 
     # a call of a function of the built-ins (std/builtin/) under the built-in name `public` (messages and keywords use it); when recv
     # is a value, it is the first parameter of the function (the object of a text method) and the others are `args`
-    def helper_call(self, helper: str, public: str, recv: Ex, args: list[Node], line: int, core: bool = False) -> Ex:
-        # core: the built-in helper, even when the program has a function of the helper's name
-        key = self.mod.resolve_core(helper) if core else self.mod.resolve(helper)
+    def helper_call(self, helper: str, public: str, recv: Ex, args: list[Node], line: int) -> Ex:
+        key = self.mod.resolve_core(helper)
         info = self.mod.find(key, line)
         shown_info = FuncInfo()
         shown_info.name = public
@@ -9181,7 +9180,7 @@ class Gen:
             arg = val_node(self.kw[0].items[1])
             what = f"argument 'xs' of '{name}'"
         if arg is None or (arg.kind == 'Name' and arg.fields[0].text in self.slots and self.types[arg.fields[0].text] == 'list[bool]'):
-            return self.helper_call('_' + name, name, ex('', ''), args, line, True)      # (a list variable is borrowed)
+            return self.helper_call('_' + name, name, ex('', ''), args, line)      # (a list variable is borrowed)
         self.kw = []
         v = self.expr(arg, 'list[bool]')
         helper = '_' + name
@@ -10378,7 +10377,7 @@ class Gen:
                 raise CompileError(f"sort() has no parameter named '{kname}'\nit takes key= (a function giving what to sort by) or cmp= (a function comparing two items)", line)
             copy = self.sorted_keyed(obj, keywords, line)
         elif is_class(elem) and self.mod.has_op(elem[1:], 'lt'):
-            copy = self.call_helper(self.mod.instance_func(self.mod.resolve('_sorted_lt'), [elem], line), [obj])    # D85b
+            copy = self.call_helper(self.mod.instance_func(self.mod.resolve_core('_sorted_lt'), [elem], line), [obj])    # D85b
         else:
             if not (elem == 'int' or is_float(elem) or elem == 'str' or elem == 'bytes'):
                 raise CompileError(f'sort() needs a list of numbers or text, or of objects of a class with a method marked @lt, but this is {shown(obj.ty)}\nuse sort(key=...) or sort(cmp=...) for other items', line)
@@ -10590,7 +10589,7 @@ class Gen:
 
     def builtin_call(self, name: str, values: list[Ex], line: int) -> Ex:
         # a call to a function written in the built-ins (std/builtin/), with arguments that are already computed
-        return self.call_helper(self.mod.find(self.mod.resolve(name), line), values)
+        return self.call_helper(self.mod.find(self.mod.resolve_core(name), line), values)
 
     def text_method(self, obj: Ex, name: str, args: list[Node], line: int) -> Ex:
         if (name == 'find' or name == 'rfind' or name == 'count') and (len(args) == 2 or len(args) == 3):
