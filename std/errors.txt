@@ -779,3 +779,4 @@ ConfigError {}: a registry credential is missing, invalid or could not be read o
 ConfigError {}: the registry refused an author command or returned an invalid response
 ConfigError {}: the registry proof of work could not be completed
 ConfigError {}: the registry refused to list a seed because the account is at its seed cap
+CompileError internal compiler error: a class was found to change after its cycle marks were written

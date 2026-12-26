@@ -1735,6 +1735,9 @@ class Mod:
     preload: list[str] = []             # copies of generic classes to make before any body is compiled (see NeedsEarlyCopy)
     dyn_seen: list[str] = []            # the Iterable and Sized types whose loops and lengths are compiled over the classes there are so far
     flat_cache: dict[str, bool] = {}       # flat_type answers, by type
+    late_fields: dict[str, bool] = {}      # Class.field of each reference field that is assigned anywhere but on self in an @init (see acyclic_classes)
+    open_classes: dict[str, bool] = {}     # the classes whose @init can show self to other code before it ends, or is called on an object that exists
+    cycles_known: bool = False             # acyclic_classes has used the two above: nothing more may be added to them
     bodies: list[Body] = []                # the functions compiled so far
     pure_cache: dict[str, bool] = {}       # pure answers, by function key
     lent_pure_cache: dict[str, bool] = {}  # pure calls whose raise expressions cannot run user code
@@ -2385,8 +2388,38 @@ class Mod:
                 ans = False
         if not found:
             return False
+        if ans:
+            # a copy of a generic class below this one may only be made later, while bodies are compiled (as in overridden)
+            for gk, node in self.generics.items():
+                if node.kind != 'ClassDef' or node.fields[1].tag != 's':
+                    continue
+                saved = self.cur
+                self.cur = self.generic_mods[gk]
+                parent = self.parent_key(node.fields[0].text, node.fields[1].text, node.line)
+                self.cur = saved
+                if self.subclass(f'@{parent}', t):
+                    ans = False
+                    break
         self.flat_cache[t] = ans
         return ans
+
+    def cycle_fact(self, facts: dict[str, bool], key: str):
+        if key in facts:
+            return
+        if self.cycles_known:
+            raise CompileError('internal compiler error: a class was found to change after its cycle marks were written', 0)
+        facts[key] = True
+
+    def late_field(self, cls: str, name: str):
+        # a field of class cls is assigned somewhere other than on self in the @init that builds the object: from then on an object of
+        # a class that has the field can be made to refer to an object that already refers to it (see acyclic_classes)
+        c = self.find_class(cls, 0)
+        k = field_position(c, name)
+        if k >= 0 and is_rc(c.fields[k].ty):
+            self.cycle_fact(self.late_fields, c.fields[k].owner + '.' + name)
+
+    def open_class(self, cls: str):
+        self.cycle_fact(self.open_classes, cls)
 
     def str_varies(self, cls: str) -> bool:
         # can an object of a class below cls have a method marked @str of its own (whatever its name), so that printing a cls value
@@ -3218,6 +3251,8 @@ class Gen:
     in_const: str = ''        # the constant whose expression is being compiled (D181a), or ''
     owner: str = ''           # the class whose method is being compiled, or ''
     in_init: bool = False
+    init_chain: bool = False  # the call being compiled is an @init's call of its parent's @init on its own self
+    init_chains: list[str] = []   # those calls, as init_chain_key writes them
     ret: str = ''
     gens: list[GenCtx] = []   # the generators being compiled into for loops, innermost last (only the first gen_n count)
     gen_n: int = 0
@@ -7097,6 +7132,8 @@ class Gen:
         if is_class(obj.ty):
             self.check_field_access(obj, name, True, s.line)
         ft = self.field_type(obj, name, s.line)
+        if is_rc(ft) and not (self.in_init and base.kind == 'Name' and base.fields[0].text == 'self'):
+            self.mod.late_field(obj.ty[1:], name)
         self.chain_raw = []
         held_before = len(self.held)
         self.hold(obj)                        # (freed by the error path, or when the fast copy of a loop nest leaves, if the value does)
@@ -9874,6 +9911,13 @@ class Gen:
         return r
 
     def call_info(self, info: FuncInfo, symbol: str, receiver: Ex, args: list[Node], line: int) -> Ex:
+        if info.is_init:
+            # an @init called by name, not by the constructor: unless it is a class's @init building its own self further
+            # (qualified_call), it runs on an object that other objects may refer to already (see acyclic_classes)
+            if self.init_chain:
+                self.init_chain = False
+            else:
+                self.mod.open_class(info.owner)
         if info.is_async:
             if not self.async_ok:
                 raise CompileError(f"'{info.name}' is async, so it must be awaited or started\nwrite: await {info.name}(...)   or   start {info.name}(...)", line)
@@ -10407,9 +10451,13 @@ class Gen:
         obj = self.expr(args[0])
         if not self.mod.subclass(obj.ty, '@' + cls):
             raise CompileError(f"the first argument must be a '{cls}' object", n.line)
-        result = self.call_function(info, function_symbol(self.mod, info), obj, args[1:], n.line)
         recv = args[0]
-        if self.in_init and info.is_init and recv.kind == 'Name' and recv.fields[0].text == 'self' and info.owner != self.owner and self.mod.subclass('@' + self.owner, '@' + info.owner):
+        chained = self.in_init and info.is_init and recv.kind == 'Name' and recv.fields[0].text == 'self' and info.owner != self.owner and self.mod.subclass('@' + self.owner, '@' + info.owner)
+        if chained:
+            self.init_chain = True
+            self.init_chains.append(init_chain_key(n))
+        result = self.call_function(info, function_symbol(self.mod, info), obj, args[1:], n.line)
+        if chained:
             parent = self.mod.find_class(info.owner, n.line)
             for idx, fld in enumerate(parent.fields):
                 if fld.default is None:
@@ -16251,8 +16299,47 @@ def param_types(f: Node, info: FuncInfo) -> list[str]:
             k += 1
     return types
 
+# `Class.method(self, ...)` as qualified_call notes an @init's call of its parent's @init, and as self_uses looks for it
+def init_chain_key(n: Node) -> str:
+    f = val_node(n.fields[0])
+    return f'{n.line} {val_node(f.fields[0]).fields[0].text}.{f.fields[1].text}'
+
+# In the body of an @init of class c: how often is self used for anything but reading or assigning one of its own fields, or handing
+# it to the parent's @init (the calls in `chains`)? Each such use can show the unfinished object to other code: a method called on
+# it, a function it is passed to, a lambda that keeps it, self stored in something. The name self written anywhere else (a loop
+# variable, a parameter of a lambda) counts too: after it, self may be another object.
+def self_uses(n: Node, c: ClassInfo, chains: list[str]) -> int:
+    if n.kind == 'Name':
+        return 1 if n.fields[0].text == 'self' else 0
+    total = 0
+    if n.kind == 'Attr':
+        base = val_node(n.fields[0])
+        if base.kind == 'Name' and base.fields[0].text == 'self' and field_position(c, n.fields[1].text) >= 0:
+            return 0
+    elif n.kind == 'Call' and val_node(n.fields[0]).kind == 'Attr' and len(n.fields[1].items) > 0:
+        f = val_node(n.fields[0])
+        first = val_node(n.fields[1].items[0])
+        if val_node(f.fields[0]).kind == 'Name' and first.kind == 'Name' and first.fields[0].text == 'self' and init_chain_key(n) in chains:
+            total = -1
+    for v in n.fields:
+        total += self_uses_val(v, c, chains)
+    return total
+
+def self_uses_val(v: Val, c: ClassInfo, chains: list[str]) -> int:
+    if v.tag == 'n':
+        return self_uses(val_node(v), c, chains)
+    total = 0
+    if v.tag == 'l' or v.tag == 't':
+        for it in v.items:
+            total += self_uses_val(it, c, chains)
+    elif v.tag == 's' and v.text == 'self':
+        total = 1
+    return total
+
 def check_initializer(g: Gen, f: Node, info: FuncInfo):
     c = g.mod.find_class(info.owner, f.line)
+    if self_uses_val(f.fields[3], c, g.init_chains) > 0:
+        g.mod.open_class(info.owner)
     names = [fld.name for fld in c.fields]
     required = [fld.default is None for fld in c.fields]
     constant = [fld.is_const for fld in c.fields]
@@ -17072,7 +17159,173 @@ def iface_tests(mod: Mod) -> str:
         text += 'yes:\n  ret i1 true\nno:\n  ret i1 false\n}\n'
     return text
 
+# What a value of one type can refer to directly, for acyclic_classes.
+class WebNode:
+    to: list[str] = []        # the types of what it holds
+    opaque: bool = False      # it can hold things the compiler does not see (a function value's captures, a task, any class behind an interface)
+    changing: bool = False    # it can be made to refer to something after other objects refer to it
+
+# The classes whose objects can never be part of a reference cycle (D29d), by name: the runtime does not keep them as possible
+# roots of a cycle (bit 17 of the class's entry in tomato_kinds), so a program that makes millions of them pays nothing for the cycle collector.
+#
+# A cycle is closed by one store: a reference put into an object S that the stored value already leads back to. So S existed, and
+# something referred to it, before that store. An object whose reference fields are only ever assigned on self in the @init that
+# builds it, by an @init that never lets other code see self (self_uses) and is never called on an object that already exists, is
+# never such an S: until its @init ends nothing refers to it, and afterwards nothing is stored in it. Lists, dicts and sets can be
+# S at any time, and what a function value, a task, an iterator or an interface value holds cannot be seen from its type at all.
+#
+# So take the graph whose nodes are types and whose edges say what a value can refer to (a class type leads to that class and every
+# class below it, a class to its fields' types), and a class is safe when it is on no cycle of that graph which goes through a node
+# that can be S, and leads to no opaque node. tomato_release_flat (flat_type) is the stricter test made while bodies are compiled;
+# this one runs after every body is compiled and every copy of a generic class exists, when all the stores are known.
+class TypeWeb:
+    mod: Mod = Mod()
+    below: dict[str, list[str]] = {}    # each class: itself and the classes under it
+    ids: dict[str, int] = {}
+    out: list[list[int]] = []
+    opaque: list[bool] = []             # the node, or one it leads to, is opaque
+    changing: list[bool] = []
+    index: list[int] = []
+    low: list[int] = []
+    part: list[int] = []                # the strongly connected part each finished node is in, -1 until then
+    cyclic: list[bool] = []             # the node is on a cycle that a changing node is on
+    stack: list[int] = []
+    parts: int = 0
+
+    def init_only(self, c: ClassInfo) -> bool:
+        walk = c
+        while True:
+            if walk.name in self.mod.open_classes:
+                return False
+            if walk.parent == '' or not self.mod.has_class(walk.parent):
+                break
+            walk = self.mod.find_class(walk.parent, 0)
+        for fld in c.fields:
+            if is_rc(fld.ty) and (fld.owner + '.' + fld.name) in self.mod.late_fields:
+                return False
+        return True
+
+    def node(self, t: str) -> WebNode:
+        r = WebNode()
+        if t.startswith('='):
+            # an object of exactly this class
+            c = self.mod.find_class(t[1:], 0)
+            r.changing = not self.init_only(c)
+            for fld in c.fields:
+                if is_rc(fld.ty):
+                    r.to.append(fld.ty)
+        elif t == 'str' or t == 'bytes' or t == 'File' or t == 'None' or not is_rc(t):
+            pass
+        elif is_fn(t) or is_task(t) or is_iterator(t) or is_dyn(t) or is_iface(t):
+            r.opaque = True
+        elif is_optional(t):
+            r.to = [strip_optional(t)]
+        elif is_union(t):
+            r.to = union_members(t)
+        elif is_mtuple(t):
+            r.to = mtuple_items(t)
+        elif is_class(t):
+            if t[1:] in self.below:
+                r.to = ['=' + name for name in self.below[t[1:]]]
+            else:
+                r.opaque = True
+        elif is_dict(t):
+            r.changing = True
+            r.to = [dict_key(t), dict_value(t)]
+        elif is_set(t):
+            r.changing = True
+            r.to = [set_elem(t)]
+        elif is_list(t):
+            r.changing = t.startswith('list[')        # (a tuple is filled when it is made)
+            r.to = [elem_of(t)]
+        else:
+            r.opaque = True
+        return r
+
+    def visit(self, t: str) -> int:
+        # Tarjan's strongly connected components: a part is finished after every part it leads to
+        v = len(self.out)
+        self.ids[t] = v
+        facts = self.node(t)
+        self.out.append([])
+        self.opaque.append(facts.opaque)
+        self.changing.append(facts.changing)
+        self.index.append(v)
+        self.low.append(v)
+        self.part.append(-1)
+        self.cyclic.append(False)
+        self.stack.append(v)
+        loops = False
+        for name in facts.to:
+            w = self.ids[name] if name in self.ids else self.visit(name)
+            self.out[v].append(w)
+            if w == v:
+                loops = True
+            if self.part[w] < 0:
+                if self.low[w] < self.low[v]:
+                    self.low[v] = self.low[w]
+            elif self.opaque[w]:
+                self.opaque[v] = True
+        if self.low[v] != self.index[v]:
+            return v
+        members: list[int] = []
+        while True:
+            w = self.stack.pop()
+            members.append(w)
+            if w == v:
+                break
+        opaque = False
+        changing = False
+        for w in members:
+            if self.opaque[w]:
+                opaque = True
+            if self.changing[w]:
+                changing = True
+            for x in self.out[w]:
+                if self.part[x] >= 0 and self.opaque[x]:
+                    opaque = True
+        for w in members:
+            self.part[w] = self.parts
+            self.opaque[w] = opaque
+            self.cyclic[w] = changing and (len(members) > 1 or loops)
+        self.parts += 1
+        return v
+
+def acyclic_classes(mod: Mod) -> dict[str, bool]:
+    safe: dict[str, bool] = {}
+    if mod.repl_session or mod.repl_line > 0:
+        return safe             # a later cell can add a store, an @init or a subclass while the objects made so far live on
+    # A method table slot can point to an @init when an interface or another class uses the same name. A call through that
+    # slot can run the initializer on an existing object even if the call's static signature is not marked @init.
+    for info in mod.infos:
+        if info.is_init and info.name in mod.slots:
+            mod.open_class(info.owner)
+    mod.cycles_known = True
+    web = TypeWeb()
+    web.mod = mod
+    plain: list[ClassInfo] = []
+    for c in mod.classes:
+        if c.is_frame or c.is_closure or not c.done or not c.populated:
+            continue            # (a type that names one of these is opaque)
+        plain.append(c)
+        web.below[c.name] = []
+    for c in plain:
+        walk = c
+        while True:
+            if walk.name in web.below:
+                web.below[walk.name].append(c.name)
+            if walk.parent == '' or not mod.has_class(walk.parent):
+                break
+            walk = mod.find_class(walk.parent, 0)
+    for c in plain:
+        key = '=' + c.name
+        v = web.ids[key] if key in web.ids else web.visit(key)
+        if not web.opaque[v] and not web.cyclic[v]:
+            safe[c.name] = True
+    return safe
+
 def runtime_tables(mod: Mod) -> str:
+    acyclic = acyclic_classes(mod)
     n = len(mod.codes) + 2
     names = ['ptr null'] * n
     zeros = ['i64 0'] * n
@@ -17142,6 +17395,8 @@ def runtime_tables(mod: Mod) -> str:
             if has_float:
                 offs.append('i32 -1')
                 kinds[slot] = 'i32 ' + str(int(kinds[slot][4:]) + 8192)
+            if c.name in acyclic:
+                kinds[slot] = 'i32 ' + str(int(kinds[slot][4:]) + 131072)        # bit 17: never part of a reference cycle
             extra += '@tomato.offs.' + str(slot) + ' = constant [' + str(len(offs)) + ' x i32] [' + ', '.join(offs) + ']\n'
             offsets[slot] = f'ptr @tomato.offs.{slot}'
             if mod.threaded and mod.subclass(code, '@Error'):

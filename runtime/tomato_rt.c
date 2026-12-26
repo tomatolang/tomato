@@ -58,11 +58,14 @@ typedef struct { void **items; int64_t n, cap; } PtrVec;
 
 /* Trial deletion, including recursive destruction, runs to completion on the island
  * that owns the candidate roots. Its buffers must follow that island if it migrates. */
+#define GC_FLOOR 10000       /* candidate roots that are alive before the first trace */
+#define GC_PURGE 1024        /* dead candidate roots that wait before a pass frees them */
 typedef struct {
     Hdr **roots, **stack, **garbage, **pending;
     int64_t roots_n, roots_cap, stack_n, stack_cap;
     int64_t garbage_n, garbage_cap, pending_n, pending_cap;
     int64_t threshold, work, freed;
+    int64_t dead_n, purge_at;           /* candidate roots that died in the list, and how many of them start a pass (purge_dead_roots) */
     int collecting, destroying;
 } CycleCollector;
 
@@ -89,7 +92,7 @@ typedef struct {
     int64_t ready_head;
 } Island;
 
-#define ISLAND_INIT { .gc = { .threshold = 10000 } }
+#define ISLAND_INIT { .gc = { .threshold = GC_FLOOR, .purge_at = GC_PURGE } }
 static Island main_island = ISLAND_INIT;
 #ifdef THREADED_NATIVE
 /* A worker binds its exclusively owned island before entering generated code. */
@@ -732,9 +735,10 @@ ALWAYS void tomato_retain(void *p) {
 
 /* The common cases (a count that stays above zero on an object that is already a candidate root, or on a string) are
  * decided inline; everything else goes through the out-of-line slow paths. */
-/* an object that holds no references can never be in a cycle */
+/* An object can never be in a cycle if it holds no references or the compiler proved it acyclic. */
 static inline int never_in_cycle(int64_t code) {
     int32_t kind = tomato_kinds[code];
+    if (kind & 131072) return 1;                        /* a class the compiler proved can never be in one (acyclic_classes in compiler.tom) */
     switch (kind & 15) {
     case 0: return 1;                                   /* strings */
     case 1: return *tomato_offsets[code] < 0;           /* a class with no heap-valued fields */
@@ -8140,6 +8144,48 @@ static void forget_queue_buffer(Hdr *h) {
 }
 #endif
 
+/* Candidate roots whose count reached 0 while they were in the list (F_DEAD) hold only their own memory by then. Freeing
+ * them needs no tracing, so it does not wait for the next trace. The newest candidate is taken off the end of the list
+ * and freed at once (dead_root): values die in the reverse of the order they were listed whenever a structure is built
+ * and dropped whole (a tree's nodes are listed children first as each is stored in its parent, and die parent first), so
+ * such a program keeps reusing the same memory. Those that die out of order wait here: once as many are dead as the
+ * list had alive after the last pass (GC_PURGE at least), one pass frees them and closes the gaps, so a pass costs a
+ * constant per root listed or freed since the one before. The number left waiting stays below the live count at the last
+ * pass, with a floor of GC_PURGE. */
+static void purge_dead_roots(CycleCollector *gc) {
+    int64_t keep = 0;
+    for (int64_t i = 0; i < gc->roots_n; i++) {
+        Hdr *s = gc->roots[i];
+        if (s->type & F_DEAD) { obj_free(s); LIVE_ADJUST(-1); }
+        else gc->roots[keep++] = s;
+    }
+    gc->roots_n = keep;
+    gc->threshold -= gc->dead_n;
+    gc->dead_n = 0;
+    gc->purge_at = keep > GC_PURGE ? keep : GC_PURGE;
+}
+
+/* a candidate root's count reached 0 (its children are already released): its memory is all that is left to free */
+static void dead_root(Hdr *h) {
+    CycleCollector *gc = &running_island()->gc;
+    if (gc->roots_n && gc->roots[gc->roots_n - 1] == h && !gc->collecting) {
+        gc->roots_n--;
+        obj_free(h);
+        LIVE_ADJUST(-1);
+        while (gc->dead_n && (gc->roots[gc->roots_n - 1]->type & F_DEAD)) {     /* the dead it was listed after */
+            obj_free(gc->roots[--gc->roots_n]);
+            LIVE_ADJUST(-1);
+            gc->dead_n--;
+            gc->threshold--;
+        }
+        return;
+    }
+    /* A dead candidate is no reason to trace: it moves the next trace one root further away. */
+    h->type |= F_DEAD;
+    gc->threshold++;
+    if (++gc->dead_n >= gc->purge_at && !gc->collecting) purge_dead_roots(gc);
+}
+
 static void destroy_one(Hdr *h) {
 #ifdef THREADED_NATIVE
     if (is_shared(h) && (h->type & F_QUEUE_BUFFER)) forget_queue_buffer(h);
@@ -8163,7 +8209,7 @@ static void destroy_one(Hdr *h) {
         each_child(h, release_visit);
         free_internals(h);
     }
-    if (h->type & F_BUFFERED) { h->type |= F_DEAD; return; }   /* the collector still points at it: freed there */
+    if (h->type & F_BUFFERED) { dead_root(h); return; }      /* the collector's list still points at it */
     obj_free(h);
     LIVE_ADJUST(-1);
 }
@@ -9841,12 +9887,15 @@ void tomato_collect_cycles(void) {
         gc->freed++;
     }
     gc->roots_n = 0;
+    gc->dead_n = 0;
+    gc->purge_at = GC_PURGE;
     /* Tracing costs time in proportion to the graph reached, so wait for roots in proportion to the part of it that stayed
      * alive: a big live graph is not rescanned every 10000 roots. The freed objects are left out: scaling the whole trace
      * grows the wait geometrically for a program that makes only cyclic garbage (it traces more than one object per root),
-     * and the garbage piles up with it. */
+     * and the garbage piles up with it. Only candidates that are still alive count towards the wait (destroy_one moves
+     * the threshold for each one that dies). */
     int64_t live = gc->work - gc->garbage_n;
-    gc->threshold = 2 * live > 10000 ? 2 * live : 10000;
+    gc->threshold = 2 * live > GC_FLOOR ? 2 * live : GC_FLOOR;
 #ifdef THREADED_NATIVE
     if (running_island() == &main_island) event_gc_due = 1;
 #endif

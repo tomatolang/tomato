@@ -80,6 +80,7 @@ unpacking
 iterable_sized
 int_boundary
 gc_cycles
+gc_acyclic
 borrow_elision
 bigint_ownership
 bigint_frames

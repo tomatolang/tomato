@@ -568,6 +568,29 @@ time before in 5 runs each, too noisy to say more. The website's `tomatoc.wasm` 
 **What is left:** nbody (2.6 times Rust, which works on two floats at a time), hof (2.1), kmers (2.0: `dict_find_entry` and a text per key), knapsack (1.9),
 spectral_norm (1.8), life (1.7). Retaining and releasing an object per step costs nothing measurable in nbody. Nothing was measured on the Mac.
 
+## Avoiding unproductive cycle collections
+
+The runtime reclaims buffered roots whose reference count reaches zero without tracing their graph. It frees dead entries
+at the end of the buffer immediately and batches the rest into a compaction pass. Only live roots count toward the next
+trace. The compiler also marks classes it can prove cannot participate in a cycle, including `Node` in `binary_trees`.
+The proof accounts for reference writes, subclassing and initializers that can expose `self` or run on an existing object.
+
+On Biggie in December 2026, Clang 21 release builds of `binary_trees 15` gave the following results against `e103483cc`.
+The program output matched on every run.
+
+| Measure | Baseline | With the collector change |
+| --- | ---: | ---: |
+| Median wall time, 9 interleaved pairs on CPU 32 | 0.717 s | 0.300 s |
+| Median wall time, 11 interleaved pairs on CPU 33 | 0.632 s | 0.286 s |
+| Cachegrind instructions | 3.218 billion | 1.953 billion |
+| Simulated L1 data misses | 17.58 million | 4.38 million |
+
+All 25 release benchmarks matched their baseline output in nine interleaved pairs at full input size. Across the other
+24, Cachegrind instruction changes ranged from −3.69% (`life`) to +0.019% (`matmul`, measured at full size).
+The host's one-minute load average rose from 156 to 181 during the main run. `matmul` used 19% and 13.5% more median CPU
+time in the first two runs and 4% less in a third run with the same executable pair on another pinned core. Its
+simulated L1 data misses fell 0.09%.
+
 ## What was done (toward the speed of Go and Rust, unreleased)
 
 Goal: averaged over the suite, about 90% of Go's speed (Tomato ÷ Go 1.11) and 75% of Rust's (Tomato ÷ Rust 1.33). Measured on

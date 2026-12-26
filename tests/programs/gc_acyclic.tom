@@ -1,0 +1,364 @@
+# Classes the compiler marks as never part of a reference cycle (acyclic_classes in compiler.tom), and the ways a class that
+# looks like one can be in a cycle after all. Each case makes real cycles and keeps, last of all, one reference to the object
+# whose class is in question: flush() runs a collection while that reference is alive, so every other object of the cycle has
+# been looked at and found alive, and only the last release can make the cycle a candidate. If the compiler wrongly marked the
+# class, the cycle is never freed and the program ends with the warning about objects that were never freed.
+
+# a class that can be in a cycle (it is assigned outside its @init): flush makes cycles of it, which the collector must free
+class Pad:
+    other: Pad | None = None
+
+def flush():
+    for i in range(10100):
+        p = Pad()
+        p.other = p
+
+# never in a cycle: its fields are set once, in its @init, on an object nothing else has seen
+class Tree:
+    left: Tree | None
+    right: Tree | None
+
+    @init
+    def make(self, left: Tree | None, right: Tree | None):
+        self.left = left
+        self.right = right
+
+def build(depth: int) -> Tree:
+    if depth == 0:
+        return Tree(None, None)
+    return Tree(build(depth - 1), build(depth - 1))
+
+def count(t: Tree) -> int:
+    left = t.left
+    right = t.right
+    if left is None or right is None:
+        return 1
+    return 1 + count(left) + count(right)
+
+# stores itself
+class Own:
+    me: Own | None
+
+    @init
+    def make(self):
+        self.me = self
+
+# hands itself to a function, which keeps it in what it returns
+class Shown:
+    held: Keeper | None
+
+    @init
+    def make(self):
+        self.held = keep(self)
+
+class Keeper:
+    back: Shown
+
+    @init
+    def make(self, back: Shown):
+        self.back = back
+
+def keep(s: Shown) -> Keeper:
+    return Keeper(s)
+
+# its @init is called again, as a method and by the class's name, on an object that exists
+class Again:
+    next: Again | None
+
+    @init
+    def make(self, next: Again | None):
+        self.next = next
+
+def again_method() -> Again:
+    a = Again(None)
+    b = Again(a)
+    a.make(b)
+    return a
+
+def again_named() -> Again:
+    a = Again(None)
+    b = Again(a)
+    Again.make(a, b)
+    return b
+
+# the interface does not declare an @init, but the method table points to one
+interface Reset:
+    def change(self, next: Virtual | None)
+
+class Virtual implements Reset:
+    next: Virtual | None
+
+    @init
+    def change(self, next: Virtual | None):
+        self.next = next
+
+def reset(dst: Reset, other: Virtual):
+    dst.change(other)
+
+def again_virtual() -> Virtual:
+    a = Virtual(None)
+    b = Virtual(a)
+    reset(a, b)
+    return a
+
+# self is given another object in the @init
+class Other:
+    next: Other | None = None
+
+    @init
+    def make(self, target: Other | None):
+        if target is not None:
+            self.next = target
+            mine = self
+            self = target
+            self.next = mine
+
+# a lambda, and a method value, keep self
+class Calls:
+    n: int = 1
+    const cb: fn(int) -> int
+
+    @init
+    def make(self):
+        self.cb = x -> self.n + x
+
+class Ticks:
+    n: int = 2
+    const cb: fn() -> int
+
+    @init
+    def make(self):
+        self.cb = self.tick
+
+    def tick(self) -> int:
+        return self.n
+
+# a function value given to it can hold anything, here a list it is put in afterwards
+class Given:
+    const cb: fn() -> int
+
+    @init
+    def make(self, cb: fn() -> int):
+        self.cb = cb
+
+def given() -> Given:
+    xs: list[Given] = []
+    g = Given(() -> len(xs))
+    xs.append(g)
+    return g
+
+# so can an Iterable, and a value behind an interface
+class Many:
+    const xs: Iterable[Many]
+
+    @init
+    def make(self, xs: Iterable[Many]):
+        self.xs = xs
+
+def many() -> Many:
+    xs: list[Many] = []
+    m = Many(xs)
+    xs.append(m)
+    return m
+
+interface Named:
+    def name(self) -> str
+
+class Tag:
+    const of: Named | None
+
+    @init
+    def make(self, of: Named | None):
+        self.of = of
+
+class Thing implements Named:
+    tag: Tag | None = None
+
+    def name(self) -> str:
+        return 'thing'
+
+def tagged() -> Tag:
+    thing = Thing()
+    t = Tag(thing)
+    thing.tag = t
+    return t
+
+# a method the @init calls is replaced below, by one that stores self
+class Hooked:
+    me: Hooked | None = None
+
+    @init
+    def make(self):
+        self.hook()
+
+    def hook(self):
+        pass
+
+class HookedBelow(Hooked):
+    @init
+    def make_below(self):
+        Hooked.make(self)
+
+    override def hook(self):
+        self.me = self
+
+# the parent's @init is given self twice: once to build further, once as a value
+class Top:
+    other: Top | None
+
+    @init
+    def make(self, other: Top | None):
+        self.other = other
+
+class Down(Top):
+    @init
+    def make_down(self):
+        Top.make(self, self)
+
+# the parent's @init on self alone is no reason: an Up or a Sound is never in a cycle
+class Up:
+    other: Up | None
+
+    @init
+    def make(self, other: Up | None):
+        self.other = other
+
+class Sound(Up):
+    n: int
+
+    @init
+    def make_sound(self, other: Up | None, n: int):
+        Up.make(self, other)
+        self.n = n
+
+# assigned from outside: by an unpacking assignment, and through the parent's type
+class Pair:
+    left: Pair | None
+
+    @init
+    def make(self, left: Pair | None):
+        self.left = left
+
+def paired() -> Pair:
+    a = Pair(None)
+    b = Pair(a)
+    n = 0
+    a.left, n = b, 1
+    if n == 1:
+        return b
+    return a
+
+class Low:
+    next: Low | None = None
+
+class Lower(Low):
+    n: int = 3
+
+def link(a: Low, b: Low):
+    a.next = b
+
+def lowered() -> Lower:
+    a = Lower()
+    b = Lower()
+    link(a, b)
+    link(b, a)
+    return a
+
+# a copy of a generic class below a class with no references, made only when this function is compiled
+class Flat:
+    n: int = 0
+
+class Loop[T](Flat):
+    next: Loop[T] | None = None
+
+    @init
+    def make(self):
+        self.next = self
+
+class Bag[T](Flat):
+    items: list[T] = []
+
+def flat_first(b: Flat) -> int:
+    c: Flat = b
+    b = Flat()
+    return c.n + b.n
+
+def looped() -> Flat:
+    return Loop[Flat]()
+
+def bagged() -> Flat:
+    s = Bag[Flat]()
+    s.items.append(s)
+    return s
+
+# a class that is never in a cycle holds the last reference to one: the cycle is freed when the holder is
+class Ring:
+    me: Ring | None = None
+
+class Holder:
+    const ring: Ring
+
+    @init
+    def make(self, ring: Ring):
+        self.ring = ring
+
+def held() -> Holder:
+    r = Ring()
+    r.me = r
+    return Holder(r)
+
+# a list between two classes whose fields never change still closes a cycle
+class Item:
+    const bag: Shelf
+
+    @init
+    def make(self, bag: Shelf):
+        self.bag = bag
+
+class Shelf:
+    const items: list[Item]
+
+    @init
+    def make(self):
+        self.items = []
+
+def shelved() -> Item:
+    s = Shelf()
+    it = Item(s)
+    s.items.append(it)
+    return it
+
+@main
+def main():
+    total = 0
+    for i in range(200):
+        total += count(build(6))
+    long_lived = build(10)
+    print(total, count(long_lived))
+    for round in range(3):
+        own = Own()
+        shown = Shown()
+        again1 = again_method()
+        again2 = again_named()
+        virtual = again_virtual()
+        other = Other(Other(None))
+        calls = Calls()
+        ticks = Ticks()
+        giv = given()
+        man = many()
+        tag = tagged()
+        hooked = HookedBelow()
+        down = Down()
+        pair = paired()
+        low = lowered()
+        loop = looped()
+        bag = bagged()
+        holder = held()
+        item = shelved()
+        sound = Sound(Sound(None, 1), 2)
+        flush()
+        print(round, calls.cb(1), ticks.cb(), giv.cb(), tag.of is not None, low.n, flat_first(loop) + flat_first(bag), sound.n, count(long_lived))
+        print(holder.ring.me is not None, len(item.bag.items), own.me is not None, shown.held is not None, again1.next is not None, again2.next is not None)
+        print(other.next is not None, hooked.me is not None, down.other is not None, pair.left is not None, man.xs is not None, virtual.next is not None)
+    flush()
+    print('done')
