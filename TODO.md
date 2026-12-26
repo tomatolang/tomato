@@ -17,3 +17,9 @@
 - Release consumed async generator payloads
   Release consumed async generator payloads while preserving reader order across local, worker, fallback, exported and nested handles. Cover cursor restoration, reference and boxed values, and check that retained payload counts stay bounded during draining.
   Source: [Async generator retention](byre-app://task/tskY8omUCcykBo?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Give host failures specific recovery advice on the Seeds submission page
+  Extend the fake six-failure case in service/test/unit/poller.test.ts:226–242 with an owner status-page check for unchanged v1.0.0. During retry show automatic retry. On rejected/host_unavailable explain repository access and requesting reviewer re-arm, without telling the owner to edit tomato.toml. For rejected/manifest_version_mismatch retain the correction and new-tag advice.
+  Source: [Seeds end-to-end review](byre-app://task/tskGLOYqmOntgx?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Align seed detail API `install` with the public page
+  In service/test/unit/seeds-publication.test.ts publish only demo/preview@1.0.0-pre.1 and assert GET /api/v1/seeds/demo/preview and /seeds/demo/preview both give `tomato seed add demo/preview@1.0.0-pre.1`. After signing 1.0.0 expect bare `tomato seed add demo/preview`. After signing yanks for both expect no command on either surface. Document the empty API representation in service/API.md.
+  Source: [Seeds end-to-end review](byre-app://task/tskGLOYqmOntgx?server=https://byre-biggie-davis.tailcecab.ts.net)
