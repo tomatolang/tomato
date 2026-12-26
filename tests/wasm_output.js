@@ -24,7 +24,8 @@ async function check() {
   for (const [name, stdout, stderr, exit] of [
     ["output_marks", "\uFEFFA\uFEFFB\n\n", "\uFEFFE ", 0],
     ["exit_default", "partial line", "", 0],
-    ["exit_status", "before\npending ", "", 3]
+    ["exit_status", "before\npending ", "", 3],
+    ["divide_by_zero", "", "error[E01]: division by zero\n  at main (line 4)\n", 1]
   ]) {
     const file = "tests/runtime/" + name + ".tom";
     const ir = work + "/output.ll", exe = work + "/output";

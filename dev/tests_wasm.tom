@@ -9,7 +9,12 @@ async def native_wasm_program(r: Run, t: Test):
     name = t.args[0]
     got = await tjsc(r, t, ['site/wasm', 'run', 'tests/programs/' + name + '.tom'])
     expected = 'tests/expected/' + name + '.main.out'
-    # the runner drops one trailing newline and adds an "~rc" line; compare ignoring both
+    # The JS shell's status and the program's final stderr record are independent.
+    last = got[1].rstrip('\n').rpartition('\n')[2]
+    if got[2] != 0 or last != '~rc 0':
+        t.bad('wasm ' + name, f'runner status {got[2]}, expected final ~rc 0\n' + got[1].rstrip('\n'))
+        return
+    # The line-oriented runner adds a newline to unterminated output.
     if got[0].rstrip('\n') == host.read_text_lossy(expected).rstrip('\n'):
         t.ok('wasm ' + name)
     else:
