@@ -9389,6 +9389,7 @@ class Gen:
                        (module == 'utf8' and name in ['tomato_str_byte', 'tomato_str_nbytes']) or
                        (module == 'math' and name == 'tomato_bf_math1') or
                        (module == 'time' and name == 'tomato_time') or
+                       (module == 'httpserver' and name == 'tomato_caught_trace') or
                        (module in ['json', 'value'] and name in ['tomato_json_quote', 'tomato_json_scan', 'tomato_bf_is_boxed']))
         if not trusted:
             self.foreign_call = True
@@ -10924,6 +10925,7 @@ class Gen:
         self.place(bad)
         self.emit(f'store ptr {e}, ptr @tomato_exc')
         self.emit(self.mod.mark_error_seen())
+        self.trace(False)                                # raised here, in the starter: its line follows the dropped task's trace
         self.br(self.unwind_target())
         self.place(ok)
 
@@ -10982,6 +10984,7 @@ class Gen:
         self.cond_br(failed, bad, good)
         self.place(bad)
         self.emit(f'call void @tomato.task.raise(ptr {h})')
+        self.trace(False)                                # the awaiting function is a caller too: its line follows the task's own trace
         self.emit(f'store ptr null, ptr {holder}')       # first: the release can start a collection, which follows the slot
         self.emit(f'call void @tomato_release(ptr {held})')
         self.br(self.unwind_target())
@@ -13048,12 +13051,27 @@ class Gen:
             held = self.tmp('pending')
             self.emit(f'{held} = load ptr, ptr @tomato_exc')
             self.store_owned(hold, ex(held, '@Error'))
+            # with the error go its line, who raised it and its call trace so far (as a bare raise keeps them, D114a): the block can
+            # wait, or raise and catch an error of its own, and either would leave another error's line and trace on this one (D187a)
+            self.mod.declare('declare ptr @tomato_catch_save(i32, i32)')
+            self.mod.declare('declare void @tomato_catch_restore(ptr, ptr, ptr)')
+            parked_line = self.tmp('hline')
+            self.emit(f'{parked_line} = load i32, ptr @tomato_exc_line')
+            hrt = self.tmp('hrt')
+            self.emit(f'{hrt} = load i32, ptr @tomato_exc_rt')
+            hsaved = self.tmp('hsaved')
+            self.emit(f'{hsaved} = call ptr @tomato_catch_save(i32 {parked_line}, i32 {hrt})')
+            hold_state = self.hidden_rc_slot('holdstate')
+            self.store_owned(hold_state, ex(hsaved, 'str'))
             self.emit('store ptr null, ptr @tomato_exc')
             self.block(info.final)
             back = self.tmp('back')
             self.emit(f'{back} = load ptr, ptr {hold}')
             self.emit(f'store ptr null, ptr {hold}')
             self.emit(f'store ptr {back}, ptr @tomato_exc')
+            hstate = self.tmp('hstate')
+            self.emit(f'{hstate} = load ptr, ptr {hold_state}')
+            self.emit(f'call void @tomato_catch_restore(ptr {hstate}, ptr @tomato_exc_line, ptr @tomato_exc_rt)')
         self.br(self.unwind_target())
         self.place(end_l)
         # A syntactic join still exists when every arm returns or propagates.
@@ -16182,7 +16200,7 @@ def qualify_worker_starts(mod: Mod):
             bodies[key] = resume
     # Runtime operations below act on owned operands, immutable data, worker
     # diagnostics or the allocator. FFI declarations always remain a boundary.
-    runtime = 'alloc retain release release_flat is_subclass error_is_snapshot task_cancelled trace trace_clear catch_save catch_restore index_message limit_message'
+    runtime = 'alloc retain release release_flat is_subclass error_is_snapshot task_cancelled trace trace_clear caught_trace catch_save catch_restore index_message limit_message'
     # Initialization records are local to the worker running the constructor.
     runtime += ' init_fields_enter init_fields_leave init_field_set init_write_field init_write_const'
     runtime += ' list_new list_push list_concat list_repeat str_index str_slice str_cmp str_concat str_cat str_len str_char_eq'
@@ -16443,7 +16461,10 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     frame_types = ['u64'] * 9 + ['str', '@Error', queue_ty]
     if mod.threaded:
         frame_types += ['u64', 'str', 'u64']      # task flags, retained failure trace, owner-only export link
-    frame_types += [result_ty] + g.frame_types + ['str', 'str']    # launch site and unread-error origin, both static strings
+    frame_types += [result_ty] + g.frame_types
+    if not mod.threaded:
+        frame_types += ['str']                # the retained failure trace, which the worker ABI has among its fixed fields
+    frame_types += ['str', 'str']             # launch site and unread-error origin, both static strings
     for ft in frame_types:
         slot = FieldInfo()
         slot.name = 'f'
@@ -16856,6 +16877,8 @@ def runtime_tables(mod: Mod) -> str:
             kinds[slot] = 'i32 1'
             if c.is_frame:
                 kinds[slot] = 'i32 99329'         # bit 10: task frame; bits 15 and 16: leading reference offsets carry sites
+                if not mod.threaded:
+                    kinds[slot] = 'i32 230401'    # bit 17: a third leading offset, the failure trace the frame keeps
                 if mod.threaded:
                     result = c.fields[mod.frame_result_index() - 2].ty
                     size = f'i32 ptrtoint (ptr getelementptr (%class.{slot}, ptr null, i32 1) to i32)'
@@ -16866,11 +16889,13 @@ def runtime_tables(mod: Mod) -> str:
             if c.parent != '':
                 zeros[slot] = 'i64 ' + str(mod.code_of('@' + c.parent))
             offs: list[str] = []
+            leading = 0
             if c.is_frame:
-                for i in [len(c.fields), len(c.fields) + 1]:
+                leading = 2 if mod.threaded else 3
+                for i in [len(c.fields), len(c.fields) + 1, len(c.fields) - 1][:leading]:
                     offs.append(f'i32 trunc (i64 ptrtoint (ptr getelementptr (%class.{slot}, ptr null, i32 0, i32 {i}) to i64) to i32)')
             for j, fld in enumerate(c.fields):
-                if is_rc(fld.ty) and (not c.is_frame or j < len(c.fields) - 2):
+                if is_rc(fld.ty) and j < len(c.fields) - leading:
                     offs.append(f'i32 trunc (i64 ptrtoint (ptr getelementptr (%class.{slot}, ptr null, i32 0, i32 {str(j + 2)}) to i64) to i32)')
             offs.append('i32 -1')
             for j, fld in enumerate(c.fields):

@@ -1,0 +1,38 @@
+# the call trace of an error follows it through every await: each awaiting function adds its line, a bare raise after an await keeps
+# it, and what another task raises and catches meanwhile is never mixed in (the trace belongs to the failed task)
+def deep(n: int) -> int:
+    if n == 0:
+        raise ValueError('boom')
+    return deep(n - 1)
+
+async def inner() -> int:
+    await sleep(0.01)
+    return deep(1)
+
+async def middle() -> int:
+    x = await inner()
+    return x + 1
+
+def other():
+    raise KeyError('noise')
+
+async def noise():
+    for i in range(40):
+        try:
+            other()
+        catch KeyError:
+            pass
+        await sleep(0.001)
+
+async def outer():
+    try:
+        await middle()
+    catch ValueError:
+        await sleep(0.01)
+        raise
+
+@main
+async def main():
+    busy = start noise()         # allow: unstable
+    await outer()
+    await busy

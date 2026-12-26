@@ -42,6 +42,8 @@ from json import dumps, loads
 from value import Value
 from urlparse import parse_qs
 
+!tomato_caught_trace() -> str
+
 # files are read on the runtime's blocking-call pool (runtime/tomato_rt.c, "the files std/httpserver.tom serves"): a job is made,
 # submitted, waited for with `await _fd_wait(token, 3)` and always released
 !tomato_served_open(root: str, path: str, most: int, keep: int) -> int
@@ -1274,6 +1276,13 @@ async def _connection[A](server: _Hub, conn: socket.Socket, app: A):
         conn.close()
         await server._closed()
 
+# The call trace of a handler's error, for the log: the lines an uncaught error prints (`  at NAME (line N)`, innermost first), each on
+# a line of its own under the one that says what failed, without the last, which is _answer below (it awaited the handler). The runtime
+# keeps a trace in debug mode only, so this is empty in release mode.
+def _handler_trace(trace: str) -> str:
+    kept = [line for line in trace.split('\n') if line != '' and not line.startswith('  at httpserver._answer (')]
+    return '' if len(kept) == 0 else '\n' + '\n'.join(kept)
+
 async def _answer[A](server: _Hub, req: Request, app: A) -> Response:
     try:
         return await app.handle(req)
@@ -1281,12 +1290,14 @@ async def _answer[A](server: _Hub, req: Request, app: A) -> Response:
         raise e
     catch HTTPError as e:
         if e.status < 100 or e.status > 999:                   # a mistake in the handler, answered like any other
-            await _log(server, f'500 for {req.method} {req.raw_path}: HTTPError with the status {e.status}, which is not 100 to 999')
+            trace = _handler_trace(!tomato_caught_trace())
+            await _log(server, f'500 for {req.method} {req.raw_path}: HTTPError with the status {e.status}, which is not 100 to 999{trace}')
             return text('500 Internal Server Error\n', 500)
         return text(e.message if e.message != '' else f'{e.status} {_reason(e.status)}\n', e.status)
     catch Error as e:
+        trace = _handler_trace(!tomato_caught_trace())       # first: the next error on this thread replaces what the catch kept
         id = '' if e.id == '' else f' ({e.id})'
-        await _log(server, f'500 for {req.method} {req.raw_path}: {e.message}{id}')
+        await _log(server, f'500 for {req.method} {req.raw_path}: {e.message}{id}{trace}')
         return text('500 Internal Server Error\n', 500)
 
 # ---- the server ---------------------------------------------------------------------------------------------------------------------

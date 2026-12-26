@@ -1,0 +1,7 @@
+error: ValueError: boom (raised on line 5)
+  at deep (line 5)
+  at deep (line 6)
+  at inner (line 10)
+  at middle (line 13)
+  at outer (line 29)
+  at main (line 37)

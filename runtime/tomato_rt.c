@@ -76,7 +76,7 @@ typedef struct {
     CycleCollector gc;
     const char *trace_functions[TRACE_MAX];
     Str *unread_site;
-    int trace_lines[TRACE_MAX], trace_count, trace_extra, caught_line;
+    int trace_lines[TRACE_MAX], trace_count, trace_extra, caught_line, caught_count, caught_extra;
     Unread *unread;
     int64_t unread_count, unread_capacity;
 #ifdef THREADED_NATIVE
@@ -127,9 +127,14 @@ static int use_color(void) {
 /* A catch that handles an error clears the trace. The trace ends with the function that catches (a call that failed adds the line it
  * was at), so the entry before the last is the function the catch called and the line that function was at when the error left it:
  * kept for tomato_caught_line, which the test runner reports (the line in the test, not in testing.tom). */
+/* The entries themselves stay where they are after a clear, and caught_count says how many of them are still the trace of the error
+ * that was last caught: tomato_caught_trace reads them, until the next error on this island writes its own (tomato_trace,
+ * tomato_catch_restore). */
 void tomato_trace_clear(void) {
     Island *owner = running_island();
     owner->caught_line = owner->trace_count >= 2 && !owner->trace_extra ? owner->trace_lines[owner->trace_count - 2] : 0;
+    owner->caught_count = owner->trace_count;
+    owner->caught_extra = owner->trace_extra;
     owner->trace_count = owner->trace_extra = 0;
     owner->unread_site = NULL;
 }
@@ -142,6 +147,7 @@ typedef struct { int32_t line, rt, n, more; Str *unread_site; int32_t lines[TRAC
 int64_t tomato_caught_line(void) { return running_island()->caught_line; }
 void tomato_trace(const char *fn, int line) {
     Island *owner = running_island();
+    owner->caught_count = owner->caught_extra = 0;
     if (owner->trace_count < TRACE_MAX) {
         owner->trace_functions[owner->trace_count] = fn;
         owner->trace_lines[owner->trace_count++] = line;
@@ -853,8 +859,29 @@ void tomato_catch_restore(void *state, int32_t *line, int32_t *rt) {
     memcpy(&c, ((Str *)state)->data, sizeof c);
     *line = c.line; *rt = c.rt;
     owner->trace_count = c.n; owner->trace_extra = c.more;
+    owner->caught_count = owner->caught_extra = 0;
     owner->unread_site = c.unread_site;
     for (int i = 0; i < c.n; i++) { owner->trace_lines[i] = c.lines[i]; owner->trace_functions[i] = c.fns[i]; }
+}
+
+/* The call trace of the error that the catch clause running now caught, as an uncaught error prints it: one `  at NAME (line N)` line
+ * for each entry, innermost first, each ended by a newline (and `  ... and N more calls`). A catch discards the trace of its error,
+ * so this is the only way to log it and go on (std/httpserver.tom, for a handler error that becomes a 500). It must be read before the
+ * clause does anything that can raise or wait: the next error on this island replaces it. Empty in release mode, which keeps no
+ * trace. */
+void *tomato_caught_trace(void) {
+    Island *owner = running_island();
+    size_t room = 64;
+    for (int i = 0; i < owner->caught_count; i++) room += strlen(owner->trace_functions[i]) + 32;
+    char *text = malloc(room);
+    if (!text) out_of_memory();
+    size_t n = 0;
+    for (int i = 0; i < owner->caught_count; i++)
+        n += (size_t)snprintf(text + n, room - n, "  at %s (line %d)\n", owner->trace_functions[i], owner->trace_lines[i]);
+    if (owner->caught_extra > 0) n += (size_t)snprintf(text + n, room - n, "  ... and %d more calls\n", owner->caught_extra);
+    Str *s = str_new(text, (int64_t)n);
+    free(text);
+    return s;
 }
 
 void *tomato_str_concat(void *a, void *b) {
@@ -7794,11 +7821,7 @@ static void free_internals(Hdr *h) {
  * collector does not see it), and the error, its line and kind where the compiler put them. When the last reference to such
  * a task goes, the error is handed to the starter if it is still running: it is raised there at the starter's next await. Otherwise
  * it is reported at once and the program will exit with code 1 at its end. */
-struct Unread { void *starter; void *err; int32_t line, rt; Str *site;
-#ifdef THREADED_NATIVE
-    void *trace;
-#endif
-};
+struct Unread { void *starter; void *err; int32_t line, rt; Str *site; void *trace; };
 static int unread_failed;
 static int32_t unread_mode = 2;
 
@@ -7855,18 +7878,6 @@ static void flush_worker_reports(Island *owner) {
 
 void tomato_set_mode(int32_t mode) { unread_mode = mode; }
 void tomato_task_retrieved(void *h) { task_set(h, F_RETRIEVED); }
-#ifdef THREADED_NATIVE
-static void *worker_trace_of(void *h) {
-    return *(void **)((char *)h + 120);
-}
-static void restore_worker_trace(void *trace) {
-    if (trace) {
-        int32_t line, rt;
-        tomato_catch_restore(trace, &line, &rt);
-    }
-}
-void tomato_worker_trace(void *h) { restore_worker_trace(worker_trace_of(h)); }
-#endif
 /* Standard output is buffered, so a full disk or a closed pipe shows only when the buffer is written out: sys.flush() and sys.write_stdout()
  * raise an IOError for it (the reason is left in open_errno for tomato_os_error), and the end of the program, and sys.exit(), say so on
  * standard error and give status 1 (D134a). 1 when the stream has failed. */
@@ -7907,8 +7918,41 @@ void tomato_task_start_site(void *frame, void *literal) {
     *frame_site_slot(frame) = literal;
 }
 
+/* A failed task keeps the call trace of its error (a tomato_catch_save state, owned by the frame), because the island's trace is
+ * one list for all its tasks: by the time the task that awaits this one runs again, another task may have raised or caught an error
+ * of its own. tomato_task_save_error_site stores it when the task fails and whoever raises the task's error again puts it back, so
+ * the trace of an error follows it through every await. The worker ABI has the slot in every frame (byte 120); elsewhere it is the
+ * third leading offset of frames generated since it was added (bit 17). Empty when there is no trace to keep (release mode). */
+static void **frame_trace_slot(Hdr *h) {
+#ifdef THREADED_NATIVE
+    return (void **)((char *)h + 120);
+#else
+    int64_t code = tcode(h);
+    if (!(tomato_kinds[code] & 131072)) return NULL;
+    return (void **)((char *)h + tomato_offsets[code][2]);
+#endif
+}
+static void *frame_trace(void *h) {
+    void **slot = frame_trace_slot(h);
+    return slot ? *slot : NULL;
+}
+static void restore_trace(void *trace) {
+    if (trace) {
+        int32_t line, rt;
+        tomato_catch_restore(trace, &line, &rt);
+    }
+}
+void tomato_worker_trace(void *h) { restore_trace(frame_trace(h)); }
+
 void tomato_task_save_error_site(void *frame) {
     Island *owner = running_island();
+    void **trace = frame_trace_slot(frame);
+    if (trace) {
+        if (!*trace && owner->trace_count > 0)
+            *trace = tomato_catch_save((int32_t)*(int64_t *)((char *)frame + 48), (int32_t)*(int64_t *)((char *)frame + 56));
+        /* the frame has it now: the next error on this island, of whatever task, starts from an empty list */
+        owner->trace_count = owner->trace_extra = 0;
+    }
     *frame_error_site_slot(frame) = owner->unread_site;
     owner->unread_site = NULL;
 }
@@ -7919,6 +7963,9 @@ static Str *frame_error_site(Hdr *h) {
 }
 
 void tomato_task_restore_error_site(void *frame) {
+#ifndef THREADED_NATIVE
+    restore_trace(frame_trace(frame));      /* (the worker ABI's tomato.task.raise calls tomato_worker_trace first) */
+#endif
     running_island()->unread_site = frame_error_site(frame);
 }
 
@@ -7977,9 +8024,7 @@ static void frame_report_unread(Hdr *h) {
     const char *cname = err ? tomato_class_names[((Hdr *)err)->type & TYPE_MASK] : "";
     if (!err || (cname && strcmp(cname, "CancelledError") == 0)) return;
     task_set(h, F_RETRIEVED);
-#ifdef THREADED_NATIVE
     tomato_worker_trace(h);
-#endif
     unread_report(err, (int)*(int64_t *)((char *)h + 48), (int)*(int64_t *)((char *)h + 56), frame_unread_site(h));
 }
 
@@ -8002,15 +8047,11 @@ static void frame_dropped(Hdr *h) {
             }
             tomato_retain(starter); tomato_retain(err);
             Unread u = {.starter = starter, .err = err, .line = line, .rt = rt, .site = frame_unread_site(h)};
-#ifdef THREADED_NATIVE
-            u.trace = worker_trace_of(h);
+            u.trace = frame_trace(h);
             tomato_retain(u.trace);
-#endif
             owner->unread[owner->unread_count++] = u;
         } else if (err) {
-#ifdef THREADED_NATIVE
             tomato_worker_trace(h);
-#endif
             unread_report(err, line, rt, frame_unread_site(h));
         }
     }
@@ -8032,10 +8073,8 @@ void *tomato_pending_pop(void *frame, int32_t *line, int32_t *rt) {
         Unread u = owner->unread[i];
         memmove(owner->unread + i, owner->unread + i + 1, (size_t)(owner->unread_count - i - 1) * sizeof *owner->unread);
         owner->unread_count--;
-#ifdef THREADED_NATIVE
-        restore_worker_trace(u.trace);
+        restore_trace(u.trace);
         tomato_release(u.trace);
-#endif
         *line = u.line; *rt = u.rt;
         owner->unread_site = u.site;
         tomato_release(u.starter);
@@ -8048,10 +8087,8 @@ void *tomato_pending_pop(void *frame, int32_t *line, int32_t *rt) {
 void tomato_pending_flush(void) {
     Island *owner = running_island();
     for (int64_t i = 0; i < owner->unread_count; i++) {
-#ifdef THREADED_NATIVE
-        restore_worker_trace(owner->unread[i].trace);
+        restore_trace(owner->unread[i].trace);
         tomato_release(owner->unread[i].trace);
-#endif
         unread_report(owner->unread[i].err, owner->unread[i].line, owner->unread[i].rt, owner->unread[i].site);
         tomato_release(owner->unread[i].err); tomato_release(owner->unread[i].starter);
     }

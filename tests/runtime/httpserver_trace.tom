@@ -1,0 +1,77 @@
+# std/httpserver: a handler error that becomes a 500 is logged with its own call trace, however many awaits it passed through and
+# whatever another connection raised and caught meanwhile or its own finally block did (the trace belongs to the failed
+# task, not to the thread)
+import asyncio
+import httpserver
+import socket
+from httpserver import Request, Response                     # allow: unstable
+
+def parse(word: str) -> int:
+    if not word.isdigit():
+        raise ValueError(f"'{word}' is not a number")
+    return int(word)
+
+def tidy():
+    try:
+        parse('tidy')
+    catch ValueError:
+        pass
+
+class App:
+    waiting: asyncio.Event = asyncio.Event()     # set once /flights is inside its handler
+    go: asyncio.Event = asyncio.Event()          # set once /now has failed and been logged
+
+    async def limit(self, req: Request) -> int:
+        self.waiting.set()
+        await self.go.wait()
+        return parse(req.arg('limit', 'ten'))
+
+    async def flights(self, req: Request) -> Response:
+        n = await self.limit(req)
+        return httpserver.text(f'{n}\n')
+
+    async def closing(self, req: Request) -> Response:
+        try:
+            return httpserver.text(f"{parse(req.arg('n'))}\n")
+        finally:
+            tidy()                               # an error of its own, raised and caught while the handler's is on its way out
+            await sleep(0.01)                    # and the server's own tasks run
+
+    async def handle(self, req: Request) -> Response:
+        if req.match('GET', '/closing') is not None:
+            return await self.closing(req)
+        if req.match('GET', '/flights') is not None:
+            return await self.flights(req)
+        if req.match('GET', '/now') is not None:
+            return httpserver.text(f"{parse(req.arg('n'))}\n")
+        if req.match('GET', '/status') is not None:
+            raise httpserver.HTTPError(4040, 'a typo')
+        raise httpserver.HTTPError(404)
+
+async def status_of(port: int, path: str) -> str:
+    c = await socket.connect('127.0.0.1', port)
+    await c.send_text(f'GET {path} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n')
+    reply = b''
+    while True:
+        got = await c.recv(65536)
+        if len(got) == 0:
+            break
+        reply = reply + got
+    c.close()
+    return reply.decode().split('\r\n')[0]
+
+@main
+async def main():
+    app = App()
+    server = await httpserver.listen('127.0.0.1', 0)
+    serving = start httpserver.serve(server, app)        # allow: unstable
+    slow = start status_of(server.port, '/flights')      # allow: unstable
+    await app.waiting.wait()
+    print(await status_of(server.port, '/now?n=x'))
+    app.go.set()
+    print(await slow)
+    print(await status_of(server.port, '/status'))
+    print(await status_of(server.port, '/closing?n=y'))
+    print(await status_of(server.port, '/nothing'))
+    server.stop()
+    await serving

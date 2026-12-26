@@ -1,0 +1,4 @@
+error: ValueError: boom (raised on line 7)
+  at leaf (line 7)
+  at work (line 22)
+  at main (line 31)

@@ -147,6 +147,12 @@ ID: the program made the message up) and then the same trace; a release build pr
 with no trace (below), `E11` being the id of "an error raised by the program". A `catch` that handles the error discards its trace. At
 most 24 lines are kept; further ones are counted (`... and 3 more calls`).
 
+The trace follows an error through `await` (D187a). A task that fails keeps the trace of its error, and the function that awaits it
+adds its own line, as a caller does, so an error raised three awaits down lists all three functions. What another task raises or
+catches in the meantime is never mixed in, on one thread or several. A `finally` block that waits, or raises and catches an
+error of its own, leaves the line and trace of the error passing through it as they were. `httpserver` logs this trace under the line of a handler error
+that becomes a 500.
+
 An uncaught failure from a dropped task includes the location where the task was started, including when the starter receives the unread failure at an await and lets it escape. Local delivery preserves the error object a `catch` receives.
 
 For an uncaught E12 in debug mode, the help shows a floating-point base for a negative exponent:

@@ -19,6 +19,17 @@ none (`docs/releasing.md`, Compatibility). When the Unicode version behind the t
 - `any` and `all` accept an `Iterator[bool]` as well as a `list[bool]`, so `any(x < 0 for x in xs)` works without
   building a list. They stop at the item that decides the answer.
 
+### Errors
+
+- The call trace of an error follows it through `await` (D187a): a failed task keeps its own trace and each awaiting
+  function adds its line, so an uncaught error in an async program lists every function it passed through, and never
+  the lines of another task. Before, a trace stopped at the first `await` and could be lost or replaced while other
+  tasks ran.
+- An error keeps its line and call trace while a `finally` block runs. Before, a `finally` that waited, or that raised
+  and caught an error of its own, could leave the first error with the wrong line and no trace.
+- `httpserver` logs the call trace of a handler error that becomes a 500, under the line it already logged (debug
+  mode; release mode keeps no trace).
+
 ### Breaking changes
 
 - Initializers must assign fields without declared values on every successful path, including inherited fields (D12x).

@@ -1,0 +1,14 @@
+httpserver: 500 for GET /now?n=x: 'x' is not a number
+  at parse (line 11)
+  at App.handle (line 46)
+httpserver: 500 for GET /flights: 'ten' is not a number
+  at parse (line 11)
+  at App.limit (line 27)
+  at App.flights (line 30)
+  at App.handle (line 44)
+httpserver: 500 for GET /status: HTTPError with the status 4040, which is not 100 to 999
+  at App.handle (line 48)
+httpserver: 500 for GET /closing?n=y: 'y' is not a number
+  at parse (line 11)
+  at App.closing (line 35)
+  at App.handle (line 42)

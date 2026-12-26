@@ -1,0 +1,33 @@
+# an error keeps its line and call trace while a finally block runs (D187a), whether the block raises and catches an error of its own
+# or waits while another task does
+def other():
+    raise KeyError('noise')
+
+def leaf():
+    raise ValueError('boom')
+
+def tidy():
+    try:
+        other()
+    catch KeyError:
+        pass
+
+async def noise():
+    for i in range(20):
+        tidy()
+        await sleep(0.001)
+
+async def work():
+    try:
+        leaf()
+    finally:
+        tidy()
+        await sleep(0.01)
+
+@main
+async def main():
+    busy = start noise()         # allow: unstable
+    try:
+        await work()
+    finally:
+        await busy
