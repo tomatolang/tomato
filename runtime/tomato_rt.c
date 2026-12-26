@@ -13365,6 +13365,12 @@ int64_t tomato_rename(void *src, void *dst) {
     return 0;
 }
 static void push_int(void *out, int64_t v) { *(int64_t *)tomato_list_push(out, 8) = int_mk_small(v); }
+int64_t tomato_os_same_file(void *a, void *b) {
+    struct stat x, y;
+    return stat(((Str *)a)->data, &x) == 0 && stat(((Str *)b)->data, &y) == 0 &&
+           x.st_dev == y.st_dev && x.st_ino == y.st_ino;
+}
+
 /* stat (follow 1) or lstat (follow 0): pushes size, mode, seconds and nanoseconds of the modification time, and the kind
  * (1 a file, 2 a directory, 3 a symbolic link, 0 anything else) */
 int64_t tomato_stat(void *path, int64_t follow, void *out) {

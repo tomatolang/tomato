@@ -20,6 +20,7 @@ import sys
 !tomato_rmdir(path: str) -> int
 !tomato_remove(path: str) -> int
 !tomato_rename(src: str, dst: str) -> int
+!tomato_os_same_file(a: str, b: str) -> int
 !tomato_stat(path: str, follow: int, out: list[int]) -> int
 !tomato_os_error(what: str) -> str
 !tomato_file_error(path: str, code: int) -> str
@@ -199,6 +200,12 @@ export def rename(src: str, dst: str):
     kind = !tomato_rename(src, dst)
     if kind != 0:
         _raise(kind, !tomato_os_error(f"rename '{src}' to '{dst}'"))
+
+# Internal installer check. Follow links and require both names to exist.
+export def _same_file(a: str, b: str) -> bool:
+    _no_nul(a)
+    _no_nul(b)
+    return !tomato_os_same_file(a, b) != 0
 
 # Internal seed installer query: accounting unit, available blocks and inodes, and measured allocation.
 export def _seed_space(path: str, probe: bool) -> list[int]:

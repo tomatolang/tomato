@@ -336,7 +336,9 @@ export def install_tree(s: Settings, src: Source, th: str, bindir: str):
     try:
         try:
             os.makedirs(th, True)
-            if not is_native_bin(native, bindir):
+            # Creating a missing native/bin through an alias would manufacture an old install.
+            # Let the swap create it, then check the actual directory before linking.
+            if exists(bindir) or islink(bindir) or not possible_native_bin(th, bindir):
                 os.makedirs(bindir, True)
         catch IOError as e:
             die(s, f'cannot make {e.message}')
@@ -355,6 +357,7 @@ export def install_tree(s: Settings, src: Source, th: str, bindir: str):
             die(s, f'cannot write the new install in {th}: {e.message}')
         smoke = smoke_test(s, stage, src.version, work)
         check_signals()
+        lies = ''
         try:
             if exists(native) or islink(native):
                 os.write_text(stage + '/' + PENDING + str(pid), '')
@@ -397,20 +400,21 @@ def kept_name(bindir: str) -> str:
         i += 1
     return n
 
-def is_native_bin(native: str, bindir: str) -> bool:
-    target = native + '/bin'
-    if bindir == target:
-        return True
-    try:
-        return real_path(bindir) == real_path(target)
-    catch IOError:
+# Compare the closest existing parent. A distinct Native directory, file or broken
+# link must go through the normal directory creation check before the swap.
+def possible_native_bin(th: str, bindir: str) -> bool:
+    parent = dirname(bindir)
+    if basename(bindir).lower() != 'bin':
         return False
+    if exists(parent) or islink(parent):
+        return os._same_file(parent, th + '/native')
+    return basename(parent).lower() == 'native' and os._same_file(dirname(parent), th)
 
 # `bindir`/tomato is a link to the install. An existing `tomato` that is not our link (somebody else's program, script or link) is kept as
 # tomato.old (or tomato.old.2, ...) rather than overwritten. A link that already goes to this install is left alone: the package install
 # keeps /usr/local/bin root-owned, so `tomato update` must not need to write there.
 export def link_command(s: Settings, native: str, bindir: str):
-    if is_native_bin(native, bindir):
+    if bindir == native + '/bin' or os._same_file(bindir, native + '/bin'):
         # The executable is already on the requested path. Replacing it would make a link to itself.
         print(f'tomato is at {bindir}/tomato')
         show_path_hint(bindir)
@@ -418,6 +422,8 @@ export def link_command(s: Settings, native: str, bindir: str):
     cmd = bindir + '/tomato'
     target = native + '/bin/tomato'
     try:
+        if not isdir(bindir):
+            os.makedirs(bindir, True)
         if (exists(cmd) or islink(cmd)) and not our_link(cmd, target):
             kept = kept_name(bindir)
             os.rename(cmd, kept)

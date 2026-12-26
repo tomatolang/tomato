@@ -91,15 +91,43 @@ async def native_install(r: Run, t: Test):
     if res.status != 0:
         t.bad(f'scratch tomato install (status {res.status})', res.stdout + res.stderr)
         return
-    home = t.work + '/self'
-    bin = home + '/native/bin'
+    await check_native_bin(r, t, pkg, 'self', t.work + '/self/native/bin', False)
+    os.symlink(t.work, t.work + '/alias')                                 # allow: unstable
+    await check_native_bin(r, t, pkg, 'store', t.work + '/alias/store/native/bin', False)
+    # Probe this volume, since macOS can use either kind of filesystem.
+    os.mkdir(t.work + '/case')
+    separate = not ospath.isdir(t.work + '/CASE')
+    spelling = 'case' if separate else 'CASE'
+    await check_native_bin(r, t, pkg, 'case', t.work + '/' + spelling + '/Native/BIN', separate)
+    if separate:
+        # Try a third install into the symlink fixture with a blocked, distinct bin parent.
+        home = t.work + '/store'
+        os.write_text(home + '/native/second', 'second')
+        os.write_text(home + '/Native', 'blocked')
+        blocked = {'TOMATO_HOME': home, 'TOMATO_BIN': t.work + '/alias/store/Native/BIN'}
+        failed = await host.run([pkg + '/tomato', 'install'], r.root, blocked, r.cpu_of(t))
+        current = ospath.isfile(home + '/native/second')
+        previous = ospath.isfile(home + '/previous/first')
+        t.check('install: a blocked bin parent preserves both generations', '1 True True', f'{failed.status} {current} {previous}')
+
+async def check_native_bin(r: Run, t: Test, pkg: str, name: str, bin: str, separate: bool):
+    home = t.work + '/' + name
     env = {'TOMATO_HOME': home, 'TOMATO_BIN': bin}
-    inst = await host.run([pkg + '/tomato', 'install'], r.root, env, r.cpu_of(t))
-    if inst.status != 0 or ospath.islink(bin + '/tomato') or not ospath.isfile(bin + '/tomato'):
-        t.bad('install: TOMATO_BIN can be the installed binary directory', inst.stdout + inst.stderr)
-    else:
+    native = home + '/native/bin/tomato'
+    for attempt in [1, 2]:
+        label = f'install: {name} attempt {attempt}'
+        inst = await host.run([pkg + '/tomato', 'install'], r.root, env, r.cpu_of(t))
+        if inst.status != 0 or ospath.islink(native) or not ospath.isfile(native) or ospath.islink(bin + '/tomato') != separate:
+            t.bad(label, inst.stdout + inst.stderr)
+            return
         version = await host.run([bin + '/tomato', 'version'], r.root, env, r.cpu_of(t))
-        t.check('install: TOMATO_BIN can be the installed binary directory', '0 False', f'{version.status} {ospath.exists(home + "/previous")}')
+        t.check(label, '0 False', f'{version.status} {ospath.exists(native + ".old")}')
+        if attempt == 1:
+            t.check(label + ' has no backup', 'False', str(ospath.exists(home + '/previous')))
+            os.write_text(home + '/native/first', 'first')
+        else:
+            saved = ospath.isfile(home + '/previous/bin/tomato') and ospath.isfile(home + '/previous/first')
+            t.check(label + ' keeps the first install', 'True False', f'{saved} {ospath.exists(home + "/native/first")}')
 
 # the tests (t_NAME) that this module has
 export def names() -> list[str]:
