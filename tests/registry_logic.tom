@@ -206,6 +206,29 @@ def entries_that_are_not_well_formed_are_left_out():
         assert_equal(v.listed, '2026-11-08T10:00:00Z')
     close_index(idx)
 
+@test.git_formats_for_installs_and_log_verification
+def git_formats_for_installs_and_log_verification():
+    # Read the same index through two fresh readers. Only the log reader accepts SHA-256 commits.
+    short = 'a' * 40
+    wide = 'b' * 64
+    tree1 = 'tree = "git-sha1:' + short + '"\n'
+    tree2 = 'tree = "git-sha256:' + wide + '"\n'
+    digest = 'hash = "sha256:' + wide + '"\n'
+    commits = [short, short, wide, wide, short, wide, wide, wide, wide]
+    pins = [tree1, tree1 + digest, tree2, tree2 + digest, tree2, tree1, digest, tree2 + 'hash = ""\n', tree2[:-3] + 'g"\n']
+    text = ''
+    for i in range(len(pins)):
+        text += f'[[version]]\nversion = "1.0.{i}"\ncommit = "{commits[i]}"\nmodules = ["thing"]\n' + pins[i]
+    makedirs('gitpins/seeds/dave', True)
+    write_text('gitpins/seeds/dave/thing.toml', text)
+    installs = open_index('gitpins', 'fixture', False)
+    assert_equal(versions_of(seed(installs, 'dave/thing')), '1.0.0 1.0.1')
+    close_index(installs)
+    proofs = open_index('gitpins', 'fixture', False)
+    proofs.verify_log = True
+    assert_equal(versions_of(seed(proofs, 'dave/thing')), '1.0.0 1.0.1 1.0.2 1.0.3')
+    close_index(proofs)
+
 @test.yanks_hide_a_version_from_the_listing
 def yanks_hide_a_version_from_the_listing():
     idx = opened()

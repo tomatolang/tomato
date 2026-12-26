@@ -35,6 +35,7 @@ import tests_seedstore
 import tests_seedupdate
 import plan
 import tests_registry
+import tests_regtree
 import tests_registry_author
 import highlighter_lists as hl
 import error_templates as et
@@ -137,6 +138,8 @@ async def run_native(r: Run, t: Test):
             handled = await tests_seedupdate.run(r, t, rt_o)
         if not handled:
             handled = await tests_registry.run(r, t, rt_o)
+        if not handled:
+            handled = await tests_regtree.run(r, t, rt_o)
         if not handled:
             handled = await tests_registry_author.run(r, t)
         if not handled:

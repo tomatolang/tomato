@@ -1,0 +1,273 @@
+# The DISPOSABLE fixture of the tree tests (dev/tests_regtree.tom; D177a of docs/registry.md): a registry whose entries have git's tree id, most of them
+# with no `hash`, as the service writes them for a large seed. From the root of the repository:
+#
+#     tomato run dev/registry_tree_fixture.tom OUTDIR
+#
+# Nothing it writes is checked in: the test makes it again in its own folder (tests/registry/gen.tom makes the checked-in one). OUTDIR gets
+#
+#     files/OWNER/NAME/VERSION/     the files of each version of a seed, as they were committed (a committed builds/ too)
+#     src/OWNER/REPO.git            the bare git repositories, with fixed names and dates, so the ids are the same on every run
+#     index/                        what a registry serves: head.toml, head.toml.sig and pieces/SHA256.tar, signed with the test key keys/registry
+#     facts.txt                     a line `NAME VERSION COMMIT TREE HASH` for each version: git's own tree id of the seed's folder (`git rev-parse`), and
+#                                   seed hash v1 of its files, computed here
+#
+# facts.txt says what is TRUE of each version; the index says some other things on purpose (a tree of another folder, words that are not a tree id). Like
+# gen.tom, this program imports nothing of compiler/src.
+import sys
+import os
+import ospath
+import hashlib
+import tarfile
+
+const URL = 'https://git.fixture.example'
+const OWNER = 'fern'
+const LISTED = '2026-12-10T10:00:00Z'
+
+class Failed(Error):
+    pass
+
+def git_env() -> dict[str, str]:
+    return {'GIT_DEFAULT_HASH': 'sha1', 'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 'fixture', 'GIT_AUTHOR_EMAIL': 'fixture@example.invalid', 'GIT_COMMITTER_NAME': 'fixture', 'GIT_COMMITTER_EMAIL': 'fixture@example.invalid', 'GIT_AUTHOR_DATE': '2026-01-01T00:00:00+0000', 'GIT_COMMITTER_DATE': '2026-01-01T00:00:00+0000'}
+
+# runs a program and gives its standard output; a failure stops the program with what it said
+def must(argv: list[str], env: dict[str, str] | None = None) -> str:
+    r = sys.run(argv, env=env)
+    if r.status != 0:
+        raise Failed(' '.join(argv) + ' failed:\n' + r.stderr + r.stdout)
+    return r.stdout
+
+# ---- the seeds' files ---------------------------------------------------------------------------------------------------------------
+
+def put(folder: str, path: str, text: str, mode: int = 420):
+    p = folder + '/' + path
+    os.makedirs(ospath.dirname(p), True)
+    os.write_text(p, text)
+    os.chmod(p, mode)                                                # allow: unstable
+
+# a small seed: its tomato.toml, one module that says which version it is, and an executable file (its mode is in the hash and in git's tree)
+def write_seed(folder: str, name: str, version: str, needs: str = ''):
+    text = '[seed]\nname = "' + OWNER + '/' + name + '"\nversion = "' + version + '"\ntomato = "0.51"\n'
+    body = 'export def ' + name + '_says() -> str:\n    return "' + name + ' ' + version + '"'
+    if needs != '':
+        text += '\n[seeds]\n"' + OWNER + '/' + needs + '" = "1.0.0"\n'
+        body = 'from ' + needs + ' import ' + needs + '_says\n\n' + body + ' + " with " + ' + needs + '_says()'
+    put(folder, 'tomato.toml', text)
+    put(folder, 'src/' + name + '.tom', body + '\n')
+    put(folder, 'tool.sh', '#!/bin/sh\necho ' + name + '\n', 493)
+
+# what `tomato build` leaves, committed by mistake: in git's tree, and in no seed
+def add_builds(folder: str):
+    put(folder, 'builds/x', 'a build result\n')
+    put(folder, 'builds/deep/y', 'another\n')
+
+# seed hash v1: a line `SHA256  MODE  PATH` for every file but those of the top-level builds/, sorted by path, and the sha256 of those lines
+def hash_of(top: str) -> str:
+    files: list[str] = []
+    for entry in os.walk(top):                                       # allow: unstable
+        rel = entry[0][len(top):].lstrip('/')
+        if rel == 'builds' or rel.startswith('builds/'):
+            continue
+        for f in entry[2]:
+            files.append(f if rel == '' else rel + '/' + f)
+    lines = ''
+    for f in sorted(files):
+        mode = '755' if os.stat(top + '/' + f).mode % 128 // 64 == 1 else '644'
+        lines += hashlib.sha256_hex(os.read_bytes(top + '/' + f)) + '  ' + mode + '  ' + f + '\n'
+    return 'sha256:' + hashlib.sha256_hex(lines.encode())
+
+# ---- the repositories ---------------------------------------------------------------------------------------------------------------
+
+class Fact:
+    commit: str = ''
+    tree: str = ''
+    hash: str = ''
+
+class Gen:
+    out: str = ''
+    work: str = ''
+    facts: dict[str, Fact] = {}
+    said: str = ''
+
+    def folder(self, name: str, version: str) -> str:
+        return self.out + '/files/' + OWNER + '/' + name + '/' + version
+
+    def fact(self, name: str, version: str) -> Fact:
+        return self.facts[name + ' ' + version]
+
+    # one commit of the repository `repo` that holds the given seeds, each in its folder ('' for the root), and what is then true of each
+    def commit(self, repo: str, version: str, places: list[tuple[str, str]]):
+        env = git_env()
+        r = self.work + '/' + repo
+        if not ospath.isdir(r + '/.git'):
+            os.makedirs(r, True)
+            must(['git', 'init', '-q', '-b', 'main', r], env)
+        for f in os.listdir(r):
+            if f != '.git':
+                must(['rm', '-rf', r + '/' + f])
+        for name, sub in places:
+            dest = r if sub == '' else r + '/' + sub
+            os.makedirs(dest, True)
+            src = self.folder(name, version)
+            for f in os.listdir(src):
+                if ospath.isdir(src + '/' + f):
+                    os.copytree(src + '/' + f, dest + '/' + f)       # allow: unstable
+                else:
+                    os.copy(src + '/' + f, dest + '/' + f)           # allow: unstable
+        must(['git', '-C', r, 'add', '-A'], env)
+        must(['git', '-C', r, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', repo + ' ' + version], env)
+        commit = must(['git', '-C', r, 'rev-parse', 'HEAD'], env).strip()
+        for name, sub in places:
+            it = Fact()
+            it.commit = commit
+            it.tree = 'git-sha1:' + must(['git', '-C', r, 'rev-parse', commit + ('^{tree}' if sub == '' else ':' + sub)], env).strip()
+            it.hash = hash_of(self.folder(name, version))
+            self.facts[name + ' ' + version] = it
+            self.said += OWNER + '/' + name + ' ' + version + ' ' + it.commit + ' ' + it.tree + ' ' + it.hash + '\n'
+
+    def bare(self, repo: str):
+        dest = self.out + '/src/' + OWNER + '/' + repo + '.git'
+        os.makedirs(ospath.dirname(dest), True)
+        must(['git', 'clone', '-q', '--bare', self.work + '/' + repo, dest], git_env())
+        must(['git', '-C', dest, 'remote', 'remove', 'origin'], git_env())    # its URL is this run's scratch folder
+
+# the seeds that are one repository each, with their versions
+const SINGLE = ['treeroot 1.0.0', 'treetop 1.0.0', 'treebuilt 1.0.0', 'treemany 1.0.0', 'treeboth 1.0.0', 'treeboth 1.1.0', 'treeliar 1.0.0', 'treeliar 1.1.0', 'treeodd 1.0.0']
+# the seeds of fern/mono.git, each in seeds/NAME, all at one commit
+const MONO = ['monoa', 'monob', 'monoc', 'monoliar']
+
+def build_sources(g: Gen):
+    done: list[str] = []
+    for item in SINGLE:
+        name = item.split(' ')[0]
+        version = item.split(' ')[1]
+        top = g.folder(name, version)
+        write_seed(top, name, version, 'treeroot' if name == 'treetop' else '')
+        if name == 'treebuilt':
+            add_builds(top)
+        if name == 'treemany':
+            # more files than the service reads to compute a hash (500)
+            for i in range(520):
+                put(top, 'data/' + str(i % 7) + '/f' + str(i) + '.txt', str(i) + '\n')
+        g.commit(name, version, [(name, '')])
+        if name not in done:
+            done.append(name)
+    places: list[tuple[str, str]] = []
+    for name in MONO:
+        write_seed(g.folder(name, '1.0.0'), name, '1.0.0')
+        if name == 'monob':
+            add_builds(g.folder(name, '1.0.0'))
+        places.append((name, 'seeds/' + name))
+    g.commit('mono', '1.0.0', places)
+    done.append('mono')
+    for repo in done:
+        g.bare(repo)
+
+# ---- the index --------------------------------------------------------------------------------------------------------------------
+
+# a [[version]] table; `tree` and `digest` (its `hash`) are the values as the entry says them, '' for a field that is not there
+def version_table(name: str, version: str, commit: str, tree: str, digest: str, needs: str = '') -> str:
+    out = '[[version]]\nversion = "' + version + '"\ncommit = "' + commit + '"\n'
+    if tree != '':
+        out += 'tree = "' + tree + '"\n'
+    if digest != '':
+        out += 'hash = "' + digest + '"\n'
+    out += 'tomato = "0.51"\nmodules = ["' + name + '"]\n'
+    if needs != '':
+        out += 'seeds = { "' + OWNER + '/' + needs + '" = "1.0.0" }\n'
+    return out + 'published = 2026-12-10\nlisted = ' + LISTED + '\n\n'
+
+def write_tree(g: Gen, out: str):
+    os.makedirs(out + '/owners', True)
+    os.makedirs(out + '/seeds/' + OWNER, True)
+    os.write_text(out + '/config.toml', '# the tree tests\' index (not a real registry)\nformat = 1\nname = "fixture"\n')
+    os.write_text(out + '/policy.toml', 'version = 1\nnotice_days = 60\n')
+    os.write_text(out + '/names.toml', '')
+    os.write_text(out + '/yanks.toml', '')
+    os.write_text(out + '/owners/' + OWNER + '.toml', '[owner]\npin = "p-fern01"\ncreated = 2026-11-01T09:00:00Z\n')
+    seeds: dict[str, str] = {}
+    # tree only
+    for name in ['treeroot', 'treetop', 'treebuilt', 'treemany', 'monoa', 'monob']:
+        f = g.fact(name, '1.0.0')
+        seeds[name] = version_table(name, '1.0.0', f.commit, f.tree, '', 'treeroot' if name == 'treetop' else '')
+    # hash only, in the repository and at the commit of monoa and monob
+    f = g.fact('monoc', '1.0.0')
+    seeds['monoc'] = version_table('monoc', '1.0.0', f.commit, '', f.hash)
+    # tree only, and the tree is another folder's
+    f = g.fact('monoliar', '1.0.0')
+    seeds['monoliar'] = version_table('monoliar', '1.0.0', f.commit, g.fact('monoa', '1.0.0').tree, '')
+    # tree only: 1.0.0 is right, 1.1.0 says the tree of the commit of 1.0.0
+    a = g.fact('treeliar', '1.0.0')
+    b = g.fact('treeliar', '1.1.0')
+    seeds['treeliar'] = version_table('treeliar', '1.0.0', a.commit, a.tree, '') + version_table('treeliar', '1.1.0', b.commit, a.tree, '')
+    # both: 1.0.0 is right, 1.1.0 has the right hash and the (well-formed) tree of 1.0.0, 1.2.0 has the right hash of its commit and a tree that is no id
+    a = g.fact('treeboth', '1.0.0')
+    b = g.fact('treeboth', '1.1.0')
+    seeds['treeboth'] = version_table('treeboth', '1.0.0', a.commit, a.tree, a.hash) + version_table('treeboth', '1.1.0', b.commit, a.tree, b.hash) + version_table('treeboth', '1.2.0', b.commit, 'git-sha1:abc', b.hash)
+    # the entries that are left out: only 1.0.0 stands
+    f = g.fact('treeodd', '1.0.0')
+    hx = f.tree[len('git-sha1:'):]
+    wide = 'git-sha256:' + hx + hx[:24]
+    text = version_table('treeodd', '1.0.0', f.commit, f.tree, '')
+    text += version_table('treeodd', '1.1.0', f.commit, 'git-sha1:' + hx[:39], '')
+    text += version_table('treeodd', '1.2.0', f.commit, 'git-sha1:' + hx[:39] + 'G', '')
+    text += version_table('treeodd', '1.3.0', f.commit, hx, '')
+    text += version_table('treeodd', '1.4.0', f.commit, 'git-sha256:' + hx, '')
+    text += version_table('treeodd', '1.5.0', f.commit, wide, '')
+    text += version_table('treeodd', '1.6.0', f.commit, wide, f.hash)
+    text += version_table('treeodd', '1.7.0', f.commit, '', '')
+    text += version_table('treeodd', '1.8.0', f.commit, f.tree, 'sha256:abc')
+    seeds['treeodd'] = text
+    for name in seeds.keys():
+        source = '[[source]]\ngit = "' + URL + '/' + OWNER + '/' + ('mono' if name in MONO else name) + '.git"\n'
+        if name in MONO:
+            source += 'path = "seeds/' + name + '"\n'
+        os.write_text(out + '/seeds/' + OWNER + '/' + name + '.toml', source + '\n' + seeds[name])
+    # the signed tar keeps modes: the same ones under any umask
+    for folder, _dirs, files in os.walk(out):                        # allow: unstable
+        os.chmod(folder, 493)                                        # allow: unstable
+        for file in files:
+            os.chmod(folder + '/' + file, 420)                       # allow: unstable
+
+# head.toml, head.toml.sig and the one piece, as `serve` of gen.tom makes them
+def serve(tree: str, tmp: str, key: str, out: str):
+    os.makedirs(out + '/pieces', True)
+    piece = tmp + '/piece.tar'
+    tarfile.create(piece, tree, '', 6, 1767225600)                  # allow: unstable
+    digest = hashlib.sha256_file(piece)                          # allow: unstable
+    os.copy(piece, out + '/pieces/' + digest + '.tar')               # allow: unstable
+    size = os.stat(piece).size
+    os.write_text(out + '/head.toml', 'format = 1\nname = "fixture"\nserial = 1\ngenerated = 2026-12-10T10:00:00Z\n\n[[piece]]\npath = "pieces/' + digest + '.tar"\nsha256 = "' + digest + '"\nsize = ' + str(size) + '\n')
+    must(['ssh-keygen', '-q', '-Y', 'sign', '-f', key, '-n', 'tomato-seeds-index-v1', out + '/head.toml'])
+
+def generate(keys: str, dest: str):
+    os.makedirs(dest, True)
+    g = Gen()
+    g.out = os.realpath(dest)                                        # allow: unstable
+    for d in ['files', 'src', 'index']:
+        os.rmtree(g.out + '/' + d, missing_ok=True)                  # allow: unstable
+    tmp = os.mkdtemp('tomato-registry-tree-')                        # allow: unstable
+    try:
+        g.work = tmp + '/work'
+        os.makedirs(g.work)
+        build_sources(g)
+        os.write_text(g.out + '/facts.txt', g.said)
+        write_tree(g, tmp + '/tree')
+        # ssh-keygen wants a private key that nobody else can read: work on a copy
+        os.copy(keys + '/registry', tmp + '/registry')               # allow: unstable
+        os.chmod(tmp + '/registry', 384)                             # allow: unstable
+        serve(tmp + '/tree', tmp, tmp + '/registry', g.out + '/index')
+        print('wrote ' + g.out)
+    finally:
+        os.rmtree(tmp, missing_ok=True)                              # allow: unstable
+
+@main
+def main(dest: str):
+    keys = os.realpath('tests/registry/keys')                        # allow: unstable
+    if not ospath.isfile(keys + '/registry'):
+        sys.write_stderr('dev/registry_tree_fixture.tom: run it from the root of the repository\n')
+        sys.exit(2)
+    try:
+        generate(keys, dest)
+    catch Failed as e:
+        sys.write_stderr('error: ' + e.message.rstrip('\n') + '\n')
+        sys.exit(1)

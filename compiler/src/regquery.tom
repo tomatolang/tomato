@@ -340,7 +340,9 @@ export def info(words: list[str]) -> list[str]:
             else:
                 lines.append(f'version {chosen.version}:')
                 lines.append(f'  commit {chosen.commit}')
-                lines.append(f'  hash {chosen.hash}')
+                if chosen.tree != '':
+                    lines.append(f'  tree {chosen.tree}')
+                lines.append(f'  hash {chosen.hash}' if chosen.hash != '' else "  hash none: the registry recorded only git's tree id for this version")
                 lines.append(f'  listed {chosen.listed if chosen.listed != "" else "unknown"}')
                 lines.append(f'  modules {", ".join(chosen.modules)}')
                 needs = ', '.join([f'{dn} {chosen.seeds[dn]}' for dn in sorted(chosen.seeds.keys())])

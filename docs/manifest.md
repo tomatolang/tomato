@@ -228,6 +228,7 @@ tomato seed hash [FOLDER]        print the content hash, sha256:..., of a folder
   `tomato seed add dave/thing` (with `@VERSION` allowed) is a **registry seed** (D141a): the registry set up with `tomato seed registry add` (or the built-in one) is asked, and a seed it does not list is refused with one line (E682). A word that is not a seed name or a
   shortcut, or whose owner has a dot or is reserved, is E621. `tomato seed check` accepts a username as the owner and notes that the registry has to have the account (a dotted owner and a reserved name are E580). Nothing in `tomato.toml` or the lock changes for a
   registry seed: its line holds its full name (never an alias or a short name), and a seed whose own manifest says `dave/thing` can also be used under that name from a git URL or a path (an unlisted seed).
+  If the registry supplies only a Git tree ID, the first install checks the tree with Git and records the computed content hash in the usual lock format.
 - **Unlisted seeds.** `tomato seed add --unlisted --git URL (--rev COMMIT | --tag TAG | --branch BRANCH) [--subdir DIR]` adds a seed the registry does not list, from its full git URL (a project only). **`--git` without `--unlisted` is E621**: the flag says the user knows the seed is not in the
   registry. `--path DIR` (a local folder) needs no flag. An existing `{ git = ..., rev = ... }` line of `tomato.toml` is such a seed.
 - **The `# seeds:` line.** A program (the file given to `tomato run`, `build` or `compile`) may name the seeds it needs in its **leading comment block**: the lines from the top that are
@@ -373,7 +374,7 @@ All are `ConfigError` (`tomato explain E555`); the message starts with the file'
 | E598 | a git URL, rev, tag, branch or path that cannot be used (a scheme, `ext::`, a leading hyphen, a rev that is not a full commit id, a `..` in a path) |
 | E599 | `git` failed (or is not installed), or the store folder cannot be made |
 | E600 | a git tree that cannot be a seed (a link, a submodule, an unsafe path, a file too large, a module that does not parse) |
-| E601 | the content hash of a fetched seed, a stored copy or a vendored copy is not the one in tomato.lock |
+| E601 | a fetched seed has a different Git tree ID from its registry entry, or a fetched, stored or vendored copy has a different content hash from its pin |
 | E602 | foreign symbols not accepted (no `--yes`, no terminal, `install --locked`, or the answer was no) |
 | E603 | `seed add` or `remove` cannot edit this tomato.toml safely (it was put back as it was) |
 | E604 | `seed add` or `remove` used on a file that is not a project, a seed that is not listed, or a vendor folder that is outside the project, is the project's own folder (`.`, `""`), starts with `src`, `tests`, `builds` or `.git`, or is a file |

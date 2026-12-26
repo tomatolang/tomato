@@ -496,6 +496,14 @@ export def load_seed(idx: Index, full: str) -> SeedRec | None:
             rec.first_listed = v.listed
     return rec
 
+# why `tree` is not git's id of a tree with its algorithm named, '' when it is: `git-sha1:` and 40 hex digits, or `git-sha256:` and 64 (D177a)
+export def tree_problem(tree: str) -> str:
+    if tree.startswith('git-sha1:') and hex_ok(tree[9:], 40):
+        return ''
+    if tree.startswith('git-sha256:') and hex_ok(tree[11:], 64):
+        return ''
+    return 'the tree is not git-sha1: and 40 hexadecimal digits (or git-sha256: and 64)'
+
 # the version a [[version]] table says, or None (and a note) when it cannot be one
 def version_of(idx: Index, label: str, t: Value, order: int, rec: SeedRec) -> VersionRec | None:
     v = VersionRec()
@@ -516,18 +524,29 @@ def version_of(idx: Index, label: str, t: Value, order: int, rec: SeedRec) -> Ve
     if not sha256_commit and not hex_ok(v.commit, 40):
         note(idx, label, 'version', order, v.version, 'the commit is not a full commit id')
         return None
-    v.hash = text_field(t, 'hash')
-    v.tree = text_field(t, 'tree')
-    # A log leaf pins the commit and tree of the same Git repository. Older, unlogged
-    # SHA-1 entries may have only a seed hash, and a present hash must still be valid.
-    if idx.verify_log and (sha256_commit or t.has('tree')):
-        prefix = 'git-sha256:' if sha256_commit else 'git-sha1:'
-        if not v.tree.startswith(prefix) or not hex_ok(v.tree[len(prefix):], len(v.commit)):
-            note(idx, label, 'version', order, v.version, 'the tree is not a full Git tree id matching the commit format')
+    # the pins of the files (D177a): `hash`, the seed hash v1, and `tree`, git's id of the seed's folder at the commit, kept as written. A registry
+    # records the hash only for a seed small enough to read, so an entry may have a tree alone (v.hash is '' then); one that is there and is
+    # not well formed leaves the entry out, as any other field does
+    if t.has('hash'):
+        v.hash = text_field(t, 'hash')
+        if len(v.hash) != 71 or not v.hash.startswith('sha256:') or not hex_ok(v.hash[7:], 64):
+            note(idx, label, 'version', order, v.version, 'the hash is not sha256: and 64 hexadecimal digits')
             return None
-    uses_tree = idx.verify_log and v.tree != '' and not t.has('hash')
-    if not uses_tree and (len(v.hash) != 71 or not v.hash.startswith('sha256:') or not hex_ok(v.hash[7:], 64)):
-        note(idx, label, 'version', order, v.version, 'the hash is not sha256: and 64 hexadecimal digits')
+    if t.has('tree'):
+        v.tree = text_field(t, 'tree')
+        why = tree_problem(v.tree)
+        if why != '':
+            note(idx, label, 'version', order, v.version, why)
+            return None
+        if not sha256_commit and v.tree.startswith('git-sha256:'):
+            note(idx, label, 'version', order, v.version, 'the tree is a git-sha256 id, but the commit is a SHA-1 id')
+            return None
+    # A SHA-256 log entry must pin the corresponding Git tree even when it also has a seed hash.
+    if sha256_commit and not v.tree.startswith('git-sha256:'):
+        note(idx, label, 'version', order, v.version, 'a SHA-256 commit needs a git-sha256 tree id')
+        return None
+    if v.hash == '' and v.tree == '':
+        note(idx, label, 'version', order, v.version, 'it has no hash and no tree: one of them pins the files')
         return None
     v.tomato = text_field(t, 'tomato')
     if t.has('modules'):

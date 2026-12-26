@@ -21,6 +21,8 @@ none (`docs/releasing.md`, Compatibility). When the Unicode version behind the t
 - `tomato seed registry update` retries a signature mismatch over HTTPS once, reuses unchanged index pieces,
   and verifies that the transparency log continues the one it previously saw. Use `tomato seed verify OWNER/NAME@VERSION`
   to check a version's inclusion. A successful check saves the proof for later offline use.
+- `tomato seed add` and `tomato seed install` can install registry versions pinned by a Git tree ID alone.
+  Tomato checks the tree on first install and records the computed content hash in `tomato.lock`.
 
 ### Language
 

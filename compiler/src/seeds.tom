@@ -12,7 +12,7 @@ from manifest import Manifest, SeedReq, Wanted, entry_markers_of, read_manifest,
 from modnames import std_modules, reserved_modules
 from parser import parse
 from manedit import add_entry, remove_entries
-from seedstore import store_dir, make_scratch, remove_tree, fetch_tree, retain_git_seed, resolve_ref, git_url_problem, is_commit_id, ref_problem, subdir_problem
+from seedstore import store_dir, make_scratch, remove_tree, fetch_tree, fetch_seed, retain_git_seed, resolve_ref, git_url_problem, is_commit_id, ref_problem, subdir_problem
 from index import Index, SeedRec, VersionRec, close_index, load_seed, newest_listed, newest_on_line, version_named, seed_name_problem, owner_problem, seeds_with_source
 from regonline import can_ask, ask_version
 from regclient import Pick, yank_word, yank_warnings, Root, select, read_user_config, pick_registry, open_registry, pick_seed, need_seed, summary_lines, ignored_lines
@@ -31,6 +31,7 @@ export class Locked:
     git: str = ''              # source 'git' and 'registry': the URL (as written in tomato.toml, or in the registry's source entry)
     commit: str = ''           # source 'git' and 'registry': the commit, 40 hex digits (the manifest's rev)
     hash: str = ''             # 'sha256:' and the hex of the seed hash v1
+    tree: str = ''             # not in the lock: git's id of the seed's folder at the commit ('git-sha1:' and 40 hex digits), as the registry's entry says it, for the fetch to check (D177a)
     modules: list[str] = []
     symbols: list[str] = []    # the foreign `!name(...)` symbols the seed's modules declare, as the user accepted them (D94b item 9)
     sites: list[str] = []      # not in the lock: `name TAB where` for each declaration, to show when asking
@@ -519,7 +520,15 @@ def locked_registry_seed(m: Manifest, e: Locked, have: str, opts: Opts) -> Locke
     why = git_url_problem(e.git)
     if why != '':
         fail(598, m.path, f'the git URL of the seed {e.name} cannot be used: {why}')
-    for folder in [store_dir(e.hash), vendor_folder(m, e.name)]:
+    # an entry with no seed hash (the registry gave git's tree id alone, and no lock holds this version yet, D177a) names no folder of the
+    # store: it is fetched, git answers for its tree, and the hash of the files written is what the lock and the store keep from then on
+    pinned = e.hash != ''
+    if not pinned and e.tree == '':
+        fail(684, m.path, f'the entry of {e.name} {e.version} has no content hash and no tree id: nothing pins its files')
+    places: list[str] = []
+    if pinned:
+        places = [store_dir(e.hash), vendor_folder(m, e.name)]
+    for folder in places:
         if folder != '' and isdir(folder):
             there = read_manifest(folder + '/tomato.toml') if isfile(folder + '/tomato.toml') else Manifest()
             if there.kind == 'seed' and there.name != e.name and seed_hash(folder) == e.hash:
@@ -534,16 +543,20 @@ def locked_registry_seed(m: Manifest, e: Locked, have: str, opts: Opts) -> Locke
             check_entry_match(m, e, s, folder)
             return with_entry_fields(s, e)
     if opts.offline:
-        fail(605, m.path, f'the seed {e.name} is not in the seed store ({store_dir(e.hash)}) or the vendor folder, and --offline does not run git: run `tomato seed install` once with the network')
+        where = f'the seed store ({store_dir(e.hash)}) or the vendor folder' if pinned else 'tomato.lock'
+        fail(605, m.path, f'the seed {e.name} is not in {where}, and --offline does not run git: run `tomato seed install` once with the network')
     scratch = make_scratch()
     s = Locked()
     try:
         tree = scratch + '/tree'
-        fetch_tree(e.git, e.commit, tree, scratch, e.path)
+        # the kept clone is used only when a seed hash checks the files (seedstore.tom, fetch_seed)
+        fetch_seed(e.git, e.commit, tree, scratch, e.path, '', '', pinned, e.tree)
         s = describe_folder(m, e.name, tree, have, True)
-        if s.hash != e.hash:
+        if pinned and s.hash != e.hash:
             fail(601, m.path, f'the seed {e.name} fetched from {e.git} at {e.commit[:12]} has the content hash {s.hash}, but its entry (tomato.lock) says {e.hash}: either the repository does not hold what the owner published, or the hash in tomato.lock was changed (nothing was stored)\n  = help: if tomato.lock was edited, restore it from version control; or delete the entry of {e.name} from it and run tomato seed install, which takes the entry from the registry again')
         check_entry_match(m, e, s, tree)
+        if not pinned:
+            print(f"note: the registry lists {e.name} {e.version} with git's tree id and no content hash: the tree {e.tree.partition(':')[2][:12]} was checked with git, and the content hash was computed for tomato.lock")
         retain_git_seed(e.git, e.commit, scratch)
         place = store_dir(s.hash)
         if isdir(place) and seed_hash(place) != s.hash:
@@ -578,6 +591,8 @@ def entry_locked(rec: SeedRec, v: VersionRec) -> Locked:
     e.commit = v.commit
     e.path = rec.path
     e.hash = v.hash
+    if v.hash == '':
+        e.tree = v.tree             # the registry's one pin of this version: the fetch checks it (an entry with a hash is checked by the hash, as it always was)
     e.pin = rec.pin
     e.modules = v.modules
     e.requires = requires_text(v.seeds)
@@ -648,13 +663,17 @@ def registry_seeds(m: Manifest, have: str, opts: Opts, old: list[Locked], wanted
             e = entry_locked(rec, v)
             if c.name in byname:
                 was = byname[c.name]
-                if was.version == e.version and (was.commit != e.commit or was.hash != e.hash or was.git != e.git or was.path != e.path):
-                    fail(684, m.path, f'tomato.lock has {c.name} {c.version} at commit {was.commit[:12]} ({short_hash(was.hash)}), but the registry now says commit {e.commit[:12]} ({short_hash(e.hash)}): a published version never changes, so one of them was altered (the lock is what builds)')
+                if was.version == e.version and (was.commit != e.commit or (e.hash != '' and was.hash != e.hash) or was.git != e.git or was.path != e.path):
+                    fail(684, m.path, f'tomato.lock has {c.name} {c.version} at commit {was.commit[:12]} ({short_hash(was.hash)}), but the registry now says commit {e.commit[:12]} ({short_hash(e.hash) if e.hash != "" else "no hash"}): a published version never changes, so one of them was altered (the lock is what builds)')
+                if was.version == e.version and e.hash == '':
+                    # the registry gives the tree id alone, and the lock holds this version at the same commit (which names one tree): the hash the
+                    # lock holds, computed when the seed was first fetched and its tree checked, names the copy in the store and checks a new fetch
+                    e.hash = was.hash
             if v.yanked != '':
                 print(f'warning: {c.name} {yank_word(v)}')
             if '-' in v.version:
                 print(f'warning: {c.name} {v.version} is a pre-release: it is used because a requirement names it (`add` and `update` choose only releases)')
-            if v.yanked == 'owner' and v.yank_kind == 'malware' and not opts.allow_yanked and not isdir(store_dir(e.hash)):
+            if v.yanked == 'owner' and v.yank_kind == 'malware' and not opts.allow_yanked and (e.hash == '' or not isdir(store_dir(e.hash))):
                 fail(685, m.path, f'{c.name} {yank_word(v)}: its owner says it is malware, so it is not fetched (add --allow-yanked to fetch it anyway)')
             s = locked_registry_seed(m, e, have, opts)
             s.test_only = c.test_only

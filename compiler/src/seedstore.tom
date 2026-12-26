@@ -307,6 +307,32 @@ export def resolve_ref(url: str, tag: str, branch: str, scratch: str) -> str:
 # the bare repository that git works in goes there. Errors: E595 (a URL or a revision that cannot be used), E596 (git failed),
 # E597 (the tree cannot be a seed).
 export def fetch_tree(url: str, rev: str, dest: str, scratch: str, subdir: str, tag: str = '', branch: str = '') -> str:
+    return fetch_seed(url, rev, dest, scratch, subdir, tag, branch, True, '')
+
+# git's id of the tree that is the seed's folder at the commit, with its algorithm named as a registry writes it (D177a): `git-sha1:` and 40
+# hex digits, `git-sha256:` and 64 in a repository of that format; '' when the commit has no such folder (the listing says why)
+def tree_id(repo: str, url: str, rev: str, subdir: str) -> str:
+    got = ''
+    name = rev + '^{tree}'
+    if subdir != '':
+        name = rev + ':' + subdir
+    try:
+        got = git(repo, url, ['rev-parse', '--verify', '--quiet', name], 'git rev-parse').strip()
+    catch ConfigError as e:
+        return ''
+    if len(got) == 40:
+        return 'git-sha1:' + got
+    if len(got) == 64:
+        return 'git-sha256:' + got
+    return ''
+
+# fetch_tree, and the two things a registry entry that has git's tree id and no seed hash needs (D177a). `want_tree` (not '') is the tree id
+# the entry names: git's own id of the seed's folder at the commit, in the repository the commit was fetched into, must be that one, and
+# nothing is written when it is not (E601). The id covers every file below the folder, a committed builds/ too, which is why it is asked of
+# git and not rebuilt from the files written here. `cache` False fetches again even when the kept clone has the commit: a kept clone was
+# checked by git when it arrived (fsckObjects) and not since, and with no seed hash to compare the files with, the tree id is believed
+# only of objects git checked in this fetch.
+export def fetch_seed(url: str, rev: str, dest: str, scratch: str, subdir: str, tag: str, branch: str, cache: bool, want_tree: str) -> str:
     problem = git_url_problem(url)
     if problem != '':
         fail(598, f'the git URL "{url}" cannot be used: {problem}')
@@ -316,7 +342,7 @@ export def fetch_tree(url: str, rev: str, dest: str, scratch: str, subdir: str, 
     if not is_commit_id(rev):
         fail(598, f'the revision "{rev}" of {url} is not a full commit id (40 lowercase hex digits): a tag or a branch moves, so the manifest names the commit (git rev-parse TAG^{{commit}} prints it)')
     limits = seed_limits()
-    repo = cached_commit(url, rev)
+    repo = cached_commit(url, rev) if cache else ''
     got = rev
     if repo == '':
         help = 'check that the repository is there and has that commit (a git seed names its commit in tomato.toml or tomato.lock; a commit that was edited or a repository that was rewritten is not found)'
@@ -339,6 +365,12 @@ export def fetch_tree(url: str, rev: str, dest: str, scratch: str, subdir: str, 
             git(repo, url, ['update-ref', 'refs/tomato/seed', rev], 'git update-ref')
     if got != rev:
         bad_tree(url, rev, f'git sent the commit {got}, not the one asked for')
+    have_tree = ''
+    if want_tree != '':
+        have_tree = tree_id(repo, url, rev, subdir)
+        if have_tree != '' and have_tree != want_tree:
+            where = f'{rev[:12]}, folder {subdir}' if subdir != '' else rev[:12]
+            fail(601, f'the seed at {url} ({where}) has the tree {have_tree} in git, but its entry says {want_tree}: the repository does not hold what the registry listed (nothing was stored)')
     listing = git(repo, url, ['ls-tree', '-r', '-z', '--long', '--full-tree', rev], 'git ls-tree')
     names: list[str] = []
     blobs: list[str] = []
@@ -406,6 +438,8 @@ export def fetch_tree(url: str, rev: str, dest: str, scratch: str, subdir: str, 
         if subdir != '':
             bad_tree(url, rev, f'it has no files in the folder {subdir} (is that path right?)')
         bad_tree(url, rev, 'it has no files')
+    if want_tree != '' and have_tree == '':
+        bad_tree(url, rev, 'git gave no tree id for its folder, so its entry cannot be checked')
     makedirs(dest)
     for i in range(len(names)):
         out = dest + '/' + names[i]

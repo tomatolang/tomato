@@ -192,9 +192,23 @@ The pieces are tar files (`std/tarfile`: plain or gzip) of the **tree**: all the
 A `[[version]]` has `version`, `commit` (40 hex digits for Git SHA-1, 64 for Git SHA-256), an optional `hash` (`sha256:` and 64 hex digits), `tomato`, `modules` (at least one), `seeds` (a table of name to minimum version) and optionally `published` (the author's date) and
 `listed` (when it entered the index), and, for the service of D167a (versions come from git tags), `tag` (the tag it was recorded from), `tag_moved` (the date the tag was later seen on another commit; the registry kept the first) and `log` (the zero-based position of the version's leaf in the transparency log, D172a). `seed verify` uses `log`, `tree` and the other pins in the signed entry.
 
-**Git tree and seed hash (D177a).** The service records the Git tree ID of the seed's folder at the commit and computes seed hash v1 only for trees small enough to read.
-`seed verify OWNER/NAME@VERSION` accepts a `git-sha1:` tree with 40 lowercase hex digits or a `git-sha256:` tree with 64. The commit must use the same Git format.
-The log leaf includes both Git IDs and the seed hash, or `-` for an absent hash (architecture 24.2). Installation still requires a SHA-1 commit and a seed hash. A seed's file may also have an optional `[unreachable]` table with `since` (the registry could not read the repository for a long time; listing-only, D174a). An entry that is not well formed (a bad commit, a version that is not one, a version twice: the first stands) is **left out and noted**; `tomato seed add NAME@VERSION` and `info`
+**`tree` and a `hash` that may be absent (D177a).** The service always records the Git tree ID of the seed's folder at the version's commit.
+It writes the ID as `tree` with an algorithm prefix, `git-sha1:` and 40 hex digits or `git-sha256:` and 64. For a tree small enough to read,
+it also records `hash` (`sha256:` and 64 hex digits), the seed hash v1. The client leaves out an entry with neither pin, a malformed pin,
+or a tree whose Git format differs from the commit. The log reader also accepts 64-digit commits with a matching `git-sha256:` tree,
+even when the service omits the seed hash. Installation still requires a SHA-1 commit.
+
+The client checks the content hash when the registry supplied one. For a tree-only entry without a lock, it fetches the pinned commit
+into a fresh repository so Git checks the objects as they arrive. It reads the tree ID with `git rev-parse COMMIT^{tree}` for a root seed
+or `git rev-parse COMMIT:SUBDIR` for a seed in a folder. A mismatch stops with E601 before the seed is stored. Git's tree covers a
+committed `builds/`, which seed hash v1 leaves out.
+
+After a successful check, the client computes seed hash v1 and reports that it checked the tree. The computed hash names the store copy and
+goes in the existing `tomato.lock` format. A matching locked version at the same commit, URL and path keeps its hash when the index is read
+again. Older clients can use the resulting lock with `run`, `seed install --locked` and `seed verify`. `tomato seed info NAME@VERSION`
+shows the tree and whether the registry recorded a content hash.
+
+The log leaf includes both Git IDs and the seed hash, or `-` for an absent hash (architecture 24.2). A seed's file may also have an optional `[unreachable]` table with `since` (the registry could not read the repository for a long time; listing-only, D174a). An entry that is not well formed (a bad commit, a version that is not one, a version twice: the first stands) is **left out and noted**; `tomato seed add NAME@VERSION` and `info`
 say which. **A file says what is true now; there is no history in it.** Unknown fields and files are ignored, so the registry may add them without a new format; one that changes the meaning of an old one needs a new `format`.
 A tree has no signatures inside: the head's signature covers the hash of every piece, so every byte.
 
