@@ -1,6 +1,6 @@
-// The account's part of the API (architecture 7, API.md): tokens (a SESSION only: a token cannot make a token) and device login.
+// The account's part of the API (architecture 7, API.md): tokens (a SESSION only: a token cannot make a token, it can only end itself) and device login.
 import { pollDevice, startDevice } from '../auth/device';
-import { listTokens, newTokenStatements, revokeToken, validateNewToken } from '../auth/tokens';
+import { listTokens, newTokenStatements, revokeToken, validateNewToken, type Principal } from '../auth/tokens';
 import { guardFailure, sessionStillThere } from '../db/guard';
 import { ApiError, json } from '../errors';
 import { kickMail } from '../mail/outbox';
@@ -42,6 +42,20 @@ const tokensDelete: RouteSpec = {
   },
 };
 
+// `tomato seed logout`: the presented token ends itself, whatever its scopes or seed limit. It names no id, so it can never reach another token.
+// Its own bucket: an account that used up its other changes for the hour can still end a token.
+const tokenCurrentDelete: RouteSpec = {
+  method: 'DELETE', pattern: '/api/v1/tokens/current', kind: 'api', auth: 'token', stateChanging: true, csrf: 'none',
+  csrfWhyNot: 'the bearer token is the only credential: a cookie is never read, and a browser never adds the header by itself',
+  rate: [{ setting: 'rate.account_change_per_account_per_hour', per: 'account', windowS: HOUR, bucket: 'token_self_revoke' }],
+  handler: async (r) => {
+    const token = r.principal as Extract<Principal, { kind: 'token' }>;
+    // false: another request revoked it after the guard read it
+    if (!(await revokeToken(r.svc, token.accountId, token.tokenHash, 'token'))) throw new ApiError(401, 'unauthorized', 'A valid token or sign-in is needed.', {}, { 'www-authenticate': 'Bearer' });
+    return json({ prefix: token.prefix, revoked: true });
+  },
+};
+
 const deviceStart: RouteSpec = {
   method: 'POST', pattern: '/api/v1/device', kind: 'api', auth: 'none', stateChanging: true, csrf: 'none',
   csrfWhyNot: 'no cookie and no session: the call grants nothing until a signed-in person approves the code in a browser', bodyMax: 'body_max.device',
@@ -68,4 +82,4 @@ const deviceToken: RouteSpec = {
   },
 };
 
-export const API_ROUTES: readonly RouteSpec[] = [tokensGet, tokensPost, tokensDelete, deviceStart, deviceToken];
+export const API_ROUTES: readonly RouteSpec[] = [tokensGet, tokensPost, tokensDelete, tokenCurrentDelete, deviceStart, deviceToken];

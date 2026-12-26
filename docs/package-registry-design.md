@@ -1015,9 +1015,7 @@ only then replace its local copy (`seeds/index/NAME/tree`). A failure at any ste
 
 ### 9.5 The write API (proposed; the detail is in `docs/seed-registry-architecture.md` section 7)
 
-JSON over https at `/api/v1/`, `Authorization: Bearer TOKEN` (or the session cookie from the website, which also needs a CSRF token). Every write
-is **idempotent** with an `Idempotency-Key` header. None of it is read by the client; the commands of section 12 that call it (`login`, `publish`,
-`refresh`, `yank`, `request-name`, `verify-request`) are **not built** in this repository (TODO). The website has forms for listing, refresh, short names, verification and tokens, but not for yank or unyank.
+JSON over https at `/api/v1/`, `Authorization: Bearer TOKEN` (or the session cookie from the website, which also needs a CSRF token). Registry writes use an `Idempotency-Key` header. The author commands in section 12 call this API. The website has forms for listing, refresh, short names, verification and tokens, but not for yank or unyank.
 **No endpoint takes a version, a commit or a hash from the client** (D167a): the registry reads them from git itself (section 9.6).
 
 | Request | Scope | Does |
@@ -1033,6 +1031,7 @@ is **idempotent** with an `Idempotency-Key` header. None of it is read by the cl
 | `POST /api/v1/reports` `{seed, version?, kind, text, contact?}` | none (Turnstile, rate limit) | a report: malware, a leaked secret, a lookalike, a legal demand (section 17.10) |
 | `POST /api/v1/device`, `POST /api/v1/device/token` | none | the device-login flow of section 1.3 |
 | `GET/POST/DELETE /api/v1/tokens` | session only | list, make and revoke tokens: a token cannot make a token |
+| `DELETE /api/v1/tokens/current` | bearer token, any scope | revoke the presented token (`tomato seed logout`) |
 | `GET /api/v1/me` | `read-account` | the account, its seeds and their statuses |
 
 The earlier `POST .../versions` (the author posts a version, a commit and a hash) is **gone** (D167a): publishing is a git tag, not a request. Account,
@@ -1132,11 +1131,11 @@ build, or see an account's token or passkey (section 18.9.3 lists the powers and
    The registry finds the tag on its schedule, or at once with `tomato seed refresh dave/thing`, or when a user asks for `dave/thing@1.2.0`; the version is listed, or
    rejected with the rule, in minutes. A later version is step 5 only.
 
-`tomato seed yank dave/thing 1.1.0 --kind security --reason "..."` (**not built**) posts the owner's yank; a reviewer's emergency yank is made on
+`tomato seed yank dave/thing 1.1.0 --kind security --reason "..."` posts the owner's yank; a reviewer's emergency yank is made on
 the reviewers' page (section 9.8).
 
 **Optional, for a short name (D100a):** after step 5 the seed is usable and listed by the policy (section 18.3). To get a short name, ask on the website
-or with `tomato seed request-name dave/thing` (**not built**); it goes to the reviewers' queue and a reviewer usually accepts (section 18.9). None of
+or with `tomato seed request-name dave/thing`; it goes to the reviewers' queue and a reviewer usually accepts (section 18.9). None of
 this is needed to publish, to be listed or to use a seed.
 
 ## 11. Seed checks
@@ -1185,14 +1184,15 @@ tomato seed registry add NAME URL --key KEY... [--default]   add a registry (the
 tomato seed registry update [NAME] [--allow-older]           fetch the signed head and the pieces again (section 9.3)
 tomato seed registry list                   the registries, the serial each local copy is at, and how many keys
 
-# for a seed's author (not built: they call the service, section 9.5; the website has forms for all but yank, unyank, endorse and score):
+# for a seed's author (they call the service, section 9.5; see docs/registry.md for the flags):
 tomato seed login [--token] | logout        store or remove a token (section 1.3)
 tomato seed check                           the seed checks (section 11);  tomato seed hash    print the content hash
-tomato seed publish GIT_URL                 list a seed once (D167a); versions then come from its git tags (a name from the local tomato.toml)
+tomato seed publish GIT_URL [--dry-run]     list a seed or move its source; versions come from its git tags (a name from the local tomato.toml)
 tomato seed refresh NAME                    ask the registry to read the repository's tags now
-tomato seed verify-request                  ask a person to verify the account, to list past the cap of 25 seeds (D168a)
+tomato seed verify-request --kind KIND      ask a person to verify the account, to list past the cap of 25 seeds (D168a)
 tomato seed yank NAME VERSION --kind K --reason TEXT      the owner's yank;  tomato seed unyank NAME VERSION
 tomato seed request-name NAME               ask for a short name (to the reviewers' queue)
+# proposed:
 tomato seed endorse NAME | unendorse NAME   a recommendation ("star") of a seed (section 18.6)
 tomato seed score NAME                      the listing status, policy level and the breakdown of the score (section 18.5)
 ```

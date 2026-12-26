@@ -54,7 +54,7 @@ The **code is stable** and a command prints its own line from it; the message is
 | 400 | `authorization_pending`, `slow_down`, `expired_token`, `access_denied` | device login, as RFC 8628 (below) **[stage 5]** | `slow_down` carries the new `interval` |
 | 409 | `account_has_seeds`, `last_method`, `username_unavailable` | an account with a listed seed cannot be deleted; the last sign-in method cannot be removed; the username was taken meanwhile **[stage 5]** | |
 | 403 | `human_check_failed` | the human check refused: `reason` is `missing`, `invalid`, `expired`, `replayed` | `reason`, `challenge` (when the client may try again) |
-| 403 | `package_cap_reached` | listing past the cap of seeds (architecture 11.5) | `cap`, `used`, `verify_url` |
+| 403 | `package_cap_reached` | listing past the cap of seeds (architecture 11.5) | `cap`, `used`, `verified` (account verification, independent of email verification), `verify_url` |
 | 404 | `log_proof_not_found` | a malformed proof range or a size outside the published log | |
 | 503 | `log_proof_limit` | a proof exceeds the configured R2 tile budget | |
 | 404 | `not_found` | no such route (also an unknown seed or version) | |
@@ -208,6 +208,14 @@ It lists active seeds with at least one installable version in the signed head. 
 - **`POST`:** `{"label": "ci", "scopes": ["publish"], "seeds": ["dave/thing"], "ttl_days": 365}` **[proposal: fields]** -> `201` the same object plus `"token": "tsd_..."` **shown once**. `ttl_days` defaults to `token_default_ttl_days` and may not exceed `token_max_ttl_days`.
 - **`DELETE /api/v1/tokens?id=ID`:** revokes. **Response:** `200` `{"id": "...", "revoked": true}`.
 - **Errors:** `bad_request`, `unauthorized`, `session_required`, `not_found`, `token_limit_reached`, `rate_limited`. **Limits:** `tokens_per_account`.
+
+#### `DELETE /api/v1/tokens/current`: a token ends itself (`tomato seed logout`)
+Deploy this route before releasing the author CLI. On an older registry, logout removes the matching saved credential and directs the author to revoke the still-active token on the website.
+
+- **Auth:** **a bearer token only**, with any scopes and any seed limit. A session cookie is not read (`401`).
+- **Request:** no body. **Does:** revokes exactly the token presented. It takes no id, so it can never reach another token.
+- **Response:** `200` `{"prefix": "tsd_AB12CD34", "revoked": true}`. Every later call with the token, this one included, is `401 unauthorized`: a client that retries may read that as "already revoked".
+- **Errors:** `unauthorized`, `rate_limited`. **Limits:** `rate.token_per_minute`, and `rate.account_change_per_account_per_hour` counted apart from the account's other changes.
 
 ### The account
 

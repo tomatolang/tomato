@@ -249,9 +249,9 @@ const CSRF_ROUTES = STATE_CHANGING.filter((r) => r.csrf !== 'none');
 describe('CSRF on every state-changing route (acceptance 4, 25.2 rule 8): a table-driven walk of the route table', () => {
   it('the table has no state-changing route without a CSRF mode or a stated reason, and none without a limit or a reason (S7, S8)', () => {
     expect(tableProblems(ACCOUNT_ROUTES)).toEqual([]);
-    // the only routes without a form's CSRF value are the provider callbacks (the sealed state) and the two device-login API calls (no cookie)
+    // the only routes without a form's CSRF value are the provider callbacks (the sealed state), the two device-login API calls (no cookie) and a token ending itself (bearer only)
     expect(STATE_CHANGING.filter((r) => r.csrf === 'none').map((r) => `${r.method} ${r.pattern}`).sort()).toEqual(
-      ['GET /auth/:provider/callback', 'GET /auth/:provider/continue', 'POST /api/v1/device', 'POST /api/v1/device/token', 'POST /auth/:provider/callback'].sort(),
+      ['DELETE /api/v1/tokens/current', 'GET /auth/:provider/callback', 'GET /auth/:provider/continue', 'POST /api/v1/device', 'POST /api/v1/device/token', 'POST /auth/:provider/callback'].sort(),
     );
     expect(CSRF_ROUTES.length).toBeGreaterThanOrEqual(12);
   });
@@ -325,7 +325,13 @@ describe('a rate limit on every write (S7, 25.2 rule 10)', () => {
     const b = new Browser(h);
     for (const [k, v] of signedIn.jar) b.jar.set(k, v);
     const csrf = b.cookie('__Host-csrf')!;
-    const res = await b.send(spec.method, pathOf(spec), spec.method === 'GET' ? {} : { form: { csrf }, headers: { 'x-csrf-token': csrf } });
+    const headers: Record<string, string> = { 'x-csrf-token': csrf };
+    // a route only a bearer token may call is limited once the token is known
+    if (spec.auth === 'token') {
+      const made = await signedIn.send('POST', '/api/v1/tokens', { json: { label: 'x', scopes: ['publish'] }, headers });
+      headers.authorization = `Bearer ${(await made.json<{ token: string }>()).token}`;
+    }
+    const res = await b.send(spec.method, pathOf(spec), spec.method === 'GET' ? {} : { form: { csrf }, headers });
     expect(res.status).toBe(429);
     expect(res.headers.get('retry-after')).toMatch(/^\d+$/);
   });

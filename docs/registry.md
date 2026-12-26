@@ -12,6 +12,7 @@ own accounts (D157a). What the client reads now is a **signed head and pieces of
 The client is `compiler/src/index.tom` (the head, its signature and the files of the tree), `compiler/src/regclient.tom` (settings, the local copy, names, minimal
 version selection) and the lock and store half in `compiler/src/seeds.tom`. It needs `curl` (to fetch over https), `ssh-keygen` (OpenSSH 8.0 or newer, to check the
 head's signature) and `git` (to fetch a seed, as the git seeds do). **`tomato run`, `build`, `compile` and `test` never read an index or use the network** to resolve seeds (D117a).
+The seed commands that fetch packages or the index, and the author commands below, can use the network.
 
 ## Registry features and client coverage
 
@@ -19,8 +20,9 @@ Authors create an account and submit a public Git repository through [Tomato See
 
 | Built into the client | Outside this client coverage |
 | --- | --- |
-| the signed head and pieces: `registry add`, `update`, `list`; the signature check through `ssh-keygen -Y verify`; the pieces checked against the head's hashes; a serial that does not go back | the registry website, account management, publication API, verification jobs and reviewer console |
-| the files of the tree: owners with their pins, seeds, versions, owner yanks, short names, reviewer yanks, the policy level | `tomato seed login`, `logout`, `publish`, `refresh`, `yank`, `unyank`, `request-name`, `verify-request`, `endorse`, `score` (they call the service's write API, design section 9.5) |
+| the signed head and pieces: `registry add`, `update`, `list`; the signature check through `ssh-keygen -Y verify`; the pieces checked against the head's hashes; a serial that does not go back | the registry website, account management, verification jobs and reviewer console |
+| the files of the tree: owners with their pins, seeds, versions, owner yanks, short names, reviewer yanks, the policy level | `endorse` and `score` |
+| author commands: `login`, `logout`, `publish`, `refresh`, `yank`, `unyank`, `request-name`, `verify-request` | |
 | `tomato seed add NAME[@VERSION]` for a **listed** seed (an alias, a short name, `owner/name`), `--registry`, `--allow-yanked`, `--test` | the snapshot tar for mirrors, the offline key, a warning for a head much older than the clock (design section 9.4) |
 | `--unlisted --git URL` for a seed the registry does not list; a bare unlisted `owner/name` refused with one line; a host shortcut names a listed seed by its repository | an explicit form of an unlisted seed in a `# seeds:` header (design section 19, question 15) |
 | the `# seeds:` header of a single file: listed seeds only | `[git-hosts]` (the user's own shortcuts) |
@@ -39,6 +41,7 @@ default = "tomato"                 # the registry `tomato seed add NAME` asks; t
 
 [registries.tomato]                # one of your own with this name replaces the built-in one
 index = "https://seeds.tomatolang.com/index"   # an https address, a file:// URL or an absolute folder: where head.toml, head.toml.sig and pieces/ are
+api = "https://seeds.tomatolang.com"           # optional; where author commands send their requests
 keys = ["ssh-ed25519 AAAA... the registry's key"]   # the heads must verify against one of these; taken from here, never from the index
 honor_reviewer_yanks = true        # false: a reviewer's yank is treated as absent (the owner's own yank always counts)
 
@@ -48,6 +51,26 @@ json5 = "acme/json5"               # your own short names: `tomato seed alias NA
 
 These are the user's: a project's `tomato.toml` cannot set any of them (a seed cannot make a user's tool pick another seed). Other tables of the file (`[build]`) are read by other code and left alone; an unknown key *inside* these three tables is an error (E679). A registry needs at least one key, or it is not
 fetched (E679): an index is used only when its head verifies against a key you set. The first `registry add` makes your registry the default.
+
+The API address defaults to the HTTPS index address with a trailing `/index` removed. Set `api` explicitly for a registry whose index comes from a folder or `file://` mirror. Plain HTTP is available for loopback test services.
+
+## Commands for authors
+
+Sign up on the registry website. Run `tomato seed login` and approve the CLI's code in a browser. For a token you made on the website, pipe or redirect the token into `tomato seed login --token`. All author commands accept `--registry NAME` and otherwise use your default registry.
+
+| Command | What it does |
+| --- | --- |
+| `tomato seed publish GIT_URL [--dry-run] [--subdir DIR] [--read HTTPS_URL]` | Uses `[seed].name` from the local `tomato.toml`. A dry run checks the local seed and explains what the registry will fetch. A new listing uses proof of work and queues a tag read. For an existing listing, use the same command with the new URL. The destination must preserve every recorded tag and commit. Use `--read` with a public SSH source to supply an HTTPS read URL. |
+| `tomato seed refresh NAME` | Queues a tag read for a listed seed. Later versions are published by pushing tags. |
+| `tomato seed yank NAME VERSION --kind KIND --reason TEXT` | Hides a version from new resolutions. Kinds are `bug`, `security` and `malware`. The reason is public. |
+| `tomato seed unyank NAME VERSION` | Removes the owner's yank. |
+| `tomato seed request-name NAME` | Asks reviewers to grant the seed's short name. |
+| `tomato seed verify-request --kind KIND [--text TEXT] [--link URL]` | Asks reviewers to verify the account. Repeat `--kind` and `--link` as needed. Kinds are `profile`, `domain`, `email`, `call` and `id_offered`. Submit sensitive evidence through the reviewer and never put ID images or numbers in the request. |
+| `tomato seed logout` | Revokes the token and removes the matching local credential. If an older service lacks the revocation route, the CLI tells you to revoke the token on the website. |
+
+Use `OWNER/NAME` with a seed-scoped token. A token with `read-account` can also use `NAME` for a seed under its own account. The registry publishes accepted changes in its signed index. Run `tomato seed registry update` to fetch them.
+
+The client stores one token per registry name in `${TOMATO_HOME:-$HOME/.tomato}/credentials.toml`, with mode `0600`. A saved token is tied to the API address where it was stored. `TOMATO_REGISTRY_TOKEN` takes precedence for authenticated commands. After logging out with an environment token, unset the variable in your shell or CI configuration.
 
 ## Commands
 

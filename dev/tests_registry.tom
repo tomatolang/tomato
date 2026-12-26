@@ -275,7 +275,7 @@ async def part1(c: Ctx, w: str, rg: str, key: str):
     t.check('registry: a setting of the wrong kind in config.toml is an error that names it', 'error[E679]: ' + th + '/config.toml: registries.worse.index must be text, not an integer', await tm(c, ['seed', 'registry', 'list']))
     os.copy(w + '/config.before', th + '/config.toml')       # allow: unstable
     os.write_text(th + '/config.toml', '\n[registries.worse]\nindex = "/x"\nflavor = 1\n', True)
-    t.check('registry: an unknown setting is an error', 'error[E679]: ' + th + '/config.toml: unknown setting registries.worse.flavor (the settings of [registries.worse] are index, keys, honor_reviewer_yanks)', await tm(c, ['seed', 'registry', 'list']))
+    t.check('registry: an unknown setting is an error', 'error[E679]: ' + th + '/config.toml: unknown setting registries.worse.flavor (the settings of [registries.worse] are index, keys, honor_reviewer_yanks, api)', await tm(c, ['seed', 'registry', 'list']))
     os.copy(w + '/config.before', th + '/config.toml')       # allow: unstable
     os.write_text(th + '/config.toml', '\n[registries.worse]\nindex = "http://x"\n', True)
     has(c, 'registry: an index address that is http is an error', 'registries.worse.index "http://x" cannot be used', await tm(c, ['seed', 'registry', 'list']))

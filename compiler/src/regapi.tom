@@ -1,0 +1,194 @@
+# Transport and credentials for requests to the registry service, separate from the signed index.
+from base64 import urlsafe_b64encode
+from config import ConfigError
+from hashlib import sha256_hex
+import json
+import os
+from regclient import Registry, api_url_problem
+from secrets import token_hex
+from seedstore import tomato_home
+from sys import run
+import toml
+from utf8 import encode
+from value import Value, Dict, Str, Int
+
+export class ApiReply:
+    status: int = 0
+    json: Value = Value()
+    error: str = ''
+
+    def ok(self) -> bool:
+        return 200 <= self.status and self.status < 300
+
+export def api_base(r: Registry) -> str:
+    if r.api != '':
+        return r.api.rstrip('/')
+    base = r.index.rstrip('/')
+    if base.endswith('/index'):
+        base = base[:-6]
+    if base.startswith('https://') and api_url_problem(base) == '':
+        return base
+    raise ConfigError(776, f'the registry {r.name} has no API address; set api in [registries.{r.name}] in your config.toml')
+
+# Curl reads sensitive headers and the JSON body on stdin. They must not appear in the process's arguments or diagnostics.
+def curl_line(key: str, text: str) -> str:
+    escaped = text.replace('\\', '\\\\').replace('"', '\\"').replace('\r', '\\r').replace('\n', '\\n').replace('\t', '\\t')
+    return key + ' = "' + escaped + '"\n'
+
+export def api_call(r: Registry, method: str, path: str, body: str = '', token: str = '', headers: list[str] = [], timeout: int = 60) -> ApiReply:
+    base = api_base(r)
+    proto = '=https'
+    args = ['curl', '--disable', '--silent', '--globoff', '--connect-timeout', '10',
+            '--max-time', str(timeout), '--max-filesize', '65536', '--config', '-',
+            '--request', method, '--write-out', '\n%{http_code}']
+    if base.startswith('http://'):
+        proto = '=http'
+        args.extend(['--noproxy', '*'])
+    args.extend(['--proto', proto, '--', base + path])
+    settings = curl_line('header', 'Accept: application/json')
+    if token != '':
+        settings += curl_line('header', 'Authorization: Bearer ' + token)
+    for header in headers:
+        settings += curl_line('header', header)
+    if body != '':
+        settings += curl_line('header', 'Content-Type: application/json')
+        settings += curl_line('data-binary', body)
+    try:
+        response = run(args, stdin=settings, env={'TOMATO_REGISTRY_TOKEN': ''})
+        if response.status == 0 and len(response.stdout) <= 65540:
+            last = response.stdout.rfind('\n')
+            if last >= 0:
+                code = response.stdout[last + 1:]
+                if len(code) == 3 and code.isdigit() and code != '000':
+                    reply = ApiReply()
+                    reply.status = int(code)
+                    try:
+                        reply.json = json.loads(response.stdout[:last])
+                        reply.error = text_field(reply.json, 'error')
+                    catch json.JSONDecodeError:
+                        pass
+                    return reply
+    catch RuntimeError:
+        pass
+    raise ConfigError(777, f'could not reach the API of registry {r.name}; check the address, connection and curl installation')
+
+export def text_field(doc: Value, key: str) -> str:
+    if doc.kind() == 'dict' and doc.has(key) and doc[key].kind() == 'str':
+        return doc[key].as_str()
+    return ''
+
+export def int_field(doc: Value, key: str, default: int = 0) -> int:
+    if doc.kind() == 'dict' and doc.has(key) and doc[key].kind() == 'int':
+        return doc[key].as_int()
+    return default
+
+# Every token source is checked before its value can become an HTTP header.
+export def check_token(token: str):
+    if token == '' or len(token) > 512:
+        raise ConfigError(778, 'expected a registry token')
+    for c in token:
+        if c not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-':
+            raise ConfigError(778, 'the registry token contains an invalid character')
+
+def credential_file() -> str:
+    return tomato_home().rstrip('/') + '/credentials.toml'
+
+def read_credentials(path: str) -> dict[str, Value]:
+    # Source context and the parser's own diagnostics can contain a token.
+    try:
+        st = os.stat(path)
+        if not st.is_file or st.is_symlink or (st.mode & 511) != 384:
+            raise ConfigError(778, f'{path} must be a regular file with mode 0600')
+        return toml.loads(os.read_text(path)).as_dict()
+    catch FileNotFoundError:
+        return {}
+    catch RuntimeError:
+        raise ConfigError(778, f'could not read {path} as a credentials file')
+
+def token_in(entries: dict[str, Value], r: Registry) -> str:
+    if r.name not in entries:
+        return ''
+    entry = entries[r.name]
+    token = text_field(entry, 'token')
+    check_token(token)
+    if text_field(entry, 'api') != api_base(r):
+        raise ConfigError(778, f'the saved token for {r.name} belongs to a different API address; sign in to the current address')
+    return token
+
+export def stored_token(r: Registry) -> str:
+    return token_in(read_credentials(credential_file()), r)
+
+export def env_token() -> str:
+    token = os.getenv('TOMATO_REGISTRY_TOKEN')
+    if token is None or token == '':
+        return ''
+    check_token(token)
+    return token
+
+export def require_token(r: Registry) -> str:
+    token = env_token()
+    if token == '':
+        token = stored_token(r)
+    if token == '':
+        raise ConfigError(778, f'no token for registry {r.name}; run tomato seed login --registry {r.name}')
+    return token
+
+# Write a complete new file in the same folder, already private before the first byte is written.
+# A simultaneous update either gets the lock or reports a retry. Logout only removes the token it saw.
+export def save_token(r: Registry, token: str, remove_token: str = '') -> bool:
+    path = credential_file()
+    lock = path + '.lock'
+    try:
+        os.makedirs(tomato_home(), exist_ok=True)
+        os.mkdir(lock)
+    catch FileExistsError:
+        raise ConfigError(778, f'{path} is being updated; try again')
+    catch IOError:
+        raise ConfigError(778, f'could not open {path} for update')
+    try:
+        entries = read_credentials(path)
+        if token != '':
+            entries[r.name] = Dict({'api': Str(api_base(r)), 'token': Str(token)})
+        elif r.name in entries and text_field(entries[r.name], 'token') == remove_token and text_field(entries[r.name], 'api') == api_base(r):
+            entries.remove(r.name)
+        else:
+            return False
+        tmp = os.mkstemp('.credentials-', dir=tomato_home())        # allow: unstable
+        try:
+            os.chmod(tmp, 384)                                     # allow: unstable
+            os.write_text(tmp, toml.dumps(Dict(entries)))
+            os.rename(tmp, path)
+        finally:
+            try:
+                os.remove(tmp)
+            catch FileNotFoundError:
+                pass
+    catch IOError:
+        raise ConfigError(778, f'could not update {path}')
+    finally:
+        os.rmdir(lock)
+    return True
+
+export def write_headers() -> list[str]:
+    return ['Idempotency-Key: ' + token_hex(16)]
+
+def hex_digest(text: str) -> bool:
+    return len(text) == 64 and all([c in '0123456789abcdef' for c in text])
+
+# This is the work the server asks the client to do. Respect the server's upper bound, and keep a
+# local time budget so an unusable challenge cannot leave the command running indefinitely.
+export def solve_work(doc: Value) -> str:
+    salt = text_field(doc, 'salt')
+    challenge = text_field(doc, 'challenge')
+    signature = text_field(doc, 'signature')
+    bound = int_field(doc, 'maxnumber', -1)
+    if text_field(doc, 'algorithm') != 'SHA-256' or len(salt) == 0 or len(salt) > 120 or not hex_digest(challenge) or not hex_digest(signature) or bound < 0 or bound > 9999999999:
+        raise ConfigError(780, 'the registry returned an invalid proof-of-work challenge')
+    deadline = clock() + 60.0
+    for number in range(bound + 1):
+        if number % 1024 == 0 and clock() >= deadline:
+            raise ConfigError(780, 'the registry proof of work took too long; try again')
+        if sha256_hex(encode(salt + str(number))) == challenge:
+            solution = Dict({'salt': Str(salt), 'challenge': Str(challenge), 'number': Int(number), 'signature': Str(signature)})
+            return urlsafe_b64encode(encode(json.dumps(solution))).rstrip('=')
+    raise ConfigError(780, 'the registry proof of work has no solution in its stated range')

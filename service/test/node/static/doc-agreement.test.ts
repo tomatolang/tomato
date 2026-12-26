@@ -163,11 +163,12 @@ describe('API.md against section 7', () => {
     'GET /api/v1/tokens',
     'POST /api/v1/tokens',
     'DELETE /api/v1/tokens',
+    'DELETE /api/v1/tokens/current',
     'GET /api/v1/me',
   ];
 
-  it('section 7 has the 15 table rows API.md was written from', () => {
-    expect(tableRows).toHaveLength(15);
+  it('section 7 has the 16 table rows API.md was written from', () => {
+    expect(tableRows).toHaveLength(16);
   });
 
   it.each(ENDPOINTS)('API.md describes %s', (endpoint) => {

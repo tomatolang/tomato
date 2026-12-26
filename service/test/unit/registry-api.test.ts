@@ -190,7 +190,7 @@ describe('registry routes', () => {
     expectStatus(res, 403, h);
     const refused = await res.json() as { verify_url: string };
     expect(refused).toMatchObject({
-      error: 'package_cap_reached', cap: 25, used: 25, verify_url: `${ORIGIN}/account/verification`,
+      error: 'package_cap_reached', cap: 25, used: 25, verified: false, verify_url: `${ORIGIN}/account/verification`,
       message: `You have 25 seeds, the most an unverified account may list. To list more, ask a person to verify the account at ${ORIGIN}/account/verification.`,
     });
     const page = await b.get(new URL(refused.verify_url).pathname);
@@ -203,7 +203,7 @@ describe('registry routes', () => {
     expectStatus(capped, 403, h);
     const verified = await capped.json() as { verify_url: string };
     expect(verified).toMatchObject({
-      error: 'package_cap_reached', cap: 26, used: 26, verify_url: `${ORIGIN}/account/verification`,
+      error: 'package_cap_reached', cap: 26, used: 26, verified: true, verify_url: `${ORIGIN}/account/verification`,
       message: `Your verified account has reached its limit of 26 seeds. At ${ORIGIN}/account/verification, choose a verification method and ask for a higher seed limit in “What should the reviewer know?”`,
     });
     const path = new URL(verified.verify_url).pathname;

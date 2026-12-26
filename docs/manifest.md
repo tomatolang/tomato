@@ -83,6 +83,8 @@ A folder has `[project]` **or** `[seed]`, never both (E556). A file with neither
 E555; any other key inside one is E558. `~/.tomato/config.toml` is **not** checked for other tables (its tables are not all
 defined yet): only the project's file is strict, except that a `[build]` table in the user's file is checked (see `[build]` below).
 
+Registry settings live in the user's `config.toml`. The optional `api` key under `[registries.NAME]` supplies the address for author commands. The CLI keeps registry tokens in `credentials.toml` beside the user configuration. See [the registry client](registry.md).
+
 ```toml
 [project]
 name = "todo-app"

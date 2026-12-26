@@ -1,6 +1,7 @@
 // API tokens (architecture 10, design 1.3): `tsd_` + 32 random bytes in base32 + a checksum, shown ONCE, stored only as a SHA-256 hash. A token
 // has scopes (`publish`, `yank`, `names`, `read-account`), an optional list of seeds it is limited to, an expiry, and a last-used time (a time only:
-// no IP, no user agent). It may be revoked at any time. A token CANNOT make a token (the routes of /api/v1/tokens accept a session only).
+// no IP, no user agent). It may be revoked at any time. A token CANNOT make, list or choose a token (/api/v1/tokens accepts a session only); it can
+// only end itself (`DELETE /api/v1/tokens/current`).
 // `Authorization: Bearer ...` is the only place a token is read from: never a query string, never a cookie.
 import { ApiError } from '../errors';
 import { auditStatement } from '../db/audit';
@@ -20,7 +21,7 @@ export function isScope(s: unknown): s is Scope {
 
 export type Principal =
   | { kind: 'session'; accountId: number; username: string; session: SessionInfo }
-  | { kind: 'token'; accountId: number; username: string; tokenId: number; tokenHash: string; firstPublishedAt: number | null; scopes: readonly Scope[]; seeds: readonly string[] | null };
+  | { kind: 'token'; accountId: number; username: string; tokenId: number; tokenHash: string; prefix: string; firstPublishedAt: number | null; scopes: readonly Scope[]; seeds: readonly string[] | null };
 
 const unauthorized = (): ApiError => new ApiError(401, 'unauthorized', 'A valid token or sign-in is needed.', {}, { 'www-authenticate': 'Bearer' });
 
@@ -37,18 +38,18 @@ export async function authenticateBearer(svc: Svc, request: Request): Promise<Pr
   const tokenHash = await credentialHash(m[1] as string);
   const row = await svc.db
     .prepare(
-      `SELECT t.id AS id, t.account_id AS account_id, t.scopes AS scopes, t.seeds AS seeds, t.expires_at AS expires_at, t.revoked_at AS revoked_at, t.last_used_at AS last_used_at, t.first_published_at, a.username AS username, a.status AS status
+      `SELECT t.id AS id, t.account_id AS account_id, t.prefix AS prefix, t.scopes AS scopes, t.seeds AS seeds, t.expires_at AS expires_at, t.revoked_at AS revoked_at, t.last_used_at AS last_used_at, t.first_published_at, a.username AS username, a.status AS status
          FROM api_tokens t JOIN accounts a ON a.id = t.account_id WHERE t.token_hash = ?`,
     )
     .bind(tokenHash)
-    .first<{ id: number; account_id: number; scopes: string; seeds: string | null; expires_at: number | null; revoked_at: number | null; last_used_at: number | null; first_published_at: number | null; username: string; status: string }>();
+    .first<{ id: number; account_id: number; prefix: string; scopes: string; seeds: string | null; expires_at: number | null; revoked_at: number | null; last_used_at: number | null; first_published_at: number | null; username: string; status: string }>();
   if (row === null || row.revoked_at !== null || (row.expires_at !== null && row.expires_at <= now) || row.status !== 'active') throw unauthorized();
   if (row.last_used_at === null || now - row.last_used_at >= svc.settings.get('token_touch_s')) {
     await svc.db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE token_hash = ?').bind(now, tokenHash).run();
   }
   const scopes = parseJsonList(row.scopes).filter(isScope);
   const seeds = row.seeds === null ? null : parseJsonList(row.seeds);
-  return { kind: 'token', accountId: row.account_id, username: row.username, tokenId: row.id, tokenHash, firstPublishedAt: row.first_published_at, scopes, seeds };
+  return { kind: 'token', accountId: row.account_id, username: row.username, tokenId: row.id, tokenHash, prefix: row.prefix, firstPublishedAt: row.first_published_at, scopes, seeds };
 }
 
 function parseJsonList(text: string): string[] {
@@ -177,11 +178,15 @@ export async function listTokens(svc: Svc, accountId: number): Promise<TokenInfo
 }
 
 /** Revokes a token: the row is DELETED (the audit row keeps the fact), so a revoked token is simply unknown and frees its place under `tokens_per_account`. */
-export async function revokeToken(svc: Svc, accountId: number, publicId: string): Promise<boolean> {
-  if (!/^[0-9a-f]{16}$/.test(publicId)) return false;
+export async function revokeToken(svc: Svc, accountId: number, id: string, via: 'session' | 'token' = 'session'): Promise<boolean> {
+  const pattern = via === 'token' ? /^[0-9a-f]{64}$/ : /^[0-9a-f]{16}$/;
+  if (!pattern.test(id)) return false;
+  const remove = via === 'token'
+    ? svc.db.prepare('DELETE FROM api_tokens WHERE account_id = ? AND token_hash = ?')
+    : svc.db.prepare('DELETE FROM api_tokens WHERE account_id = ? AND substr(token_hash, 1, 16) = ?');
   const now = svc.now();
-  const res = await svc.db.prepare('DELETE FROM api_tokens WHERE account_id = ? AND substr(token_hash, 1, 16) = ?').bind(accountId, publicId).run();
+  const res = await remove.bind(accountId, id).run();
   if ((res.meta.changes ?? 0) === 0) return false;
-  await auditStatement(svc.db, { at: now, actorKind: 'account', actorId: accountId, action: 'token.revoked', target: `account:${accountId}`, detail: { id: publicId } }).run();
+  await auditStatement(svc.db, { at: now, actorKind: 'account', actorId: accountId, action: 'token.revoked', target: `account:${accountId}`, detail: { via, id: id.slice(0, 16) } }).run();
   return true;
 }

@@ -29,6 +29,21 @@ npm run dev               # wrangler dev --local on 127.0.0.1:8787, state in .wr
 
 `API.md` is the contract of the write API (section 7). `NOTES.md` records what each stage decided and could not verify.
 
+### Local author CLI fixture
+
+Run `npm run local-registry -- 32` from this directory with a current Node 22 release. The optional number sets the proof-of-work maximum. The command prints the path to `ready.json` with the loopback API, the exported index directory and public key, and a Git work tree and three repository URLs. Use the `api`, `index` and `publicKeyLine` values to configure a registry in a temporary `TOMATO_HOME`.
+
+Send JSON POST requests with `Content-Type: application/json` to the `control` URL in `ready.json`:
+
+| Action | Fields and effect |
+| --- | --- |
+| `device` | `account` is `dave` or `erin`, `code` is the user code from the CLI, and `decision` is optionally `deny`. The default approves the code. |
+| `jobs` | Runs due jobs and exports the signed index. |
+| `tag` | `version` is a numeric release such as `1.1.0`. Set `repo` to `moved` to add it at the alternate location. |
+| `cap` | `limit` sets the seed cap for an unverified account. |
+| `tokens` | Lists token metadata, optionally filtered by `account`. |
+| `shutdown` | Stops the fixture and removes its temporary directory. Ctrl-C does the same. |
+
 ## Layout
 
 | Path | What |

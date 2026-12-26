@@ -15,6 +15,6 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src/**/*.d.ts", "vitest.config.ts", "test/node/**/*.ts", "origin/**/*.ts"],
+  "include": ["src/**/*.d.ts", "vitest.config.ts", "test/node/**/*.ts", "origin/**/*.ts", "tools/local-registry.ts"],
   "exclude": ["node_modules"]
 }

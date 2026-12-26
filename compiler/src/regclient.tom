@@ -1,7 +1,7 @@
 # The index client (docs/package-registry-design.md sections 1.7, 4, 9, 13 and 18.2; stage 4, decisions D141a and D158a): what `tomato seed` does with
 # a registry, below the lock and the store of seeds.tom. Four parts:
 #
-#   the user's settings   ${TOMATO_HOME:-$HOME/.tomato}/config.toml: [registry] default, [registries.NAME] index, keys, honor_reviewer_yanks, and
+#   the user's settings   ${TOMATO_HOME:-$HOME/.tomato}/config.toml: [registry] default, [registries.NAME] index, api, keys, honor_reviewer_yanks, and
 #                         [aliases]. They are the user's own: a project's tomato.toml cannot set any of them. With no [registries.tomato] of the
 #                         user's the built-in registry (seeds.tomatolang.com) is used
 #   the local copy        seeds/index/NAME/tree, the files of the index at the serial `registry update` fetched: the signed head is fetched and
@@ -24,6 +24,7 @@ from time import monotonic
 from hashlib import sha256_file        # allow: unstable
 from tarfile import extract, TarError        # allow: unstable
 from ospath import isfile, isdir, dirname
+from urlparse import urlparse
 
 def fail(code: int, text: str):
     raise ConfigError(code, text)
@@ -41,6 +42,7 @@ def builtin_keys() -> list[str]:
 export class Registry:
     name: str = ''
     index: str = ''                  # an https address, a file:// URL or an absolute folder: where head.toml and pieces/ are
+    api: str = ''                    # optional address of the registry service, independent of its index mirror
     keys: list[str] = []             # the public keys a head must verify against (a client takes them from its own settings, never from the index)
     honor_reviewer_yanks: bool = True
     builtin: bool = False
@@ -85,6 +87,29 @@ export def index_url_problem(url: str) -> str:
     if url.startswith('/'):
         return ''
     return 'an address is an https URL, a file:// URL or an absolute folder'
+
+export def api_url_problem(url: str) -> str:
+    for c in url:
+        if ord(c) <= 32 or ord(c) == 127 or c in ['\\', '?', '#']:
+            return 'an API address has no spaces, control characters, backslash, query or fragment'
+    try:
+        parsed = urlparse(url)
+        host = parsed.netloc.lower()
+        if host == '' or '@' in host or '%' in host:
+            return 'an API address needs a host and has no user information or escaped host'
+        if url.startswith('https://'):
+            return ''
+        if url.startswith('http://'):
+            for local in ['localhost', '127.0.0.1', '[::1]']:
+                if host == local:
+                    return ''
+                if host.startswith(local + ':'):
+                    port = host[len(local) + 1:]
+                    if 1 <= len(port) and len(port) <= 5 and all(['0' <= c and c <= '9' for c in port]) and 0 < int(port) and int(port) <= 65535:
+                        return ''
+    catch ValueError:
+        pass
+    return 'an API address is an https URL (http is allowed for a loopback host)'
 
 def known_keys(path: str, t: Value, table: str, keys: list[str]):
     for k in t.as_dict().keys():
@@ -131,7 +156,7 @@ export def read_user_config() -> UserConfig:
             if not is_table(t):
                 fail(679, f'{path}: registries.{name} must be a table')
             label = f'registries.{name}'
-            known_keys(path, t, label, ['index', 'keys', 'honor_reviewer_yanks'])
+            known_keys(path, t, label, ['index', 'keys', 'honor_reviewer_yanks', 'api'])
             r = Registry()
             r.name = name
             if not t.has('index'):
@@ -140,6 +165,11 @@ export def read_user_config() -> UserConfig:
             why = index_url_problem(r.index)
             if why != '':
                 fail(679, f'{path}: {label}.index "{r.index}" cannot be used: {why}')
+            if t.has('api'):
+                r.api = string_setting(path, t, label, 'api')
+                why = api_url_problem(r.api)
+                if why != '':
+                    fail(679, f'{path}: {label}.api cannot be used: {why}')
             if t.has('keys'):
                 if not is_array(t['keys']):
                     fail(679, f'{path}: {label}.keys must be a list of public keys')

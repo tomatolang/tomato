@@ -1,0 +1,135 @@
+# Offline CLI checks for the credential file and curl boundary. Service tests exercise the real endpoints.
+import os
+import ospath
+from suite import Test, Run
+from tests_cli import tom, cli_setup
+
+export async def run(r: Run, t: Test) -> bool:
+    if t.func != 't_cli_registry_author':
+        return False
+    if await cli_setup(r, t):
+        await credentials(r, t)
+        await dry_run(r, t)
+    return True
+
+def curl_fixture() -> str:
+    return '\n'.join([
+        '#!/bin/sh',
+        'set -eu',
+        'for arg do case "$arg" in *tsd_*) exit 2 ;; esac; done',
+        '[ -z "${TOMATO_REGISTRY_TOKEN:-}" ]',
+        'case "$1" in --disable) ;; *) exit 3 ;; esac',
+        'method=""; url=""; proto=""',
+        'while [ $# -gt 0 ]; do',
+        '  case "$1" in',
+        '    --proto) proto="$2"; shift ;;',
+        '    --request) method="$2"; shift ;;',
+        '    --) shift; url="$1" ;;',
+        '  esac',
+        '  shift',
+        'done',
+        '[ "$proto" = =https ]',
+        'config=$(cat)',
+        'if [ "$method" = GET ]; then',
+        '  [ "$url" = https://seeds.fixture.example/api/v1/challenge?purpose=list_seed ]',
+        '  hash=3869e20bb2f7a486741b466fd3689c6722764393b7a2f50bca1fa86853cd1f9b',
+        '  printf \'{"algorithm":"SHA-256","maxnumber":0,"salt":"fixture","challenge":"%s","signature":"%s"}\\n200\' "$hash" "$hash"',
+        '  exit',
+        'fi',
+        'case "$config" in *"Authorization: Bearer $EXPECT_TOKEN"*) ;; *) exit 4 ;; esac',
+        'if [ "$method" = PUT ]; then',
+        '  [ "$url" = https://seeds.fixture.example/api/v1/seeds/dave/thing/source ]',
+        '  printf \'%s\\n404\' \'{"error":"not_found"}\'',
+        '  exit',
+        'fi',
+        'if [ "$method" = POST ]; then',
+        '  [ "$url" = https://seeds.fixture.example/api/v1/seeds ]',
+        '  printf \'%s\\n403\' "$CAP_REPLY"',
+        '  exit',
+        'fi',
+        '[ "$method" = DELETE ]',
+        '[ "$url" = https://seeds.fixture.example/api/v1/tokens/current ]',
+        'case "$CASE" in',
+        '  limited) printf \'%s\\n429\' \'{"error":"rate_limited","retry_after":12}\' ;;',
+        '  legacy) printf \'%s\\n404\' \'{"error":"not_found"}\' ;;',
+        '  revoked) printf \'%s\\n401\' \'{"error":"unauthorized"}\' ;;',
+        '  cleanup) mkdir "$TOMATO_HOME/credentials.toml.lock"; printf \'%s\\n200\' \'{"revoked":true}\' ;;',
+        '  *) printf \'%s\\n200\' \'{"revoked":true}\' ;;',
+        'esac',
+    ]) + '\n'
+
+async def credentials(r: Run, t: Test):
+    home = t.work + '/home'
+    bin = t.work + '/bin'
+    os.makedirs(home)
+    os.makedirs(bin)
+    os.write_text(bin + '/curl', curl_fixture())
+    os.chmod(bin + '/curl', 448)                          # allow: unstable
+    os.write_text(home + '/config.toml', '[registry]\ndefault = "mirror"\n[registries.mirror]\nindex = "https://seeds.fixture.example/index/"\n')
+    local_token = 'tsd_fixture_local'
+    path = home + '/credentials.toml'
+    input_path = t.work + '/token'
+    os.write_text(input_path, local_token + '\n')
+    old_path = os.getenv('PATH')
+    env = {'TOMATO_HOME': home, 'TOMATO_REGISTRY_TOKEN': '',
+           'PATH': bin + ':' + (old_path if old_path is not None else ''), 'EXPECT_TOKEN': local_token, 'CASE': 'limited'}
+    login = await tom(r, t, ['seed', 'login', '--token'], env, input_path)
+    t.check('author: stdin login exits cleanly', '0', str(login.status))
+    t.check('author: login only prints registry name', 'Saved a token for registry mirror.', login.text)
+    if not ospath.isfile(path):
+        t.bad('author: credential file was not written')
+        return
+    saved = os.read_text(path)
+    t.check('author: credentials are mode 0600', '384', str(os.stat(path).mode & 511))
+    folder = t.work + '/capped'
+    os.makedirs(folder)
+    os.write_text(folder + '/tomato.toml', '[seed]\nname = "dave/thing"\nversion = "1.0.0"\ntomato = "1.0"\n')
+    args = ['seed', 'publish', 'https://git.fixture.example/thing']
+    cap = '{"error":"package_cap_reached","used":27,"cap":26,"verify_url":"https://seeds.fixture.example/account/verification"'
+    env['CAP_REPLY'] = cap + ',"verified":true}'
+    verified = await tom(r, t, args, env, cwd=folder)
+    t.check('author: verified owners can ask for a higher limit', '1 True True',
+            f'{verified.status} {"limit of 26 seeds" in verified.text} {"higher seed limit" in verified.text}')
+    env['CAP_REPLY'] = cap + '}'
+    legacy = await tom(r, t, args, env, cwd=folder)
+    t.check('author: older registry gives no verification status', '1 True False',
+            f'{legacy.status} {"higher seed limit" in legacy.text} {"unverified" in legacy.text}')
+    limited = await tom(r, t, ['seed', 'logout'], env)
+    t.check('author: rate-limited logout retains token', '1 True True',
+            f'{limited.status} {"try again in 12s" in limited.text} {os.read_text(path) == saved}')
+    env['TOMATO_REGISTRY_TOKEN'] = 'tsd_fixture_environment'
+    env['EXPECT_TOKEN'] = env['TOMATO_REGISTRY_TOKEN']
+    env['CASE'] = 'ok'
+    overridden = await tom(r, t, ['seed', 'logout'], env)
+    t.check('author: environment token wins and saved token remains', '0 True True',
+            f'{overridden.status} {"Unset TOMATO_REGISTRY_TOKEN" in overridden.text} {os.read_text(path) == saved}')
+    env['CASE'] = 'cleanup'
+    cleanup = await tom(r, t, ['seed', 'logout'], env)
+    t.check('author: report revocation when local cleanup fails', '1 True True',
+            f'{cleanup.status} {"revoked the token" in cleanup.text} {os.read_text(path) == saved}')
+    os.rmdir(path + '.lock')
+    env['TOMATO_REGISTRY_TOKEN'] = ''
+    env['EXPECT_TOKEN'] = local_token
+    env['CASE'] = 'legacy'
+    old = await tom(r, t, ['seed', 'logout'], env)
+    t.check('author: older service asks to revoke on the website', '0 True False',
+            f'{old.status} {"on the registry website" in old.text} {local_token in os.read_text(path)}')
+    os.write_text(path, '[mirror\ntoken = ' + local_token + '\n')
+    invalid = await tom(r, t, ['seed', 'logout'], env)
+    t.check('author: bad credential TOML keeps secrets out of diagnostics', '1 True False',
+            f'{invalid.status} {"E778" in invalid.text} {local_token in invalid.text}')
+
+async def dry_run(r: Run, t: Test):
+    folder = t.work + '/seed'
+    os.makedirs(folder + '/src')
+    os.write_text(folder + '/tomato.toml', '[seed]\nname = "dave/thing"\nversion = "1.0.0"\ntomato = "1.0"\n')
+    source = folder + '/src/thing.tom'
+    os.write_text(source, 'export def value() -> int:\n    return 1\n')
+    args = ['seed', 'publish', 'https://git.fixture.example/thing', '--dry-run']
+    env = {'TOMATO_HOME': t.work + '/home', 'TOMATO_REGISTRY_TOKEN': ''}
+    good = await tom(r, t, args, env, cwd=folder)
+    t.check('author: publish dry run works without credentials', '0 True False',
+            f'{good.status} {"will read tagged releases of dave/thing" in good.text} {ospath.isfile(folder + "/tomato.lock")}')
+    os.write_text(source, 'export def value() -> int:\n    return "not an int"\n')
+    bad = await tom(r, t, args, env, cwd=folder)
+    t.check('author: publish dry run compiles seed modules', '1 True', f'{bad.status} {"not an int" in bad.text}')

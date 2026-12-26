@@ -550,7 +550,7 @@ async def seeds(r: Run, t: Test):
     t.check('seeds: the hash covers nested files, modes, byte order and leaves .git out', indep_hash(w + '/h'), await nc(r, t, uh, ['seed', 'hash', w + '/h']))
     t.check("seeds: hash of no argument is the current folder's", indep_hash(w + '/h'), await nc(r, t, uh, ['seed', 'hash'], w + '/h'))
     t.check('seeds: hash of a missing folder', 'error[E572]: ' + w + '/nope is not a folder', await nc(r, t, uh, ['seed', 'hash', w + '/nope']))
-    t.check('seeds: an unknown seed command', "error: unknown seed command 'frob' (run 'tomato help'; the commands here are install, add, remove, update, verify, vendor, check, hash, outdated, tree, why, search, info, registry, alias and unalias)", await nc(r, t, uh, ['seed', 'frob']))
+    t.check('seeds: an unknown seed command', "error: unknown seed command 'frob' (run 'tomato help'; the commands here are install, add, remove, update, verify, vendor, check, hash, outdated, tree, why, search, info, registry, alias, unalias, login, logout, publish, refresh, yank, unyank, request-name and verify-request)", await nc(r, t, uh, ['seed', 'frob']))
 
 def version_of_tree() -> str:
     return os.read_text('VERSION').rstrip('\n')

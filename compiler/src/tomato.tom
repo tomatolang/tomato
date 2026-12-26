@@ -176,7 +176,7 @@ async def command(all_words: list[str]) -> int:
     if cmd == 'test':
         return await test_command(s, words, home, version)
     if cmd == 'seed':
-        return seed_cmd(s, words, home, version)
+        return await seed_cmd(s, words, home, version)
     if cmd == 'update':
         return await update_command(s, words, home, version)
     if cmd == 'install':

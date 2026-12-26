@@ -1,0 +1,400 @@
+# Seed author commands. The local index is independent of these writes and changes on registry update.
+from config import ConfigError
+from compiler import compile_module
+import embedded_std
+from index import full_name_problem, seed_name_problem
+from json import dumps
+from manifest import Manifest, read_manifest, version_problem
+from regapi import ApiReply, api_base, api_call, check_token, env_token, int_field, require_token, save_token, solve_work, stored_token, text_field, write_headers
+from regclient import Registry, api_url_problem, pick_registry, read_user_config
+from seeds import check_seed, module_map, seed_modules
+from sys import flush, run, write_stdout
+from terminal import is_tty
+from urlparse import urlparse
+from value import Value, Dict, List, Str
+
+const BASE = '/api/v1'
+const SEEDS = '/api/v1/seeds'
+
+export class AuthorUsage(Error):
+    pass
+
+export def author_command(sub: str) -> bool:
+    return sub in ['login', 'logout', 'publish', 'refresh', 'yank', 'unyank', 'request-name', 'verify-request']
+
+class AuthorArgs:
+    words: list[str] = []
+    flags: list[str] = []
+    values: dict[str, list[str]] = {}
+    registry: str = ''
+
+    def one(self, flag: str) -> str:
+        return self.values[flag][0] if flag in self.values else ''
+
+    def many(self, flag: str) -> list[str]:
+        return self.values[flag] if flag in self.values else []
+
+def usage(sub: str, args: str):
+    tail = ' ' + args if args != '' else ''
+    raise AuthorUsage(f'usage: tomato seed {sub}{tail} [--registry NAME]')
+
+def read_args(sub: str, words: list[str], count: int, syntax: str, switches: list[str] = [], options: list[str] = [], repeat: list[str] = []) -> AuthorArgs:
+    a = AuthorArgs()
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word in switches:
+            if word in a.flags:
+                usage(sub, syntax)
+            a.flags.append(word)
+        elif word == '--registry' or word in options or word in repeat:
+            i += 1
+            if i >= len(words) or words[i] == '' or (word in a.values and word not in repeat):
+                usage(sub, syntax)
+            if word not in a.values:
+                a.values[word] = []
+            a.values[word].append(words[i])
+        elif word.startswith('-'):
+            usage(sub, syntax)
+        else:
+            a.words.append(word)
+        i += 1
+    if len(a.words) != count:
+        usage(sub, syntax)
+    a.registry = a.one('--registry')
+    return a
+
+def registry(a: AuthorArgs) -> Registry:
+    return pick_registry(read_user_config(), a.registry, '')
+
+def visible_word(text: str) -> bool:
+    return text != '' and all([33 <= ord(c) and ord(c) < 127 for c in text])
+
+def web_address(text: str) -> bool:
+    if not visible_word(text) or not (text.startswith('https://') or text.startswith('http://')):
+        return False
+    try:
+        u = urlparse(text)
+        return api_url_problem(u.scheme + '://' + u.netloc) == ''
+    catch ValueError:
+        return False
+
+def reply_problem(r: Registry, reply: ApiReply):
+    code = reply.error
+    if code == 'package_cap_reached':
+        url = text_field(reply.json, 'verify_url')
+        used = int_field(reply.json, 'used', -1)
+        if used >= 0 and web_address(url):
+            # Older registries omit verified. A publish-only token cannot read /me.
+            if not reply.json.has('verified') or reply.json['verified'].kind() != 'bool':
+                raise ConfigError(781, f'You have reached your seed limit. Ask for verification or a higher seed limit at {url}.')
+            if reply.json['verified'].as_bool():
+                cap = int_field(reply.json, 'cap', -1)
+                if cap < 0:
+                    raise ConfigError(779, f'registry {r.name} returned an invalid seed limit')
+                raise ConfigError(781, f'Your verified account has reached its limit of {cap} seeds. At {url}, choose a verification method and ask for a higher seed limit in “What should the reviewer know?”')
+            raise ConfigError(781, f'You have {used} seeds, the most an unverified account may list. To list more, ask a person to verify the account at {url}.')
+    if code == 'source_move_refused':
+        versions: list[str] = []
+        if reply.json.has('versions') and reply.json['versions'].kind() == 'list':
+            for entry in reply.json['versions'].as_list():
+                if entry.kind() == 'str' and visible_word(entry.as_str()) and version_problem(entry.as_str(), True) == '':
+                    versions.append(entry.as_str())
+        detail = ': ' + ', '.join(versions) if len(versions) > 0 else ''
+        raise ConfigError(779, 'the registry refused the source move; the new repository must preserve every recorded tag and commit' + detail)
+    if reply.status == 401:
+        raise ConfigError(778, f'the token for registry {r.name} is missing, expired or revoked; run tomato seed login --registry {r.name}')
+    if code == 'forbidden':
+        raise ConfigError(779, 'the registry refused permission; check the token scopes, seed ownership and verified email')
+    if code == 'rate_limited':
+        seconds = int_field(reply.json, 'retry_after')
+        delay = f' in {seconds}s' if seconds > 0 else ' later'
+        raise ConfigError(779, 'the registry rate limit was reached; try again' + delay)
+    if code == 'not_found':
+        raise ConfigError(779, 'the registry could not find that seed or version')
+    if code == 'human_check_failed' or code == 'human_check_unavailable':
+        raise ConfigError(780, 'the registry refused the proof of work; try again for a fresh challenge')
+    messages: dict[str, str] = {
+        'bad_git_url': 'use a public Git URL the registry can read',
+        'invalid_name': 'the registry refused that name',
+        'invalid_version': 'the registry refused that version',
+        'bad_request': 'the registry refused the request fields',
+        'body_too_large': 'the registry refused a request field that exceeded its size limit',
+        'already_yanked': 'that version is already yanked',
+        'not_yanked': 'that version is not yanked',
+        'name_taken': 'that short name is held or already requested',
+        'verification_open': 'a verification request is already open for this account',
+        'read_only': 'the registry is temporarily read-only',
+    }
+    if code in messages:
+        raise ConfigError(779, messages[code])
+    raise ConfigError(779, f'registry {r.name} returned HTTP {reply.status}')
+
+def checked(r: Registry, reply: ApiReply) -> Value:
+    if not reply.ok():
+        reply_problem(r, reply)
+    if reply.json.kind() != 'dict' or reply.error != '':
+        raise ConfigError(779, f'registry {r.name} returned an invalid response')
+    return reply.json
+
+def proof_headers(r: Registry, purpose: str) -> list[str]:
+    doc = checked(r, api_call(r, 'GET', BASE + '/challenge?purpose=' + purpose))
+    headers = write_headers()
+    headers.append('Pow-Solution: ' + solve_work(doc))
+    return headers
+
+async def login(a: AuthorArgs) -> list[str]:
+    r = registry(a)
+    api_base(r)
+    token = ''
+    if '--token' in a.flags:
+        if is_tty(0):
+            raise ConfigError(778, 'pipe or redirect a registry token to tomato seed login --token')
+        try:
+            token = (await input()).strip()
+        catch EOFError:
+            pass
+    else:
+        request = Dict({'scopes': List([Str('publish'), Str('yank'), Str('names'), Str('read-account')])})
+        start = checked(r, api_call(r, 'POST', BASE + '/device', dumps(request)))
+        code = text_field(start, 'device_code')
+        user_code = text_field(start, 'user_code')
+        address = text_field(start, 'verification_uri')
+        expires = int_field(start, 'expires_in')
+        interval = int_field(start, 'interval')
+        if not visible_word(code) or not visible_word(user_code) or not web_address(address) or interval <= 0 or expires <= 0:
+            raise ConfigError(779, 'the registry returned an invalid device login response')
+        write_stdout(f'Open {address} and enter code {user_code}.\n')
+        flush()
+        body = dumps(Dict({'device_code': Str(code)}))
+        deadline = clock() + float(expires)
+        while clock() + float(interval) < deadline:
+            await sleep(float(interval))
+            remaining = int(deadline - clock()) + 1
+            if remaining <= 0:
+                break
+            reply = api_call(r, 'POST', BASE + '/device/token', body, timeout=min(remaining, 60))
+            if reply.ok():
+                token = text_field(checked(r, reply), 'token')
+                break
+            if reply.error == 'authorization_pending':
+                continue
+            if reply.error == 'slow_down':
+                advised = int_field(reply.json, 'interval')
+                interval = advised if advised > interval else interval + 5
+            elif reply.error == 'expired_token':
+                break
+            elif reply.error == 'access_denied':
+                raise ConfigError(779, 'device login was denied')
+            else:
+                reply_problem(r, reply)
+        if token == '':
+            raise ConfigError(779, 'device login expired; run tomato seed login again')
+    check_token(token)
+    save_token(r, token)
+    return [f'Saved a token for registry {r.name}.']
+
+def logout(a: AuthorArgs) -> list[str]:
+    r = registry(a)
+    token = env_token()
+    if token == '':
+        token = stored_token(r)
+    if token == '':
+        return [f'No token for registry {r.name}.']
+    reply = api_call(r, 'DELETE', BASE + '/tokens/current', token=token)
+    old_service = reply.status == 404 or reply.status == 405
+    if not old_service and reply.status != 401:
+        doc = checked(r, reply)
+        if not doc.has('revoked') or doc['revoked'].kind() != 'bool' or not doc['revoked'].as_bool():
+            raise ConfigError(779, f'registry {r.name} did not confirm revocation')
+    removed = False
+    try:
+        removed = save_token(r, '', remove_token=token)
+    catch ConfigError as e:
+        result = 'The registry revoked the token or it was already invalid.'
+        if old_service:
+            result = 'Revoke the token on the registry website.'
+        raise ConfigError(778, f'{result} Local cleanup failed: {e.message}')
+    lines = [f'Signed out of registry {r.name}.']
+    if old_service:
+        lines = [f'Revoke the token for {r.name} on the registry website.']
+        if removed:
+            lines = [f'Removed the local credential for {r.name}.'] + lines
+    if env_token() != '':
+        if not old_service and not removed:
+            lines = [f'Revoked the environment token for registry {r.name}.']
+        lines.append('Unset TOMATO_REGISTRY_TOKEN in your environment.')
+    return lines
+
+def subdir_ok(path: str) -> bool:
+    for part in path.split('/'):
+        if part in ['', '.', '..'] or part.lower() == '.git':
+            return False
+    return all([ord(c) >= 32 and ord(c) != 127 and c != '\\' for c in path])
+
+def registry_version(text: str) -> bool:
+    if version_problem(text, True) != '' or len(text) > 64:
+        return False
+    parts = text.split('-')
+    if any([len(n) > 9 for n in parts[0].split('.')]):
+        return False
+    if len(parts) == 1:
+        return True
+    pre = parts[1]
+    return len(parts) == 2 and pre.startswith('pre.') and len(pre) <= 13 and all(['0' <= c and c <= '9' for c in pre[4:]])
+
+def check_publication(m: Manifest, have: str, std: str) -> list[str]:
+    if not registry_version(m.version):
+        raise ConfigError(779, 'a registry version needs MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-pre.N, with at most nine digits in each number')
+    folder = m.dir.rstrip('/') if m.dir != '' else '.'
+    if folder == '':
+        folder = '/'
+    # Check gitlinks in the seed folder if it is a checkout. Run no Git fetches during a dry run.
+    run_git = run(['git', 'ls-files', '--stage', '-z', '--', '.'], cwd=folder)
+    if run_git.status == 0 and any([entry.startswith('160000 ') for entry in run_git.stdout.split(chr(0))]):
+        raise ConfigError(779, 'a seed cannot contain a Git submodule')
+    lines = check_seed(m.path, have)
+    modules = module_map(m, False)
+    embedded = embedded_std.files() if std == 'embedded:' else {}
+    for name in seed_modules(m, folder):
+        source = 'import ' + name + '\n@main\ndef main():\n    pass\n'
+        _ir = compile_module(source, m.dir, std, 'main', path=m.path, seeds=modules, src_dir=m.dir + 'src/', embedded=embedded)
+    return lines
+
+def publish(a: AuthorArgs, project: str, have: str, std: str) -> list[str]:
+    if project == '':
+        raise ConfigError(572, 'publish needs the tomato.toml of a seed')
+    manifest = read_manifest(project)
+    name = manifest.name
+    if manifest.kind != 'seed' or full_name_problem(name) != '':
+        raise ConfigError(572, 'publish needs a [seed] with a valid OWNER/NAME in tomato.toml')
+    git = a.words[0]
+    read = a.one('--read')
+    read_url = read if read != '' else git
+    subdir = a.one('--subdir')
+    if not web_address(read_url) or (read != '' and not (web_address(git) or git.startswith('ssh://'))):
+        raise ConfigError(779, 'give a public HTTPS Git URL, or an ssh:// Git URL with --read HTTPS_URL')
+    if subdir != '' and not subdir_ok(subdir):
+        raise ConfigError(779, '--subdir needs a path relative to the repository root without . or .. segments')
+    if '--dry-run' in a.flags:
+        lines = check_publication(manifest, have, std)
+        where = f' (under {subdir})' if subdir != '' else ''
+        lines.append(f'The registry will read tagged releases of {name} from {read_url}{where}.')
+        return lines
+    r = registry(a)
+    token = require_token(r)
+    source: dict[str, Value] = {'git': Str(git)}
+    if read != '':
+        source['read'] = Str(read)
+    if subdir != '':
+        source['subdir'] = Str(subdir)
+
+    # Moving an existing seed is allowed even when the account is at its listing cap. This call
+    # also checks that the token belongs to the manifest's owner before a new listing can occur.
+    move = SEEDS + '/' + name + '/source'
+    move_body = dumps(Dict(source))
+    reply = api_call(r, 'PUT', move, move_body, token, write_headers())
+    if reply.status != 404 or reply.error != 'not_found':
+        checked(r, reply)
+        return [f'Updated the source for {name}.']
+
+    source['name'] = Str(name.split('/')[1])
+    response = api_call(r, 'POST', SEEDS, dumps(Dict(source)), token, proof_headers(r, 'list_seed'))
+    if response.error == 'seed_exists':
+        checked(r, api_call(r, 'PUT', move, move_body, token, write_headers()))
+        return [f'Updated the source for {name}.']
+    checked(r, response)
+    return [f'Listed {name}; the registry will check its Git tags.']
+
+def full_name(r: Registry, token: str, name: str) -> str:
+    if '/' not in name:
+        if seed_name_problem(name) != '':
+            raise ConfigError(779, 'give a seed name or OWNER/NAME')
+        reply = api_call(r, 'GET', BASE + '/me', token=token)
+        if reply.status == 403:
+            raise ConfigError(779, 'give OWNER/NAME when the token cannot read the account')
+        name = text_field(checked(r, reply), 'username') + '/' + name
+    if full_name_problem(name) != '':
+        raise ConfigError(779, 'give a valid seed name as OWNER/NAME')
+    return name
+
+def seed_write(sub: str, a: AuthorArgs) -> list[str]:
+    r = registry(a)
+    token = require_token(r)
+    name = full_name(r, token, a.words[0])
+    path = SEEDS + '/' + name
+    method = 'POST'
+    body = ''
+    result = ''
+    if sub == 'refresh':
+        path += '/refresh'
+        result = f'Queued a tag refresh for {name}.'
+    elif sub == 'request-name':
+        path = BASE + '/names'
+        short = name.split('/')[1]
+        body = dumps(Dict({'seed': Str(name), 'name': Str(short)}))
+        result = f'Requested the short name {short} for {name}.'
+    else:
+        version = a.words[1]
+        if not registry_version(version):
+            raise ConfigError(779, 'give a registry version as MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-pre.N')
+        path += '/versions/' + version + '/yank'
+        if sub == 'yank':
+            body = dumps(Dict({'kind': Str(a.one('--kind')), 'reason': Str(a.one('--reason'))}))
+            result = f'Yanked {name}@{version}.'
+        else:
+            method = 'DELETE'
+            result = f'Unyanked {name}@{version}.'
+    checked(r, api_call(r, method, path, body, token, write_headers()))
+    return [result]
+
+def json_words(words: list[str]) -> Value:
+    values: list[Value] = []
+    for word in words:
+        values.append(Str(word))
+    return List(values)
+
+def verify_request(a: AuthorArgs) -> list[str]:
+    kinds = a.many('--kind')
+    allowed = ['profile', 'domain', 'email', 'call', 'id_offered']
+    seen: list[str] = []
+    for k in kinds:
+        if k not in allowed or k in seen:
+            raise AuthorUsage('choose distinct --kind values from ' + ', '.join(allowed))
+        seen.append(k)
+    if len(kinds) == 0:
+        raise AuthorUsage('verify-request needs a --kind: ' + ', '.join(allowed))
+    r = registry(a)
+    token = require_token(r)
+    payload: dict[str, Value] = {'kinds': json_words(kinds)}
+    if a.one('--text') != '':
+        payload['text'] = Str(a.one('--text'))
+    if len(a.many('--link')) > 0:
+        payload['links'] = json_words(a.many('--link'))
+    doc = checked(r, api_call(r, 'POST', BASE + '/verification', dumps(Dict(payload)), token, proof_headers(r, 'verify_request')))
+    lines = ['Submitted a verification request for review.']
+    challenge = text_field(doc, 'domain_challenge')
+    if visible_word(challenge):
+        lines.append(f'Publish this domain challenge at https://YOUR_DOMAIN/.well-known/tomato-seeds-verification: {challenge}')
+    return lines
+
+export async def run_author(sub: str, words: list[str], project: str, have: str, std: str) -> list[str]:
+    if sub == 'login':
+        return await login(read_args(sub, words, 0, '[--token]', ['--token']))
+    if sub == 'logout':
+        return logout(read_args(sub, words, 0, ''))
+    if sub == 'publish':
+        a = read_args(sub, words, 1, 'GIT_URL [--dry-run] [--subdir DIR] [--read HTTPS_URL]', ['--dry-run'], ['--subdir', '--read'])
+        return publish(a, project, have, std)
+    if sub == 'verify-request':
+        a = read_args(sub, words, 0, '--kind KIND [--text TEXT] [--link URL]...', options=['--text'], repeat=['--kind', '--link'])
+        return verify_request(a)
+    if sub == 'yank':
+        syntax = 'NAME VERSION --kind KIND --reason TEXT'
+        a = read_args(sub, words, 2, syntax, options=['--kind', '--reason'])
+        if a.one('--kind') not in ['bug', 'security', 'malware'] or a.one('--reason').strip() == '':
+            usage(sub, syntax)
+        return seed_write(sub, a)
+    if sub == 'unyank':
+        return seed_write(sub, read_args(sub, words, 2, 'NAME VERSION'))
+    return seed_write(sub, read_args(sub, words, 1, 'NAME'))

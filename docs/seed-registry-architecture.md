@@ -312,6 +312,7 @@ Errors are `{"error": CODE, "message": TEXT, ...}` with the code stable for a co
 | `GET /api/v1/challenge?purpose=P` | none | no | a proof-of-work challenge (section 11.3) | 60 per IP per hour |
 | `POST /api/v1/device`, `POST /api/v1/device/token` | none | no | the device-login flow of design 1.3 (section 10) | 10 per IP per hour; the poll honours `interval` |
 | `GET/POST/DELETE /api/v1/tokens` | **session only** | no | a token cannot make a token | 20 tokens per account |
+| `DELETE /api/v1/tokens/current` | the token itself, any scope | no | **the presented token revokes itself** (`tomato seed logout`); it names no id, so it reaches no other token | the account-change limit per hour, counted apart |
 | `GET /api/v1/me` | token `read-account` | no | the account, its seeds and their states (the cap and how many are used) | |
 
 **Website routes** (server-rendered HTML, no framework, a strict CSP with a nonce): sign-up, email-link landing, passkey registration and sign-in, **provider sign-in (`/auth/PROVIDER/start` and `/auth/PROVIDER/callback`, 10.3), Apple's domain file (`/.well-known/apple-developer-domain-association.txt`, 10.6), the Sign-in methods page,** account,
@@ -705,9 +706,10 @@ When an ordinary mailbox limit blocks email sign-in, a browser that confirmed a 
 - **The cap:** an account may hold at most `package_cap` (default **25**; **a server setting, not a promise**) seeds in the states `pending`, `active` or `suspended`
   (a `withdrawn` seed does not count). **The cap counts the account's seeds however the account was made**: by email link, passkey or a provider (D170a). `accounts.package_cap_override` lets a reviewer set another number for one account.
 - **Past the cap, the listing is refused** with HTTP 403 and
-  `{"error":"package_cap_reached","cap":25,"used":25,"verify_url":"https://seeds.tomatolang.com/account/verification"}`. The command prints one line that says how to ask:
+  `{"error":"package_cap_reached","cap":25,"used":25,"verified":false,"verify_url":"https://seeds.tomatolang.com/account/verification"}`. The command prints one line that says how to ask:
   `You have 25 seeds, the most an unverified account may list. To list more, ask a person to verify the account at https://seeds.tomatolang.com/account/verification.`
 - **A verified account** has `verified_cap` (setting; default 500, and `package_cap_override` beyond). Verification **lifts the cap only**; it does not exempt anyone from the other rules.
+  When `verified` is true, the command directs the owner to ask for a higher limit in “What should the reviewer know?” on the verification form. For older registries without this field, it gives the link without assuming the account's verification status.
 - **The request.** The owner opens a **verification request** on the website or with `tomato seed verify-request` (which sends the same form) and submits **whatever
   evidence they have and choose to give**, any of: a link to a known profile or site; **a domain they control** (the registry offers a challenge string to put at
   `https://DOMAIN/.well-known/tomato-seeds-verification` or in a DNS TXT record, which a **job can check automatically**, but a person still decides); a message sent from a

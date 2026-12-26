@@ -773,3 +773,9 @@ ConfigError {}: a version's place in the registry's transparency log could not b
 ValueError the spread has the wrong number of items
 CompileError a positional argument cannot follow the spread of a list or a variable-length tuple
 CompileError '{}' has no parameter left for the spread to fill
+ConfigError {}: the selected registry has no API address; set api in its user configuration
+ConfigError {}: the registry API could not be reached
+ConfigError {}: a registry credential is missing, invalid or could not be read or written
+ConfigError {}: the registry refused an author command or returned an invalid response
+ConfigError {}: the registry proof of work could not be completed
+ConfigError {}: the registry refused to list a seed because the account is at its seed cap

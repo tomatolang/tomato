@@ -91,6 +91,56 @@ describe('API tokens (acceptance 5)', () => {
     await h.env.DB.prepare("DELETE FROM settings WHERE key = 'tokens_per_account'").run();
   });
 
+  it('a token can end itself, whatever its scope: exactly that token, audited, then 401', async () => {
+    const h = harness();
+    const { b } = await signUp(h);
+    const made: Array<{ id: string; token: string; prefix: string }> = [];
+    for (const scopes of [['yank'], ['publish']]) made.push((await (await makeToken(b, { label: scopes[0], scopes })).json()) as never);
+    const [gone, kept] = made as [(typeof made)[0], (typeof made)[0]];
+    const cli = new Browser(h);
+    const end = (token: string) => cli.send('DELETE', '/api/v1/tokens/current', { headers: { authorization: `Bearer ${token}` } });
+    // Model a second token with the same short website id.
+    const matchingId = await one<{ token_hash: string }>('SELECT token_hash FROM api_tokens WHERE prefix = ?', kept.prefix);
+    const keptHash = matchingId!.token_hash;
+    const sharedIdHash = gone.id + keptHash.slice(16);
+    const replaceHash = h.env.DB.prepare('UPDATE api_tokens SET token_hash = ? WHERE token_hash = ?');
+    await replaceHash.bind(sharedIdHash, keptHash).run();
+
+    const res = await end(gone.token);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(await res.json()).toEqual({ prefix: gone.prefix, revoked: true });
+    const again = await end(gone.token);
+    expect(again.status).toBe(401);
+    expect(again.headers.get('www-authenticate')).toBe('Bearer');
+    expect(((await again.json()) as { error: string }).error).toBe('unauthorized');
+    expect(await status(bearer(h, gone.token))).toBe(401);
+    await replaceHash.bind(keptHash, sharedIdHash).run();
+    expect(await bearer(h, kept.token)).toMatchObject({ kind: 'token' });
+
+    const audit = await all<{ detail: string }>("SELECT detail FROM audit_log WHERE action = 'token.revoked'");
+    expect(audit.map((r) => JSON.parse(r.detail) as unknown)).toContainEqual({ via: 'token', id: gone.id });
+    expect(JSON.stringify(audit)).not.toContain(gone.token);
+  });
+
+  it('ending a token needs the token: no credential, a signed-in session and a malformed token are 401, and it is rate limited', async () => {
+    const h = harness({ settings: { 'rate.account_change_per_account_per_hour': 2 } });
+    const { b } = await signUp(h);
+    const made: string[] = [];
+    for (let i = 0; i < 2; i++) made.push(((await (await makeToken(b, { label: `t${i}`, scopes: ['publish'] })).json()) as { token: string }).token);
+    expect((await new Browser(h).send('DELETE', '/api/v1/tokens/current', {})).status).toBe(401);
+    expect((await b.send('DELETE', '/api/v1/tokens/current', { headers: { 'x-csrf-token': b.cookie('__Host-csrf')! } })).status).toBe(401);
+    expect((await new Browser(h).send('DELETE', '/api/v1/tokens/current', { headers: { authorization: 'Bearer tsd_nope' } })).status).toBe(401);
+    // the two creations used up the account's other changes; ending a token is counted apart
+    const end = (token: string) => new Browser(h).send('DELETE', '/api/v1/tokens/current', { headers: { authorization: `Bearer ${token}` } });
+    expect((await end(made[0]!)).status).toBe(200);
+    await h.env.DB.prepare("UPDATE rate_counters SET count = 2 WHERE key LIKE '%token_self_revoke%'").run();
+    const limited = await end(made[1]!);
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get('retry-after')).toMatch(/^\d+$/);
+    expect(await bearer(h, made[1]!)).toMatchObject({ kind: 'token' });
+  });
+
   it('refuses bad fields: no scope, an unknown scope, a seed of another owner, a life past token_max_ttl_days', async () => {
     const h = harness();
     const { b } = await signUp(h);
