@@ -32,3 +32,6 @@
 - Narrow std/re's remaining gap to Python on short matches
   After the repeat-one instruction, findall on the 17 MB CSV still trailed Python on both cited patterns: 1.32 s for `[0-9]+\.[0-9][0-9]` against 0.56 s, and 1.39 s for `\d+` against 0.48 s. Those timings come from a loaded server and predate the last step-count fix, so first re-time final release builds (compiled pattern) on a quiet server. Then profile these two workloads to find where the time goes, and fix only the largest cost. Compare instruction counts as well as wall time. Keep every match result exactly as it is now (std/re already differs from Python in a few documented cases, which are not part of this), and do not let any call need more matcher steps than before. Stop after that one fix and report what remains.
   Source: [Regex repeat-one](byre-app://task/tskyj2GDC6UJL9?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Release consumed async generator payloads
+  Release consumed async generator payloads while preserving reader order across local, worker, fallback, exported and nested handles. Cover cursor restoration, reference and boxed values, and check that retained payload counts stay bounded during draining.
+  Source: [Async generator retention](byre-app://task/tskY8omUCcykBo?server=https://byre-biggie-davis.tailcecab.ts.net)
