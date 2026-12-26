@@ -73,10 +73,10 @@ export async function capOf(r: Req, accountId: number) {
 async function capError(r: Req, accountId: number) {
   const { limit, used, verified } = await capOf(r, accountId);
   const url = `${r.svc.settings.get('site_origin')}/account/verification`;
-  return apiError('package_cap_reached',
-    `You have ${used} seeds, the most ${verified ? 'this' : 'an unverified'} account may list. To list more, ask a person to verify the account at ${url}.`,
-    { cap: limit, used, verify_url: url },
-  );
+  const message = verified
+    ? `Your verified account has reached its limit of ${limit} seeds. At ${url}, choose a verification method and ask for a higher seed limit in “What should the reviewer know?”`
+    : `You have ${used} seeds, the most an unverified account may list. To list more, ask a person to verify the account at ${url}.`;
+  return apiError('package_cap_reached', message, { cap: limit, used, verify_url: url });
 }
 
 function later(r: Req, event: string, work: Promise<unknown>): void {

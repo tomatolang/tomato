@@ -31,9 +31,6 @@
 - Return people to the page they asked for after signing in to Seeds
   A signed-out visitor who opens an account page, such as the `/account/verification` link in the seed-limit error, is sent to plain `/signin` (`service/src/routes/guard.ts`) and lands on `/account` afterwards. Someone publishing with a token is likely to hit this. Remember the requested page through every sign-in method, and accept only paths on the site itself.
   Source: [Seed-limit verification link](byre-app://task/tskPq65iQCLn50?server=https://byre-biggie-davis.tailcecab.ts.net)
-- Correct the seed-limit error for accounts that are already verified
-  `capError` in `service/src/routes/registry-seeds.ts` tells an already verified account at its limit to ask a person to verify it. Approving another request does not raise the limit; a reviewer must set a higher one separately (`service/src/review/queues.ts`). Say how a verified account can ask for a higher limit.
-  Source: [Seed-limit verification link](byre-app://task/tskPq65iQCLn50?server=https://byre-biggie-davis.tailcecab.ts.net)
 - Stop a program's own `_divmod` from replacing the built-in
   `divmod` still looks up its internal helper by name in the program's scope, so a program that defines `_divmod` has it called in place of the built-in. `any` and `all` had the same problem and now resolve the built-in helper directly (`helper_call(..., core=True)` in compiler.tom). Check the other internal helpers called this way too.
   Source: [Let any and all consume boolean iterators](byre-app://task/tskpdI5ewSJC1T?server=https://byre-biggie-davis.tailcecab.ts.net)

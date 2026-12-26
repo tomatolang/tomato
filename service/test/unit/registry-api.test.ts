@@ -198,6 +198,20 @@ describe('registry routes', () => {
     expect(await page.text()).toContain('Send verification request');
     await h.env.DB.prepare('UPDATE accounts SET verified_at = 100 WHERE id = ?').bind(account.id).run();
     expectStatus(await write('POST', '/seeds', { name: 'cap-fixture', git: GIT }), 202, h);
+    h.settings.verified_cap = 26;
+    const capped = await write('POST', '/seeds', { name: 'other-fixture', git: GIT });
+    expectStatus(capped, 403, h);
+    const verified = await capped.json() as { verify_url: string };
+    expect(verified).toMatchObject({
+      error: 'package_cap_reached', cap: 26, used: 26, verify_url: `${ORIGIN}/account/verification`,
+      message: `Your verified account has reached its limit of 26 seeds. At ${ORIGIN}/account/verification, choose a verification method and ask for a higher seed limit in “What should the reviewer know?”`,
+    });
+    const path = new URL(verified.verify_url).pathname;
+    expect(await (await b.get(path)).text()).toContain('What should the reviewer know?');
+    const text = 'Please raise my seed limit to 40.';
+    expectStatus(await b.postForm(path, { csrf: await b.csrf(path), email: 'yes', text }), 202, h);
+    expect(await one('SELECT evidence_text FROM verification_requests WHERE account_id = ?', account.id))
+      .toMatchObject({ evidence_text: text });
     await h.env.DB.prepare('UPDATE accounts SET verified_at = NULL WHERE id = ?').bind(account.id).run();
     h.settings.package_cap = 26;
     const second = await write('POST', '/seeds', { name: 'other-fixture', git: GIT });
