@@ -90,7 +90,7 @@ function value 'f' is async, so a call of it must be awaited or started"). A pla
 expected is E728, an async lambda where a plain `fn(...)` is expected is E727, `async` not followed by a lambda in an
 expression is E729, and `await` inside a plain lambda is E109 with a help line that says to make the lambda async. An
 `async def` that yields statuses still has no function type (E110, whose help line now says which async functions are
-values). E324 explains the mismatch between `fn(...)` and `async fn(...)`: use a plain callback for callers that invoke it directly, or use an async callback for callers that await it. An async lambda such as `async x -> f(x)` can call a plain function to satisfy an async callback parameter. E207 shows how to make the enclosing function async when a plain function calls `input()`.
+values). E324 explains the mismatch between `fn(...)` and `async fn(...)`: use a plain callback for callers that invoke it directly, or use an async callback for callers that await it. An async lambda such as `async x -> f(x)` can call a plain function to satisfy an async callback parameter.
 
 A read such as `f = box.double` can bind an instance method into a function value. A private method can only be bound inside
 its own class (E280). A missing member still produces E114, and generators, variadic methods and async methods with `yields`

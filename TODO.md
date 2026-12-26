@@ -37,9 +37,6 @@
 - Stop a program's own `_divmod` from replacing the built-in
   `divmod` still looks up its internal helper by name in the program's scope, so a program that defines `_divmod` has it called in place of the built-in. `any` and `all` had the same problem and now resolve the built-in helper directly (`helper_call(..., core=True)` in compiler.tom). Check the other internal helpers called this way too.
   Source: [Let any and all consume boolean iterators](byre-app://task/tskpdI5ewSJC1T?server=https://byre-biggie-davis.tailcecab.ts.net)
-- Fix the six suite failures already on main
-  At `30a9b5cf5` these fail without any local change: `iterator_values` has warnings, `init_const_receiver` (native and WebAssembly), the island help text for `input`, `tomato` compiling itself to the same IR, and three optional-access warnings in the compiler's own source (`request_iterator`, `for_iterator` and `inline_gen` in `for_value`).
-  Source: [Let any and all consume boolean iterators](byre-app://task/tskpdI5ewSJC1T?server=https://byre-biggie-davis.tailcecab.ts.net)
 - Narrow std/re's remaining gap to Python on short matches
   After the repeat-one instruction, findall on the 17 MB CSV still trailed Python on both cited patterns: 1.32 s for `[0-9]+\.[0-9][0-9]` against 0.56 s, and 1.39 s for `\d+` against 0.48 s. Those timings come from a loaded server and predate the last step-count fix, so first re-time final release builds (compiled pattern) on a quiet server. Then profile these two workloads to find where the time goes, and fix only the largest cost. Compare instruction counts as well as wall time. Keep every match result exactly as it is now (std/re already differs from Python in a few documented cases, which are not part of this), and do not let any call need more matcher steps than before. Stop after that one fix and report what remains.
   Source: [Regex repeat-one](byre-app://task/tskyj2GDC6UJL9?server=https://byre-biggie-davis.tailcecab.ts.net)

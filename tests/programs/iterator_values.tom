@@ -34,12 +34,14 @@ def broken() -> Iterator[str]:
     raise ValueError('broken iterator')
 
 class Letters:
-    @iter
+    @iter  # allow: unstable
     def chars(self) -> Iterator[str]:
         yield 'a'
         yield 'b'
 
 def indexed_pairs(d: dict[int | str, str] | None):
+    if d is None:
+        return
     for i, label in enumerate(d):
         print(i, label)
     for left, right in zip(d, d):
@@ -95,6 +97,7 @@ def main():
         print(i, j)
 
     d: dict[int | str, str] = {1: 'b', 0: 'a'}
+    indexed_pairs(None)
     indexed_pairs(d)
     print(list(enumerate(d)))
 

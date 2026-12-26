@@ -15161,17 +15161,16 @@ class Gen:
             self.for_file(s, lst)
             return
         if is_class(lst.ty):
-            ai = self.mod.find_op(lst.ty[1:], 'iter')
-            if ai is not None and ai.is_async:
-                raise CompileError("'" + shown(lst.ty) + "' loops over async statuses, so it needs async for\nwrite: async for " + s.fields[0].text + " in ...:", s.line)
-        if is_class(lst.ty) and self.mod.has_op(lst.ty[1:], 'iter'):
             info = self.mod.find_op(lst.ty[1:], 'iter')
-            if self.is_generator:
-                symbol = self.request_iterator(info, s.line)
-                self.for_iterator(s, self.make_iterator(symbol, [lst], info.ret))
-            else:
-                self.inline_gen(s, info, lst, [], s.line)
-            return
+            if info is not None:
+                if info.is_async:
+                    raise CompileError("'" + shown(lst.ty) + "' loops over async statuses, so it needs async for\nwrite: async for " + s.fields[0].text + " in ...:", s.line)
+                if self.is_generator:
+                    symbol = self.request_iterator(info, s.line)
+                    self.for_iterator(s, self.make_iterator(symbol, [lst], info.ret))
+                else:
+                    self.inline_gen(s, info, lst, [], s.line)
+                return
         if is_set(lst.ty) or is_dict(lst.ty):
             # a loop over a set or dict walks a snapshot of its keys (P28)
             keys = f'list[{set_elem(lst.ty)}]'

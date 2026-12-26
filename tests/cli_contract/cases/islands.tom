@@ -169,8 +169,11 @@ def discarded_task(c: Case):
 
 def async_help(c: Case):
     c.write('input.tom', "@main\ndef main():\n    print(input('name? '))\n")
+    plain = c.run([c.tomato, 'compile', 'input.tom'])
+    c.verdict(plain.status == 0 and plain.stderr == '', 'plain functions can call input directly', plain.stderr)
+    c.write('input.tom', "@main\nasync def main():\n    print(input('name? '))\n")
     input_error = c.run([c.tomato, 'compile', 'input.tom'])
-    c.verdict(input_error.status == 1 and 'error[E207]' in input_error.stderr and 'change the enclosing def to async def' in input_error.stderr, 'input help tells a beginner how to change main', input_error.stderr)
+    c.verdict(input_error.status == 1 and 'error[E207]' in input_error.stderr and 'await input(prompt)' in input_error.stderr, 'input help shows how to await the call in an async function', input_error.stderr)
     c.write('callback.tom', 'def apply(f: fn(int) -> int) -> int:\n    return f(2)\nasync def double(n: int) -> int:\n    return n * 2\n@main\ndef main():\n    print(apply(double))\n')
     callback = c.run([c.tomato, 'compile', 'callback.tom'])
     c.verdict(callback.status == 1 and 'error[E324]' in callback.stderr and 'plain callback runs synchronously' in callback.stderr, 'callback mismatch explains direct synchronous invocation', callback.stderr)
