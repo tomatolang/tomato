@@ -1550,8 +1550,13 @@ def registry_raise(m: Manifest, r: SeedReq, old: list[Locked], opts: Opts) -> st
             if same_line(e.version, cur) and compare_versions(e.version, cur) > 0:
                 cur = e.version
         best = newest_on_line(rec, cur)
-        if best is None or compare_versions(best.version, cur) <= 0:
-            print(f'{r.name}: {cur} is the newest listed version on its line')
+        if best is None:
+            print(f'{r.name}: no listed version on the line of {cur}')
+        elif compare_versions(best.version, cur) <= 0:
+            if best.version == cur:
+                print(f'{r.name}: {cur} is the newest listed version on its line')
+            else:
+                print(f'{r.name}: no listed version newer than {cur} on its line')
         else:
             if pin != '' and rec.pin != pin:
                 if opts.accept_owner != rec.owner:
