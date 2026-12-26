@@ -1,0 +1,7 @@
+@main
+def main():
+    a = [1]
+    b = [2]
+
+    for x, y in zip(a, b):
+        print(x, y, _zip_index6)

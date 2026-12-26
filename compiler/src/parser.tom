@@ -348,6 +348,36 @@ def split_function_prefixes(f: Node, prefixes: list[str]):
             split_local_prefixes(vn(f), prefixes, bound)
             return
 
+def core_call(name: str, line: int, arg: Node) -> Node:
+    f = mk('Name', line, [vs(name)])
+    f.core = True
+    return mk('Call', line, [vn(f), vnodes([arg]), vlist([])])
+
+# Build the indexed form from tuple_for's unpack assignments. The parser uses the
+# original paths for analysis. Code generation can substitute captured list values
+# without rewriting the user's body or mutating a tree shared by specializations.
+export def indexed_pairs(fallback: Node, inputs: list[Node]) -> Node:
+    line = fallback.line
+    body = val_nodes(fallback.fields[2])
+    unpack = val_nodes(body[0].fields[0])[1:]    # skip the arity check
+    targets = [val_node(stmt.fields[0]) for stmt in unpack]
+    if len(inputs) == 1:
+        index = targets[0]
+        targets = targets[1:]
+    else:
+        # The private unpack stem starts with a dot and is unique per loop.
+        index = mk('Name', line, [vs(fallback.fields[0].text + '.index')])
+    bounds = core_call('range', line, core_call('len', line, inputs[0]))
+    prefix: list[Node] = []
+    for other in inputs[1:]:
+        stop = mk('BinOp', line, [vs('>='), vn(index), vn(core_call('len', line, other))])
+        branch = vtuple([vn(stop), vnodes([mk('Break', line, [])])])
+        prefix.append(mk('If', line, [vlist([branch]), vz()]))
+    for k, source in enumerate(inputs):
+        item = mk('Index', line, [vn(source), vn(index)])
+        prefix.append(mk('Assign', line, [vn(targets[k]), vn(item)]))
+    return mk('For', line, [index.fields[0], vn(bounds), vnodes(prefix + body[1:])])
+
 const MULTI_CATCH = "a 'catch' clause names one error class, so it cannot list several\nwrite one 'catch' clause for each class, or catch their parent class (Error catches every error)"
 
 export class Parser:
@@ -942,11 +972,16 @@ export class Parser:
     # values together (so v keeps its own type) and skips the unpack, the first statement of the body.
     def tuple_for(self, line: int, names: list[str], it: Node, body: list[Node]) -> Node:
         self.unpacks += 1
-        stem = f'_pairs{line}_{self.unpacks}x{len(names)}'     # the number of names after the x (see unpack_count in the compiler)
+        stem = f'.pairs{line}_{self.unpacks}x{len(names)}'     # the number of names after the x (see unpack_count in the compiler)
         # the item is taken apart straight from the loop variable (no second hidden variable: the lint pass sees a comprehension's
         # loop without its statements in order)
         q = Parser()
-        q.toks = lex(f"if len({stem}) != {len(names)}:\n    raise ValueError('cannot unpack ' + str(len({stem})) + ' values into {plural_vars(len(names))}', 'E63')\n")
+        q.toks = lex(f"if len(item) != {len(names)}:\n    raise ValueError('cannot unpack ' + str(len(item)) + ' values into {plural_vars(len(names))}', 'E63')\n")
+        # A qualified import can contain a dot but cannot start with one.
+        # Substitute after lexing so the placeholder stays a single NAME.
+        for token in q.toks:
+            if token.kind == 'NAME' and token.text == 'item':
+                token.text = stem
         check = q.statement()
         set_line(vn(check), line)
         mark_core(vn(check))
@@ -976,31 +1011,12 @@ export class Parser:
         fallback = self.tuple_for(line, names, it, body)
         if len(it.fields[2].items) > 0 or (which == 'enumerate' and (len(args) != 1 or len(names) != 2)) or (which == 'zip' and len(args) != len(names)):
             return fallback
-        paths: list[str] = []
-        for a in args:
-            p = path_text(a)
-            if p == '':
+        for arg in args:
+            if path_text(arg) == '':
                 return fallback
-            paths.append(p)
-        text = ''
-        if which == 'enumerate':
-            text = f'for {names[0]} in range(len({paths[0]})):\n    {names[1]} = {paths[0]}[{names[0]}]\n    pass\n'
-        else:
-            idx = f'_zip_index{line}'
-            text = f'for {idx} in range(len({paths[0]})):\n'
-            for p in paths[1:]:
-                text += f'    if {idx} >= len({p}):\n        break\n'
-            for k, p in enumerate(paths):
-                text += f'    {names[k]} = {p}[{idx}]\n'
-            text += '    pass\n'
-        q = Parser()
-        q.toks = lex(text)
-        loop = q.statement()
-        mark_core(vn(loop))
-        stmts = [m for m in val_nodes(loop.fields[2]) if m.kind != 'Pass']
-        for m in stmts:
-            m.line = line
-        return mk('For', line, [loop.fields[0], loop.fields[1], vnodes(stmts + body), vn(fallback)])
+        loop = indexed_pairs(fallback, args)
+        loop.fields.append(vn(fallback))
+        return loop
 
     # statements
     def statement(self) -> Node:

@@ -1,0 +1,87 @@
+@main
+def main():
+    a = [1, 2]
+    b = [3, 4]
+    _zip_index6 = 99
+    for x, y in zip(a, b):
+        print(x, y)
+        a = [7, 8]
+        b = [5, 6]
+    print(_zip_index6)
+    a = [1, 2]
+    b = [3, 4]
+    pairs = zip(a, b)
+    for x, y in pairs:
+        print(x, y)
+        a = [7, 8]
+        b = [5, 6]
+
+    xs = [10, 20]
+    for i, x in enumerate(xs):
+        print(i, x)
+        xs = [30, 40]
+    xs = [10, 20]
+    for i, x in enumerate(xs, start=0):
+        print(i, x)
+        xs = [30, 40]
+    xs = [10, 20]
+    numbered = enumerate(xs)
+    for i, x in numbered:
+        print(i, x)
+        xs = [30, 40]
+
+    box = Box()
+    alias = box.items
+    for i, x in enumerate(box.items):
+        print(i, x)
+        box.items = [8, 9]
+        alias[1] = 42
+        alias.append(100)
+
+    # Keep the first length fixed and check the other list on each pass.
+    a = [1, 2, 3]
+    b = [4]
+    original = b
+    for x, y in zip(a, b):
+        print(x, y)
+        b = []
+        if x == 1:
+            original.append(5)
+
+    # A later argument may replace a field already read by an earlier one.
+    box = Box()
+    for x, y, z in zip(box.items, replace(box), trace()):
+        print(x, y, z)
+    print(list(suspended([11, 12])))
+
+    # Indexed paths evaluate even the second input of an empty zip.
+    empty_zip([], None)
+    d = {1: 'one', 0: 'zero'}
+    a = [10, 20]
+    for label, n in zip(d, a):
+        print(label, n)
+        a = [30, 40]
+
+def empty_zip(xs: list[int], ys: list[int] | None):
+    try:
+        for x, y in zip(xs, ys):  # allow: optional
+            print(x, y)
+    catch Error:
+        print('checked at entry')
+
+class Box:
+    items: list[int] = [1, 2]
+
+def replace(box: Box) -> list[int]:
+    print('replace')
+    box.items = [8, 9]
+    return [3, 4]
+
+def trace() -> list[int]:
+    print('trace')
+    return [5, 6]
+
+def suspended(xs: list[int]) -> Iterator[int]:
+    for i, x in enumerate(xs):
+        xs = [8, 9]
+        yield x

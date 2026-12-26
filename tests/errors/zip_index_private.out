@@ -1,0 +1,5 @@
+error[E227]: name '_zip_index6' is not defined
+ --> tests/errors/zip_index_private.tom:7:21
+  |
+7 |         print(x, y, _zip_index6)
+  |                     ^^^^^^^^^^^

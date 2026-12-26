@@ -6,7 +6,7 @@
 # Types are written as short texts: int, str, bytes, list[int], @Class, %Interface, U:a;b for a union, str? for str | None, and
 # iN / uN for fixed-width integers. Heap values are reference counted: whoever an expression's value is handed to owns it.
 # A problem with the program is raised as a CompileError and reported by diag.tom.
-from parser import Node, Val, parse, path_text, is_operator_marker, ParseError, val_node, val_nodes, vn, mk, vs, vz, vlist, vtuple, vnodes, vb, vi
+from parser import Node, Val, parse, indexed_pairs, path_text, is_operator_marker, ParseError, val_node, val_nodes, vn, mk, vs, vz, vlist, vtuple, vnodes, vb, vi
 from lexer import LexError, parse_format_spec
 from diag import Diagnostic, format_error, closest, first_quoted
 from lint import lint_items, falls_through, builtin_names, builtin_class_names, reserved_symbol_alias, catch_name_read, mark_unset_reads
@@ -74,14 +74,14 @@ def mtuple_items(t: str) -> list[str]:
     return parts
 
 # the number of names `a, b = value` or `for a, b in pairs` takes the value apart into, when n is the hidden variable the parser
-# holds the value in (named _unpack..x2 or _pairs..x2); -1 for any other expression
+# holds the value in (named _unpack..x2 or .pairs..x2); -1 for any other expression
 def unpack_count(n: Node) -> int:
     if n.kind != 'Name':
         return -1
     return unpack_count_of(n.fields[0].text)
 
 def unpack_count_of(name: str) -> int:
-    if not (name.startswith('_unpack') or name.startswith('_pairs')) or name.rfind('x') < 0:
+    if not (name.startswith('_unpack') or name.startswith('.pairs')) or name.rfind('x') < 0:
         return -1
     digits = name[name.rfind('x') + 1:]
     if not digits.isdigit():
@@ -7170,7 +7170,7 @@ class Gen:
             self.retain(value)
         return value
 
-    def drop_compound_slots(self, suspended: list[Ex]):
+    def drop_saved_slots(self, suspended: list[Ex]):
         for slot in reversed(suspended):
             if is_rc(slot.ty) or owns_num(slot.ty):
                 value = self.tmp('drop')
@@ -7265,11 +7265,11 @@ class Gen:
 
         if spill:
             self.try_depth -= 1
-            self.drop_compound_slots(suspended)
+            self.drop_saved_slots(suspended)
             done = self.label('compounddone')
             self.br(done)
             self.place(cleanup)
-            self.drop_compound_slots(suspended)
+            self.drop_saved_slots(suspended)
             self.br(self.unwind_target())
             self.place(done)
         else:
@@ -12375,7 +12375,7 @@ class Gen:
     def repl_slots(self, call: str) -> list[str]:
         # The slot owns its value before and after a cell. Transfer that ownership between the
         # saved session and the normal locals so the function's usual cleanup still applies.
-        names = [n for n in self.slots if n in self.repl_bound]
+        names = [n for n in self.slots if n in self.repl_bound and '.' not in n]
         names.sort()
         meta: list[str] = []
         for i, name in enumerate(names):
@@ -12436,7 +12436,7 @@ class Gen:
 
     def visible_names(self) -> list[str]:
         # the names a program could have meant: variables, functions, classes and the built-ins
-        out: list[str] = [name for name in self.slots]
+        out: list[str] = [name for name in self.slots if '.' not in name]
         for seen in self.mod.scope:
             if seen.module == self.mod.cur or seen.module == 'builtin':
                 out.append(seen.name)
@@ -15617,7 +15617,8 @@ class Gen:
             if s.fields[3].tag == 'n':
                 fallback = val_node(s.fields[3])
                 call = val_node(fallback.fields[1])
-                for arg in val_nodes(call.fields[1]):
+                inputs = val_nodes(call.fields[1])
+                for arg in inputs:
                     ty = strip_optional(self.peek_type(arg, True))
                     # Preserve indexed loops over dicts whose keys accept the int loop counter.
                     if is_dict(ty):
@@ -15627,6 +15628,23 @@ class Gen:
                     if not (is_list(ty) or ty == 'str' or ty == 'bytes' or (is_class(ty) and self.mod.has_op(ty[1:], 'len') and self.mod.has_op(ty[1:], 'get'))):
                         self.for_stmt(fallback)
                         return
+                # Decide eligibility before emitting any argument. Retain each list in
+                # its own frame slot so a rebind (including across yield) cannot redirect
+                # the loop. Keep indexed dictionary and other non-list paths as written.
+                saved: list[Ex] = []
+                for k, arg in enumerate(inputs):
+                    if is_list(strip_optional(self.peek_type(arg, True))):
+                        value = self.unwrap(self.expr(arg), s.line)
+                        name = f'.pair.list{self.slot_count}'
+                        slot = self.new_slot(name, value.ty)
+                        self.store_owned(slot, self.owned(value))
+                        saved.append(ex(slot, value.ty))
+                        inputs[k] = mk('Name', s.line, [vs(name)])
+                if len(saved) > 0:
+                    loop = indexed_pairs(fallback, inputs)
+                    self.for_stmt(loop)
+                    self.drop_saved_slots(saved)
+                    return
             else:
                 self.for_items(s, it)
                 return

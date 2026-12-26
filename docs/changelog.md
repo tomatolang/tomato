@@ -41,6 +41,17 @@ none (`docs/releasing.md`, Compatibility). When the Unicode version behind the t
 
 ### Breaking changes
 
+- **Direct pairing loops (proposed 1.x exception, pending Davis’s decision).** Direct `enumerate` and `zip`
+  loops keep the lists passed at entry. For example, if `xs = [10, 20]` and the first pass of
+  `for i, x in enumerate(xs)` sets `xs = [30, 40]`, the second pass used to yield `(1, 40)` and now
+  yields `(1, 20)`. To read a replacement variable or field on each pass, use an explicit index loop
+  such as `for i in range(len(xs))` and read `xs[i]` in the body. A local such as `_zip_index6` also
+  keeps its value across a zip loop on line 6.
+
+  With an empty first list and an optional second list set to `None`, `for x, y in zip(xs, ys)` used
+  to run zero iterations without checking `ys`. It now raises a catchable error at loop entry because
+  both inputs are evaluated. If `None` means no pairs, guard the loop with `if ys is not None:`.
+
 - Initializers must assign fields without declared values on every successful path, including inherited fields (D12x).
   A const field can be assigned once by the declaring class's initializer on the object under construction (D12z).
 

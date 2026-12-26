@@ -1,0 +1,18 @@
+import math as _pairs6_1x2
+import pair_alias_lib as _pair
+def strings():
+    a = 'ab'
+    b = 'cd'
+    for x, y in zip(a, b):
+        print(x, y, _pairs6_1x2.gcd(6, 9))
+
+@main
+def main():
+    # The first zip above is deliberately on line 6. Here the first two
+    # locals put the first saved list at slot 2 in the original lowering.
+    a = [1, 2]
+    b = [3, 4]
+    for x, y in zip(a, b):
+        print(x, y, _pair.list2, _pair.list3)
+    print(_pair.list2, _pair.list3)
+    strings()

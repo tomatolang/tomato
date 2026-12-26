@@ -1,3 +1,13 @@
+# Same local as pair_capture.tom, with the loop moved down one line.
+def shifted_zip():
+    a = [1, 2]
+    b = [3, 4]
+    _zip_index6 = 99
+
+    for x, y in zip(a, b):
+        print(x, y)
+    print(_zip_index6)
+
 def count(n: int) -> Iterator[int]:
     print('start', n)
     for i in range(n):
@@ -49,6 +59,7 @@ def indexed_pairs(d: dict[int | str, str] | None):
 
 @main
 def main():
+    shifted_zip()
     g = count(3)
     alias = g
     print('made')

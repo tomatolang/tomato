@@ -318,5 +318,7 @@ dict_comprehensions
 structural_equality
 bound_method_values
 iterator_values
+pair_capture
+pair_aliases
 any_all_iterators
 runtime_spread
