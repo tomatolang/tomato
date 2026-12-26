@@ -61,6 +61,7 @@ async def main(work: str):
     print('fallback missing', attempt(work + '/x', work + '/nothing'))
     print('fallback both missing', attempt(work + '/gone', work + '/nothing'))
     print('fallback after failure', os.read_text(work + '/x'), os.listdir(work + '/y'), sorted_names(work))
+    print('fallback folders', os.exchange(work + '/y/', work + '/d2/'), os.read_text(work + '/y/in'), os.read_text(work + '/d2/in2'))
     os.unsetenv('TOMATO_EXCHANGE_CHILD')
     os.unsetenv('TOMATO_TEST_NO_EXCHANGE')
     # a reader in another process looks at both names while they swap

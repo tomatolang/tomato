@@ -687,7 +687,7 @@ export def exchange(a: str, b: str) -> bool:
     for one in [a, b]:
         if _lkind(one) < 0:
             raise FileNotFoundError(f"could not exchange '{a}' and '{b}': '{one}' does not exist", 'E505')
-    spare = a + '.exchange.' + str(getpid())
+    spare = a.rstrip('/') + '.exchange.' + str(getpid())
     rename(a, spare)
     try:
         rename(b, a)
