@@ -62,7 +62,8 @@ def names_are_checked():
     assert_true(owner_problem('std') != '')
     assert_true(owner_problem('local') != '')
     assert_true(owner_problem('tomato') != '')
-    assert_true(owner_problem('json') != '')                   # a std module's name
+    assert_equal(owner_problem('json'), '')                    # an account can predate a std module
+    assert_equal(full_name_problem('httpserver/plant'), '')
     assert_equal(owner_problem('k-abc'), '')                   # key owners were never adopted: nothing special about k-
     assert_equal(full_name_problem('acme/json5'), '')
     assert_true(full_name_problem('acme/../x') != '')

@@ -20,7 +20,7 @@ from hashlib import sha256
 from os import listdir, write_text
 from ospath import isfile, isdir
 from sys import run
-from manifest import version_problem, compare_versions, same_line, handle_problem
+from manifest import version_problem, compare_versions, same_line, existing_handle_problem
 
 const HEAD_NAMESPACE = 'tomato-seeds-index-v1'
 
@@ -76,12 +76,11 @@ def is_digit_char(c: str) -> bool:
 def is_hex_char(c: str) -> bool:
     return is_digit_char(c) or ('a' <= c and c <= 'f')
 
-# why `owner` is not a username the registry accepts, '' when it is (section 1.2): [a-z][a-z0-9-]{1,31}, not reserved. A dot makes it a
-# domain, which the git design used and an account does not
+# An existing registry owner may predate a std reservation. A dot still denotes a domain.
 export def owner_problem(owner: str) -> str:
     if '.' in owner:
         return 'a username has no dot: an owner is a registry username, not a domain'
-    return handle_problem(owner)
+    return existing_handle_problem(owner)
 
 # why `name` is not a seed's name, '' when it is: [a-z][a-z0-9_-]{0,63}
 export def seed_name_problem(name: str) -> str:

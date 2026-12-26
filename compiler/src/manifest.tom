@@ -304,6 +304,13 @@ export def name_problem(text: str) -> str:
 # why `owner` is not a registry username, '' when it is (design section 1.2): `[a-z][a-z0-9-]{1,31}`, no dot, not a name
 # the registry keeps (local, std, tomato) or a standard module's or one std keeps for later. Whether the account exists is the registry's to say
 export def handle_problem(owner: str) -> str:
+    why = existing_handle_problem(owner)
+    if why == '' and owner in reserved_modules():
+        return 'that name is reserved'
+    return why
+
+# The module list grows after registration. Only permanent namespace exclusions apply to existing owners.
+export def existing_handle_problem(owner: str) -> str:
     if len(owner) < 2 or len(owner) > 32:
         return 'a username is 2 to 32 characters'
     for i in range(len(owner)):
@@ -313,7 +320,7 @@ export def handle_problem(owner: str) -> str:
             return 'a username starts with a lowercase letter'
         if not low and not ('0' <= c and c <= '9') and c != '-':
             return 'a username has lowercase letters, digits and hyphens only (a dot would make it a domain)'
-    if owner == 'local' or owner == 'std' or owner == 'tomato' or owner in reserved_modules():
+    if owner == 'local' or owner == 'std' or owner == 'tomato':
         return 'that name is reserved'
     return ''
 

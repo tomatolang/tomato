@@ -20,20 +20,26 @@ export function reservedModules(): readonly string[] {
 
 /** Why `owner` is not a registry username, '' when it is (design 1.2): `[a-z][a-z0-9-]{1,31}`, not local, std, tomato or a std name. */
 export function handleProblem(owner: string): string {
+  const why = existingHandleProblem(owner);
+  return !why && reservedModules().includes(owner) ? 'that name is reserved' : why;
+}
+
+// Existing accounts can predate a std module. Only permanent namespace exclusions apply here.
+function existingHandleProblem(owner: string): string {
   if (owner.length < USERNAME_MIN || owner.length > USERNAME_MAX) return 'a username is 2 to 32 characters';
   for (let i = 0; i < owner.length; i++) {
     const c = owner[i] as string;
     if (i === 0 && !isLower(c)) return 'a username starts with a lowercase letter';
     if (!isLower(c) && !isDigit(c) && c !== '-') return 'a username has lowercase letters, digits and hyphens only (a dot would make it a domain)';
   }
-  if (owner === 'local' || owner === 'std' || owner === 'tomato' || reservedModules().includes(owner)) return 'that name is reserved';
+  if (owner === 'local' || owner === 'std' || owner === 'tomato') return 'that name is reserved';
   return '';
 }
 
-/** The same with the dot rule of the index reader (`owner_problem`). */
+/** An existing owner with the dot rule of the index reader (`owner_problem`). */
 export function ownerProblem(owner: string): string {
   if (owner.includes('.')) return 'a username has no dot: an owner is a registry username, not a domain';
-  return handleProblem(owner);
+  return existingHandleProblem(owner);
 }
 
 /** Why `name` is not a seed's name, '' when it is: `[a-z][a-z0-9_-]{0,63}`. */

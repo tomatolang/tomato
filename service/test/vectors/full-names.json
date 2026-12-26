@@ -218,75 +218,75 @@
   },
   {
    "full": "json/thing",
-   "full_name_problem": "the owner json: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "json/json5",
-   "full_name_problem": "the owner json: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "json/json-5",
-   "full_name_problem": "the owner json: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "json/queue",
-   "full_name_problem": "the owner json: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "json/a",
-   "full_name_problem": "the owner json: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "json/Thing",
-   "full_name_problem": "the owner json: that name is reserved"
+   "full_name_problem": "a seed name starts with a lowercase letter"
   },
   {
    "full": "json/0x",
-   "full_name_problem": "the owner json: that name is reserved"
+   "full_name_problem": "a seed name starts with a lowercase letter"
   },
   {
    "full": "json/std_x",
-   "full_name_problem": "the owner json: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "json/th_ing",
-   "full_name_problem": "the owner json: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "queue/thing",
-   "full_name_problem": "the owner queue: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "queue/json5",
-   "full_name_problem": "the owner queue: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "queue/json-5",
-   "full_name_problem": "the owner queue: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "queue/queue",
-   "full_name_problem": "the owner queue: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "queue/a",
-   "full_name_problem": "the owner queue: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "queue/Thing",
-   "full_name_problem": "the owner queue: that name is reserved"
+   "full_name_problem": "a seed name starts with a lowercase letter"
   },
   {
    "full": "queue/0x",
-   "full_name_problem": "the owner queue: that name is reserved"
+   "full_name_problem": "a seed name starts with a lowercase letter"
   },
   {
    "full": "queue/std_x",
-   "full_name_problem": "the owner queue: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "queue/th_ing",
-   "full_name_problem": "the owner queue: that name is reserved"
+   "full_name_problem": ""
   },
   {
    "full": "local/thing",

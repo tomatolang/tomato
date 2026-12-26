@@ -156,7 +156,7 @@ async def seed_handles_run(r: Run, t: Test, w: str, here: str, th: str, env: dic
     await bads(r, t, w, here, env, c1, 'a name with a version too', 'error[E679]: the registry tomato has no local copy of its index yet', ['dave/thing@1.2.0'])
     await bads(r, t, w, here, env, c1, 'a domain is not an owner', 'error[E621]: "acme.example/json5" is not a seed name: the owner acme.example is not a registry username', ['acme.example/json5'])
     await bads(r, t, w, here, env, c1, 'a reserved handle is not one', 'error[E621]: "local/x" is not a seed name: the owner local is not a registry username (that name is reserved)', ['local/x'])
-    await bads(r, t, w, here, env, c1, "a std module's name is a reserved handle", 'error[E621]: "json/x" is not a seed name: the owner json is not a registry username (that name is reserved)', ['json/x'])
+    await bads(r, t, w, here, env, c1, 'a username may predate a std module', 'error[E679]: the registry tomato has no local copy of its index yet', ['json/x'])
     await bads(r, t, w, here, env, c1, 'a key-like owner is an ordinary username (key owners were never adopted)', 'error[E679]: the registry tomato has no local copy of its index yet', ['k-abc/x'])
     await bads(r, t, w, here, env, c1, 'a one-letter username is too short', 'error[E621]: "d/x" is not a seed name: the owner d is not a registry username (a username is 2 to 32 characters)', ['d/x'])
     await bads(r, t, w, here, env, c1, 'a capital letter is no seed name', 'error[E621]: "Dave/x" is not a seed name or a host shortcut: the owner has lowercase letters, digits, dots and hyphens only', ['Dave/x'])

@@ -3,12 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request, type IncomingHttpHeaders } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { copyVerified } from '../../../origin/backup';
 import { checkSchema, openDatabase } from '../../../origin/database';
 import { localReviewModel } from '../../../origin/review-model';
 import { startOrigin } from '../../../origin/server';
 import { fetchHttp } from '../../../src/adapters/fetch-http';
+import { handleProblem } from '../../../src/rules/names';
 import { housekeeping } from '../../../src/poll/tick';
 import { generate } from '../../../src/registry/generate';
 import { decodeHead } from '../../../src/registry/publication';
@@ -17,6 +18,13 @@ import { createSession } from '../../../src/auth/session';
 import { makeSvc } from '../../../src/auth/svc';
 import { verify } from '../../../src/verify';
 import { buildRepo, startGitHost } from '../tools/githttp';
+
+// The fixture account predates a new std module. Its releases must remain readable and yankable.
+const laterModules = vi.hoisted((): string[] => []);
+vi.mock('../../../src/rules/reserved-std', async importOriginal => {
+  const rules = await importOriginal<typeof import('../../../src/rules/reserved-std')>();
+  return { ...rules, get STD_MODULES() { return [...rules.STD_MODULES, ...laterModules]; } };
+});
 
 const root = new URL('../../../', import.meta.url);
 const site = new URL('https://seeds.test');
@@ -58,7 +66,8 @@ function csrf(html: string, path: string) {
   return token!;
 }
 
-it('reviews a reported Git release through the Node origin and publishes a signed emergency yank', async () => {
+it('reviews a reported Git release through the Node origin and publishes a signed emergency yank for a now-reserved owner', async () => {
+  expect(handleProblem('marigold')).toBe('');
   const dir = mkdtempSync(join(tmpdir(), 'seeds-review-'));
   const dbPath = join(dir, 'registry.sqlite');
   const socket = join(dir, 'origin.sock');
@@ -236,6 +245,8 @@ it('reviews a reported Git release through the Node origin and publishes a signe
     const ask = '/admin/reports/1/ask-owner';
     expect((await post(report.body, ask)).status).toBe(303);
     expect((await post(report.body, ask)).status).toBe(409);
+    laterModules.push('marigold');
+    expect(handleProblem('marigold')).toBe('that name is reserved');
     const yank = '/admin/reports/1/yank';
     expect((await post(report.body, yank, reviewerJwt, { kind: 'malware', revision: '0', reason: 'Fixture emergency' })).status).toBe(303);
     expect((await post(report.body, yank, reviewerJwt, { kind: 'malware', revision: '0' })).status).toBe(409);
