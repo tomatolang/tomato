@@ -5,6 +5,7 @@
 //   the limits per IP -> the body (size-capped) -> who is calling -> the CSRF value -> a recent sign-in if the route needs one -> the limits per account.
 // So a handler cannot forget one, and test/unit/route-table.test.ts walks the table: every state-changing route must refuse a request with no CSRF
 // value, a wrong one, or no `__Host-` cookie, and must declare a rate limit (or a reason why not), and a test fails if it does not.
+import { withReturnTo } from '../auth/return-to';
 import { claimWrite, type WriteClaim } from '../abuse/idempotency';
 import { clientIp, ipHmac, limitOrThrow } from '../abuse/rate';
 import { authenticateBearer, type Principal } from '../auth/tokens';
@@ -195,7 +196,9 @@ async function run(spec: RouteSpec, rc: RouteContext<AppContext>): Promise<Respo
       req.session = await readSession(svc, rc.request);
       if (req.session === null) {
         if (spec.kind === 'page') {
-          return new Response(null, { status: 303, headers: { location: '/signin', 'cache-control': 'no-store' } });
+          const path = rc.url.pathname + rc.url.search;
+          const location = spec.method === 'GET' && path !== '/account' ? withReturnTo('/signin', path) : '/signin';
+          return new Response(null, { status: 303, headers: { location, 'cache-control': 'no-store' } });
         }
         throw unauthorized();
       }

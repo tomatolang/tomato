@@ -28,9 +28,6 @@
 - Keep existing Seeds accounts working when their name becomes reserved
   The service uses one check, `handleProblem` in `service/src/rules/names.ts`, both for new usernames and for reading existing `owner/name` values. If std later reserves a name someone already has, `fullName` in `service/src/routes/registry-input.ts` rejects their seeds, and `seedField` in `service/src/translog/leaf.ts` throws, so reviewers cannot yank them, even for malware. Separate "may be registered" from "is a valid existing name", and test a reviewer yank for an owner whose name was reserved later. Tomato clients also refuse such owners (`compiler/src/index.tom`, near line 422), so decide what they should do.
   Source: [Reserve httpserver in Seeds](byre-app://task/tsk8AKGo2Jx23g?server=https://byre-biggie-davis.tailcecab.ts.net)
-- Return people to the page they asked for after signing in to Seeds
-  A signed-out visitor who opens an account page, such as the `/account/verification` link in the seed-limit error, is sent to plain `/signin` (`service/src/routes/guard.ts`) and lands on `/account` afterwards. Someone publishing with a token is likely to hit this. Remember the requested page through every sign-in method, and accept only paths on the site itself.
-  Source: [Seed-limit verification link](byre-app://task/tskPq65iQCLn50?server=https://byre-biggie-davis.tailcecab.ts.net)
 - Stop a program's own `_divmod` from replacing the built-in
   `divmod` still looks up its internal helper by name in the program's scope, so a program that defines `_divmod` has it called in place of the built-in. `any` and `all` had the same problem and now resolve the built-in helper directly (`helper_call(..., core=True)` in compiler.tom). Check the other internal helpers called this way too.
   Source: [Let any and all consume boolean iterators](byre-app://task/tskpdI5ewSJC1T?server=https://byre-biggie-davis.tailcecab.ts.net)

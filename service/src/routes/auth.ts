@@ -25,7 +25,8 @@ import type { RateRule, Req, RouteSpec } from './guard';
 import { emailSection } from './account-email';
 import { recoverySection } from './account-recovery';
 import { passkeySections, recoveryCodesPage } from './passkeys';
-import { html, redirect, str } from './respond';
+import { returnTo, withReturnTo } from '../auth/return-to';
+import { html, redirect, returnField, str } from './respond';
 
 const HOUR = 3_600;
 const DAY = 86_400;
@@ -90,17 +91,19 @@ const signinGet: RouteSpec = {
   method: 'GET', pattern: '/signin', kind: 'page', auth: 'none', stateChanging: false, csrf: 'none', rate: [], rateWhyNot: 'a read of a static form',
   handler: async (r) => {
     const c = r.csrf();
+    const target = returnTo(r.url.searchParams.get('returnTo'));
+    const field = returnField(target);
     const statuses = allProviderStatuses(r.svc.env, r.svc.settings);
     const buttons = PROVIDER_IDS.filter((p) => statuses[p] === 'on')
-      .map((p) => `<a class="provider-button" href="/auth/${p}/start?purpose=signin">Sign in with ${esc(providerLabel(p))}</a>`)
+      .map((p) => `<a class="provider-button" href="${esc(withReturnTo(`/auth/${p}/start?purpose=signin`, target))}">Sign in with ${esc(providerLabel(p))}</a>`)
       .join('');
     const body =
-      `<form class="signin-form" method="post" action="/auth/passkey/options">${csrfField(c.value)}<button type="submit">Sign in with a passkey</button></form>` +
+      `<form class="signin-form" method="post" action="/auth/passkey/options">${csrfField(c.value)}${field}<button type="submit">Sign in with a passkey</button></form>` +
       '<div class="divider">or</div>' +
-      `<form class="signin-form" method="post" action="/signin">${csrfField(c.value)}<label for="email">Email address</label><input id="email" name="email" type="email" required maxlength="254" autocomplete="email">` +
+      `<form class="signin-form" method="post" action="/signin">${csrfField(c.value)}${field}<label for="email">Email address</label><input id="email" name="email" type="email" required maxlength="254" autocomplete="email">` +
       `${turnstileWidget(r.nonce, r.svc.settings.get('turnstile.site_key'), 'login_link')}<button class="secondary" type="submit">Email me a sign-in link</button></form>` +
       (buttons === '' ? '' : `<div class="providers">${buttons}</div>`) +
-      '<div class="signin-alternatives"><p><a href="/signup">Create an account</a></p><p><a href="/signin/recovery">Use a recovery code</a></p></div>';
+      `<div class="signin-alternatives"><p><a href="/signup">Create an account</a></p><p><a href="${esc(withReturnTo('/signin/recovery', target))}">Use a recovery code</a></p></div>`;
     return html(r, 'Sign in', body, 200, c.cookie === null ? [] : [c.cookie]);
   },
 };
@@ -110,7 +113,7 @@ const signinPost: RouteSpec = {
   rate: [{ setting: 'rate.signin_link_per_ip_per_hour', per: 'ip', windowS: HOUR, bucket: 'link' }], bodyMax: 'body_max.verification',
   handler: async (r) => {
     await human(r, 'login_link');
-    await requestLink(r.svc, { rawEmail: str(r.body.email, 300), ipKey: r.ipKey, browserProof: readLinkBrowsers(r.request) });
+    await requestLink(r.svc, { rawEmail: str(r.body.email, 300), ipKey: r.ipKey, browserProof: readLinkBrowsers(r.request), returnTo: returnTo(r.body.returnTo) });
     r.executionContext.waitUntil(kickMail(r.svc));
     return checkYourMail(r);
   },
@@ -153,7 +156,7 @@ const linkPost: RouteSpec = {
     }
     // a new account: its recovery codes are shown now, once (10: "the link page asks for a passkey and shows ten recovery codes once")
     if (res.kind === 'created') return recoveryCodesPage(r, res.recoveryCodes, res.csrf, { title: 'Your account is ready', intro: `The account ${res.username} was created and you are signed in.`, cookies: res.cookies });
-    return redirect(res.hint === null ? '/account' : `/account?connect=${res.hint}`, res.cookies);
+    return redirect(returnTo(res.returnTo) ?? (res.hint === null ? '/account' : `/account?connect=${res.hint}`), res.cookies);
   },
 };
 
@@ -435,9 +438,9 @@ const providerSignupPost: RouteSpec = {
         return recoveryCodesPage(r, made.recoveryCodes, made.csrf, { title: 'Your account is ready', intro: `The account ${username} was created and you are signed in.`, cookies: made.cookies });
       }
       // the address already has an account (and linking by email was off or not allowed): the same mailed link, which signs in to THAT account
-      await requestLink(svc, { rawEmail: pending.verifiedEmail, username, pending: { provider: pending.provider, subject: pending.subject }, ipKey: r.ipKey });
+      await requestLink(svc, { rawEmail: pending.verifiedEmail, username, returnTo: pending.returnTo ?? null, pending: { provider: pending.provider, subject: pending.subject }, ipKey: r.ipKey });
     } else {
-      await requestLink(svc, { rawEmail: str(r.body.email, 300), username, pending: { provider: pending.provider, subject: pending.subject }, ipKey: r.ipKey });
+      await requestLink(svc, { rawEmail: str(r.body.email, 300), username, returnTo: pending.returnTo ?? null, pending: { provider: pending.provider, subject: pending.subject }, ipKey: r.ipKey });
     }
     r.executionContext.waitUntil(kickMail(svc));
     return checkYourMail(r);

@@ -1,6 +1,12 @@
 // The small answers the website routes share: a redirect, an HTML page with cookies, a form field as bounded text.
-import { page } from '../web/html';
+import { returnTo } from '../auth/return-to';
+import { esc, page } from '../web/html';
 import type { Req } from './guard';
+
+export function returnField(value: unknown): string {
+  const target = returnTo(value);
+  return target === null ? '' : `<input type="hidden" name="returnTo" value="${esc(target)}">`;
+}
 
 export function redirect(to: string, cookies: string[] = []): Response {
   const res = new Response(null, { status: 303, headers: { location: to, 'cache-control': 'no-store' } });

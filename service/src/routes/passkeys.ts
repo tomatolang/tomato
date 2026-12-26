@@ -10,7 +10,8 @@ import { apiError } from '../error-codes';
 import { csrfField, esc } from '../web/html';
 import { CREATE_SCRIPT, GET_SCRIPT, jsonBlock } from '../web/passkey-js';
 import type { RateRule, Req, RouteSpec } from './guard';
-import { html, redirect, str } from './respond';
+import { returnTo, withReturnTo } from '../auth/return-to';
+import { html, redirect, returnField, str } from './respond';
 
 const HOUR = 3_600;
 const SIGN_IN_REFUSED = 'That sign-in could not be completed. Start again from the sign-in page.';
@@ -28,7 +29,7 @@ function ceremony(r: Req, opts: { title: string; intro: string; action: string; 
     `<form id="passkey-form" method="post" action="${esc(opts.action)}">${csrfField(c.value)}<input type="hidden" name="response" value="">${opts.extraFields ?? ''}` +
     `<button type="button" id="passkey-go">${esc(opts.button)}</button></form>` +
     '<p id="passkey-message" class="err" role="alert" hidden></p><noscript><p class="err">A passkey needs JavaScript. You can sign in with an email link instead.</p></noscript>' +
-    `<p><a href="/signin">Back</a></p><script nonce="${r.nonce}">${opts.script}</script>`;
+    `<p><a href="${esc(withReturnTo('/signin', r.body.returnTo))}">Back</a></p><script nonce="${r.nonce}">${opts.script}</script>`;
   return html(r, opts.title, body, 200, c.cookie === null ? [] : [c.cookie]);
 }
 
@@ -117,6 +118,7 @@ const signInBegin: RouteSpec = {
       button: 'Use my passkey',
       options: await beginSignIn(r.svc),
       script: GET_SCRIPT,
+      extraFields: returnField(r.body.returnTo),
     }),
 };
 
@@ -128,9 +130,9 @@ const signInFinish: RouteSpec = {
     if (!res.ok) {
       // ONE answer for every reason (an unknown credential, a bad signature, a suspended account): the reason is only in the log
       r.svc.deps.log.log('warn', 'passkey.signin_refused', { reason: res.reason });
-      return html(r, 'Sign in', `<p class="err">${esc(SIGN_IN_REFUSED)}</p><p><a href="/signin">Sign in</a></p>`, 403);
+      return html(r, 'Sign in', `<p class="err">${esc(SIGN_IN_REFUSED)}</p><p><a href="${esc(withReturnTo('/signin', r.body.returnTo))}">Sign in</a></p>`, 403);
     }
-    return redirect('/account', res.cookies);
+    return redirect(returnTo(r.body.returnTo) ?? '/account', res.cookies);
   },
 };
 
@@ -141,7 +143,7 @@ const recoveryForm: RouteSpec = {
   handler: async (r) => {
     const c = r.csrf();
     const body =
-      `<form method="post" action="/signin/recovery">${csrfField(c.value)}<label for="code">Recovery code</label>` +
+      `<form method="post" action="/signin/recovery">${csrfField(c.value)}${returnField(r.url.searchParams.get('returnTo'))}<label for="code">Recovery code</label>` +
       '<input id="code" name="code" required autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="120"><button type="submit">Sign in</button></form>' +
       '<p class="note">Each code works once. After signing in, add a new passkey, or change your email address.</p>';
     return html(r, 'Use a recovery code', body, 200, c.cookie === null ? [] : [c.cookie]);
@@ -155,10 +157,10 @@ const recoverySignIn: RouteSpec = {
     const res = await signInWithRecoveryCode(r.svc, str(r.body.code, 120));
     if (!res.ok) {
       r.svc.deps.log.log('warn', 'recovery.signin_refused', { reason: res.reason });
-      return html(r, 'Sign in', `<p class="err">${esc(SIGN_IN_REFUSED)}</p><p><a href="/signin/recovery">Try another code</a></p>`, 403);
+      return html(r, 'Sign in', `<p class="err">${esc(SIGN_IN_REFUSED)}</p><p><a href="${esc(withReturnTo('/signin/recovery', r.body.returnTo))}">Try another code</a></p>`, 403);
     }
     r.executionContext.waitUntil(kickMail(r.svc));
-    return redirect('/account', res.cookies);
+    return redirect(returnTo(r.body.returnTo) ?? '/account', res.cookies);
   },
 };
 

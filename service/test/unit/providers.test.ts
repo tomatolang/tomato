@@ -75,6 +75,11 @@ describe.each(OIDC)('%s: sign-up and sign-in through the real adapter and a fake
     const again = await oidcRound(h, b, name, { ...user, firstTime: false });
     expect(again.status).toBe(303);
     expect(again.headers.get('location')).toBe('/account');
+    const fresh = new Browser(h);
+    const page = await (await fresh.get('/signin?returnTo=%2Faccount%2Fverification')).text();
+    const startPath = page.match(new RegExp('href="(/auth/' + name + '/start[^"]*)"'))![1]!.replaceAll('&amp;', '&');
+    const resumed = await oidcRound(h, fresh, name, { ...user, firstTime: false }, { startPath });
+    expect(resumed.headers.get('location')).toBe('/account/verification');
     expect((await b.get('/account')).status).toBe(200);
     expect(await one("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'signin.provider'")).not.toEqual({ n: 0 });
     await noProviderTokenAnywhere(h);

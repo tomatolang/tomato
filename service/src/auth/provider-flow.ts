@@ -23,9 +23,11 @@ import { redirectUri } from './providers';
 import { ProviderError, type IdentityProvider, type OAuthStart, type ProviderId, type ProviderIdentity } from './providers/types';
 import { readSession, sessionStatements } from './session';
 import { requireSealer, type Svc } from './svc';
+import { returnTo } from './return-to';
 import { COOKIE, clearCookie, readCookie, setCookie } from '../web/cookies';
 
 interface SealedStart {
+  returnTo?: string | null;
   p: ProviderId;
   s: string;
   n: string;
@@ -36,6 +38,7 @@ interface SealedStart {
 }
 
 export interface PendingIdentity {
+  returnTo?: string | null;
   provider: ProviderId;
   subject: string;
   /** The provider-VERIFIED, non-relay address: becomes the account's verified email when the form is submitted. */
@@ -78,7 +81,8 @@ export async function startProvider(svc: Svc, request: Request, provider: Identi
     verifier: randomCredential(r),
     redirectUri: redirectUri(svc.settings, provider.id),
   };
-  const sealed = await requireSealer(svc).seal('oauth_state', { p: provider.id, s: start.state, n: start.nonce, v: start.verifier, u: purpose, a: accountId, x: now + ttl } satisfies SealedStart, COOKIE.oauth);
+  const target = purpose === 'signin' ? returnTo(new URL(request.url).searchParams.get('returnTo')) : null;
+  const sealed = await requireSealer(svc).seal('oauth_state', { returnTo: target, p: provider.id, s: start.state, n: start.nonce, v: start.verifier, u: purpose, a: accountId, x: now + ttl } satisfies SealedStart, COOKIE.oauth);
   const location = await provider.authorizationUrl(start);
   return { ok: true, to: location, cookies: [setCookie(COOKIE.oauth, sealed, { maxAgeS: ttl, sameSite: provider.crossSiteCallback ? 'None' : 'Lax' })] };
 }
@@ -112,7 +116,7 @@ export async function handleCallback(svc: Svc, request: Request, provider: Ident
     if (e instanceof ProviderError) return fail(e.failure, e.detail, cookies);
     throw e;
   }
-  const ctx = { purpose: sealed.u, accountId: sealed.a };
+  const ctx = { purpose: sealed.u, accountId: sealed.a, returnTo: returnTo(sealed.returnTo) };
   if (provider.crossSiteCallback) {
     // Apple: the session cookie did not come with a cross-site POST. Hand the validated identity over, sealed, to a same-site GET.
     const handover = await requireSealer(svc).seal('oauth_result', { identity, ...ctx, hint: params.userEmail, x: now + svc.settings.get('signin.result_ttl_s') }, COOKIE.oauthResult);
@@ -130,7 +134,7 @@ export async function continueAfterCallback(svc: Svc, request: Request, id: Prov
   const data =
     raw === null
       ? null
-      : await requireSealer(svc).open<{ identity: ProviderIdentity; purpose: 'signin' | 'link'; accountId: number | null; hint: string | null; x: number }>('oauth_result', raw, COOKIE.oauthResult);
+      : await requireSealer(svc).open<{ identity: ProviderIdentity; purpose: 'signin' | 'link'; accountId: number | null; returnTo?: string | null; hint: string | null; x: number }>('oauth_result', raw, COOKIE.oauthResult);
   if (data === null || data.x <= svc.now() || data.identity.provider !== id) return fail('no_state', 'handover', cookies);
   // the hand-over is used ONCE: the browser deletes the cookie, and the server remembers its hash too
   const used = await svc.db
@@ -138,7 +142,7 @@ export async function continueAfterCallback(svc: Svc, request: Request, id: Prov
     .bind(await credentialHash(raw as string), svc.now() + svc.settings.get('signin.result_ttl_s'))
     .first();
   if (used === null) return fail('replayed', 'handover', cookies);
-  const r = await finishIdentity(svc, request, data.identity, { purpose: data.purpose, accountId: data.accountId }, data.hint);
+  const r = await finishIdentity(svc, request, data.identity, { purpose: data.purpose, accountId: data.accountId, returnTo: returnTo(data.returnTo) }, data.hint);
   return { ...r, cookies: [...cookies, ...r.cookies] };
 }
 
@@ -165,10 +169,11 @@ export async function finishIdentity(
   svc: Svc,
   request: Request,
   identity: ProviderIdentity,
-  ctx: { purpose: 'signin' | 'link'; accountId: number | null },
+  ctx: { purpose: 'signin' | 'link'; accountId: number | null; returnTo?: string | null },
   userHint: string | null,
 ): Promise<FlowResult> {
   const now = svc.now();
+  const target = ctx.purpose === 'signin' ? returnTo(ctx.returnTo) : null;
   const session = await readSession(svc, request);
   const linked = await svc.db
     .prepare('SELECT i.id AS id, i.account_id AS account_id, a.status AS status FROM provider_identities i JOIN accounts a ON a.id = i.account_id WHERE i.provider = ? AND i.subject = ?')
@@ -215,7 +220,7 @@ export async function finishIdentity(
         if (guardFailure(e) === 'credential') return fail('identity_in_use', 'revoked');
         throw e;
       }
-      return { ok: true, to: '/account', cookies: s.cookies };
+      return { ok: true, to: target ?? '/account', cookies: s.cookies };
     }
     case 'link':
     case 'link_by_email': {
@@ -249,7 +254,7 @@ export async function finishIdentity(
         // the one race: another callback linked the same identity first
         return fail('identity_in_use', 'race');
       }
-      return { ok: true, to: '/account', cookies };
+      return { ok: true, to: target ?? '/account', cookies };
     }
     case 'signup': {
       const sealer = requireSealer(svc);
@@ -262,7 +267,7 @@ export async function finishIdentity(
       const notRelay = (x: string | null | undefined): string | null => (x === null || x === undefined || identity.emailIsRelay || x.toLowerCase().endsWith('@privaterelay.appleid.com') ? null : x);
       const hint = notRelay(userHint) ?? (same ? prev.hintEmail : null) ?? (norm === null ? notRelay(identity.email) : null);
       const ttl = svc.settings.get('signin.pending_ttl_s');
-      const pending: PendingIdentity = { provider: identity.provider, subject: identity.subject, verifiedEmail: verified, hintEmail: hint, exp: now + ttl };
+      const pending: PendingIdentity = { returnTo: target, provider: identity.provider, subject: identity.subject, verifiedEmail: verified, hintEmail: hint, exp: now + ttl };
       const sealed = await sealer.seal('pending_identity', pending, COOKIE.pending);
       return { ok: true, to: '/auth/signup/provider', cookies: [setCookie(COOKIE.pending, sealed, { maxAgeS: ttl })] };
     }

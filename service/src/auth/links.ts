@@ -36,9 +36,11 @@ interface LinkPayload {
   p?: PendingIdentity;
   /** For a sign-in link made by a provider sign-up that found an existing account: which provider to say "connect it from your account" about. */
   hint?: ProviderId;
+  returnTo?: string;
 }
 
 export type LinkRequestInput = {
+  returnTo?: string | null;
   rawEmail: string;
   /** Present for a sign-up (an email sign-up, or a provider sign-up that needs a mailbox). */
   username?: string;
@@ -106,6 +108,7 @@ export async function requestLink(svc: Svc, input: LinkRequestInput): Promise<vo
   // explanation with no link. Either way one login_links row and one mail row are written.
   const purpose = username !== null && !active ? 'signup' : 'login';
   const payload: LinkPayload = { a: n.address, ...(input.pending === undefined ? {} : { p: input.pending }) };
+  if (purpose === 'login' && input.returnTo) payload.returnTo = input.returnTo;
   if (purpose === 'login' && input.pending !== undefined) payload.hint = input.pending.provider;
   const sealed = await sealer.seal('link_payload', payload, tokenHash);
   const dummy = purpose === 'login' && !active;
@@ -160,7 +163,7 @@ export function usernameMessage(reason: string): string {
 
 export type ConsumeResult =
   | { ok: true; kind: 'created'; username: string; accountId: number; cookies: string[]; hint: null; /** Shown once, on the page of this answer. */ recoveryCodes: string[]; /** The CSRF value of the new session, for the forms of that page. */ csrf: string }
-  | { ok: true; kind: 'signed_in'; username: string; accountId: number; cookies: string[]; hint: ProviderId | null }
+  | { ok: true; kind: 'signed_in'; username: string; accountId: number; cookies: string[]; hint: ProviderId | null; returnTo: string | null }
   | { ok: false; reason: 'invalid_link' | 'username_unavailable' | 'bad_payload' | 'account_unavailable' };
 
 async function verifiedLinkEmail(svc: Svc, payload: LinkPayload | null, expectedHash: string): Promise<NormalizedEmail | null> {
@@ -232,7 +235,7 @@ export async function consumeLink(svc: Svc, token: string, sealedPayload: string
     if (guardFailure(e) === 'credential') return { ok: false, reason: 'account_unavailable' };
     throw e;
   }
-  return { ok: true, kind: 'signed_in', username: existing.username, accountId: existing.id, cookies: [...session.cookies, browser.cookie], hint: payload.hint ?? null };
+  return { ok: true, kind: 'signed_in', username: existing.username, accountId: existing.id, cookies: [...session.cookies, browser.cookie], hint: payload.hint ?? null, returnTo: payload.returnTo ?? null };
 }
 
 /** What a link would do, for the page before the button: who it signs up or signs in. Reads, never uses the link. Null when it is not usable. */

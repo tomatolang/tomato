@@ -101,8 +101,8 @@ export type OidcName = 'google' | 'gitlab' | 'microsoft' | 'apple';
  * One whole round of a provider sign-in in a browser: start, the person's consent at the fake provider, the callback (a GET, or Apple's POST and
  * its same-site continuation). Returns the final response (a redirect to /account or to the sign-up form, or a refusal page).
  */
-export async function oidcRound(h: ProviderHarness, b: Browser, name: OidcName, user: FakeUser, opts: { purpose?: 'signin' | 'link'; mutateCallback?: (url: URL, form: Record<string, string>) => void } = {}): Promise<Response> {
-  const start = await startOf(b, `/auth/${name}/start`, opts.purpose);
+export async function oidcRound(h: ProviderHarness, b: Browser, name: OidcName, user: FakeUser, opts: { startPath?: string; purpose?: 'signin' | 'link'; mutateCallback?: (url: URL, form: Record<string, string>) => void } = {}): Promise<Response> {
+  const start = await startOf(b, opts.startPath ?? `/auth/${name}/start`, opts.purpose);
   if (start.status !== 303) return start;
   const fake = h[name];
   const { url, form } = await fake.consent(start.headers.get('location')!, user);
