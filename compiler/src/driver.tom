@@ -9,6 +9,7 @@ from diag import Diagnostic
 from manifest import entry_markers_of, read_manifest, check_tomato, build_for, describe_manifest, user_build_mode, user_seed_limits
 from regclient import registry_command, alias_command
 from regquery import tree, why, outdated, search, info
+from regonline import verify_entry
 from seeds import module_map, install, check_seed, seed_hash, add, remove, vendor, update, verify, opts_from, AddSpec, add_spec_from_word, header_seeds, lone_module_map, install_program, check_header, build_table_warnings
 from ospath import isdir
 from sys import platform
@@ -49,9 +50,11 @@ export def seed_command(command: str, arg: str, project: str, rev: str, words: l
             spec = AddSpec()
             if 'word' in words:
                 # a host shortcut (gh:USER/REPO) or a seed name: `rev` holds the four texts, as for --git
-                parts = (rev + '\t\t\t\t').split('\t')
+                parts = (rev + '\t\t\t\t\t').split('\t')
                 spec = add_spec_from_word(project, arg, parts[0], parts[1], parts[2], parts[3])
                 opts.registry = parts[4]
+                if parts[5] != '':
+                    opts.ask_wait = int(parts[5])
             elif 'git' not in words:
                 spec.kind = 'path'
                 spec.path = arg
@@ -84,6 +87,8 @@ export def seed_command(command: str, arg: str, project: str, rev: str, words: l
             return outdated(project, have)
         if command == 'verify':
             return verify(project, have)
+        if command == 'verify-entry':
+            return verify_entry([w for w in arg.split('\t') if w != ''])
         opts.registry = rev
         if 'program' in words:
             # `tomato seed install PROGRAM.tom`: `arg` is the program (outside every project), its lock is PROGRAM.tom.lock

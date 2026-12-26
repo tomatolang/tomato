@@ -1,0 +1,456 @@
+# The rules of compiler/src/translog.tom as @test functions (docs/seed-registry-architecture.md section 24.11, items 1 to 3, and the tiles of 24.3): the
+# published RFC 6962 vectors, a naive model written here straight from RFC 6962 section 2.1, and tiles built here from leaf hashes. The model and the
+# tile builder use hashlib only, nothing of the module. The vectors' file (service/test/vectors/rfc6962.json) comes in the environment variable
+# TOMATO_TEST_VECTORS (dev/tests_more.tom sets it).
+from os import getenv, read_text
+from hashlib import sha256, sha256_hex
+from json import loads
+from value import Value
+from translog import EMPTY_ROOT, LogError, is_hash, leaf_hash, node_hash, verify_inclusion, verify_consistency, tile_path, tiles_for_root, tiles_for_inclusion, tiles_for_consistency, root_from_tiles, inclusion_from_tiles, consistency_from_tiles
+from testing import assert_equal, assert_true, assert_false
+
+const TOO_BIG = 9007199254740992        # 2**53
+
+def vectors() -> Value:
+    got = getenv('TOMATO_TEST_VECTORS')
+    if got is None or got == '':
+        raise Error('TOMATO_TEST_VECTORS is not set: it is the file service/test/vectors/rfc6962.json')
+    return loads(read_text(got))
+
+def texts(v: Value) -> list[str]:
+    return [x.as_str() for x in v.as_list()]
+
+# ---- the model: MTH, PATH and PROOF of RFC 6962 section 2.1 over the leaves from `start` to `end` ----
+
+def model_leaf(n: int) -> bytes:
+    return sha256(b'\x00' + str(n).encode()).digest()
+
+class Model:
+    leaves: list[bytes] = []            # the leaf hashes
+    known: dict[str, bytes] = {}        # MTH by range
+
+    @init
+    def make(self, leaves: list[bytes]):
+        self.leaves = leaves
+        self.known = {}
+
+    # the largest power of two smaller than n
+    def k(self, n: int) -> int:
+        power = 1
+        while power * 2 < n:
+            power *= 2
+        return power
+
+    def mth(self, start: int, end: int) -> bytes:
+        if start == end:
+            return sha256(b'').digest()
+        if end - start == 1:
+            return self.leaves[start]
+        key = f'{start}:{end}'
+        if key in self.known:
+            return self.known[key]
+        middle = start + self.k(end - start)
+        made = sha256(b'\x01' + self.mth(start, middle) + self.mth(middle, end)).digest()
+        self.known[key] = made
+        return made
+
+    def root(self, size: int) -> str:
+        return self.mth(0, size).hex()
+
+    def path(self, m: int, start: int, end: int) -> list[str]:
+        if end - start == 1:
+            return []
+        k = self.k(end - start)
+        if m < k:
+            return self.path(m, start, start + k) + [self.mth(start + k, end).hex()]
+        return self.path(m - k, start + k, end) + [self.mth(start, start + k).hex()]
+
+    def subproof(self, m: int, start: int, end: int, whole: bool) -> list[str]:
+        if m == end - start:
+            if whole:
+                return []
+            return [self.mth(start, end).hex()]
+        k = self.k(end - start)
+        if m <= k:
+            return self.subproof(m, start, start + k, whole) + [self.mth(start + k, end).hex()]
+        return self.subproof(m - k, start + k, end, False) + [self.mth(start, start + k).hex()]
+
+    def proof(self, old: int, new: int) -> list[str]:
+        if old == 0:
+            return []
+        return self.subproof(old, 0, new, True)
+
+def model(size: int) -> Model:
+    return Model([model_leaf(n) for n in range(size)])
+
+# ---- tiles, built from the model: hash i of level L is the MTH of the leaves from i * 256**L, and only a full run of leaves has one ----
+
+def build_tiles(m: Model, size: int) -> dict[str, bytes]:
+    tiles: dict[str, bytes] = {}
+    level = 0
+    unit = 1
+    while size // unit > 0:
+        row = [m.mth(i * unit, (i + 1) * unit) for i in range(size // unit)]
+        for start in range(0, len(row), 256):
+            part = row[start:start + 256]
+            name = str(1000 + start // 256)[1:]             # three digits: the logs here have fewer than 1,000 tiles
+            suffix = '' if len(part) == 256 else f'.p/{len(part)}'
+            tiles[f'log/tile/{level}/{name}{suffix}'] = b''.join(part)
+        level += 1
+        unit *= 256
+    return tiles
+
+def only(tiles: dict[str, bytes], paths: list[str]) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    for p in paths:
+        if p not in tiles:
+            raise Error(f'a tile is asked for that the log does not have: {p}')
+        out[p] = tiles[p]
+    assert_equal(len(out), len(paths), 'a tile is asked for twice')
+    return out
+
+def without(tiles: dict[str, bytes], path: str) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    for p, data in tiles.items():
+        if p != path:
+            out[p] = data
+    return out
+
+# the message of the LogError that a computation over tiles raises, '' when it raises none. `kind` is root, inclusion or consistency
+def log_error(kind: str, tiles: dict[str, bytes], size: int, other: int) -> str:
+    try:
+        if kind == 'root':
+            root_from_tiles(tiles, size)
+        elif kind == 'inclusion':
+            inclusion_from_tiles(tiles, size, other)
+        else:
+            consistency_from_tiles(tiles, other, size)
+    catch LogError as e:
+        return e.message
+    return ''
+
+def range_error(kind: str, size: int, other: int) -> str:
+    try:
+        if kind == 'root':
+            tiles_for_root(size)
+        elif kind == 'inclusion':
+            tiles_for_inclusion(size, other)
+        else:
+            tiles_for_consistency(other, size)
+    catch LogError as e:
+        return e.message
+    return ''
+
+# is there a LogError for these arguments
+def node_error(left: str, right: str) -> bool:
+    try:
+        node_hash(left, right)
+    catch LogError as e:
+        return True
+    return False
+
+def path_error(level: int, number: int, width: int) -> bool:
+    try:
+        tile_path(level, number, width)
+    catch LogError as e:
+        return True
+    return False
+
+# each tile of `needed` is really read: without it, and with a byte less, the computation stops and names it
+def assert_all_needed(kind: str, needed: dict[str, bytes], size: int, other: int):
+    for p, data in needed.items():
+        fewer = without(needed, p)
+        assert_true(p in log_error(kind, fewer, size, other), f'{kind} {size} {other}: {p} is not needed')
+        fewer[p] = data[:-1]
+        assert_true(p in log_error(kind, fewer, size, other), f'{kind} {size} {other}: a short {p} is accepted')
+
+def check_root(m: Model, tiles: dict[str, bytes], size: int):
+    needed = only(tiles, tiles_for_root(size))
+    assert_equal(root_from_tiles(needed, size), m.root(size), f'root {size}')
+    assert_all_needed('root', needed, size, 0)
+
+def check_inclusion(m: Model, tiles: dict[str, bytes], size: int, index: int):
+    needed = only(tiles, tiles_for_inclusion(size, index))
+    path = inclusion_from_tiles(needed, size, index)
+    assert_equal(path, m.path(index, 0, size), f'inclusion {size} {index}')
+    assert_true(verify_inclusion(m.leaves[index].hex(), size, index, m.root(size), path), f'inclusion {size} {index}')
+    assert_all_needed('inclusion', needed, size, index)
+
+def check_consistency(m: Model, tiles: dict[str, bytes], old: int, size: int):
+    needed = only(tiles, tiles_for_consistency(old, size))
+    path = consistency_from_tiles(needed, old, size)
+    assert_equal(path, m.proof(old, size), f'consistency {old} {size}')
+    assert_true(verify_consistency(old, size, m.root(old), m.root(size), path), f'consistency {old} {size}')
+    assert_all_needed('consistency', needed, size, old)
+
+# ---- 1. known answers ----
+
+@test.the_two_values_of_the_construction
+def the_two_values_of_the_construction():
+    assert_equal(EMPTY_ROOT, sha256_hex(b''))
+    assert_equal(leaf_hash(b''), '6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d')
+    none: dict[str, bytes] = {}
+    assert_equal(root_from_tiles(none, 0), EMPTY_ROOT)
+    assert_equal(tiles_for_root(0), [])
+
+@test.published_vectors
+def published_vectors():
+    v = vectors()
+    leaves = [bytes.fromhex(text) for text in texts(v['leaves'])]
+    roots = texts(v['roots'])
+    assert_equal(len(roots), 9)
+    hashes = [bytes.fromhex(leaf_hash(leaf)) for leaf in leaves]
+    m = Model(hashes)
+    for size, root in enumerate(roots):
+        assert_equal(m.root(size), root)
+        assert_equal(root_from_tiles(build_tiles(m, size), size), root)
+    inclusion = v['inclusion'].as_list()
+    assert_true(len(inclusion) > 0)
+    for c in inclusion:
+        size = c['size'].as_int()
+        index = c['index'].as_int()
+        path = texts(c['path'])
+        assert_equal(m.path(index, 0, size), path)
+        assert_equal(inclusion_from_tiles(build_tiles(m, size), size, index), path)
+        assert_true(verify_inclusion(leaf_hash(leaves[index]), size, index, roots[size], path))
+    consistency = v['consistency'].as_list()
+    assert_true(len(consistency) > 0)
+    for c in consistency:
+        old = c['old'].as_int()
+        size = c['new'].as_int()
+        path = texts(c['path'])
+        assert_equal(m.proof(old, size), path)
+        assert_equal(consistency_from_tiles(build_tiles(m, size), old, size), path)
+        assert_true(verify_consistency(old, size, roots[old], roots[size], path))
+
+# ---- 2. the model, for every size from 0 to 130 (the proofs from tiles for the small ones: a hash is slow, and part 4 has the larger) ----
+
+@test.every_proof_through_size_130
+def every_proof_through_size_130():
+    m = model(130)
+    roots = [m.root(size) for size in range(131)]
+    for size in range(131):
+        tiles = build_tiles(m, size)
+        assert_equal(root_from_tiles(tiles, size), roots[size])
+        for index in range(size):
+            path = m.path(index, 0, size)
+            if size <= 20:
+                assert_equal(inclusion_from_tiles(tiles, size, index), path)
+            assert_true(verify_inclusion(leaf_hash(str(index).encode()), size, index, roots[size], path), f'inclusion {size} {index}')
+        for old in range(size + 1):
+            path = m.proof(old, size)
+            if size <= 20:
+                assert_equal(consistency_from_tiles(tiles, old, size), path)
+            assert_true(verify_consistency(old, size, roots[old], roots[size], path), f'consistency {old} {size}')
+
+def flipped(text: str) -> str:
+    return ('1' if text[0] == '0' else '0') + text[1:]
+
+# every index of a small log, and the ones around the splits of a larger one
+def some_of(size: int) -> list[int]:
+    return [i for i in range(size) if size < 10 or i in [0, 1, 15, 16, 20, 63, 64, 95, 96, 99, 127, 128, 129]]
+
+# the ways to spoil a proof: each hash changed, each left out, and one added at each place
+def spoiled(path: list[str]) -> list[list[str]]:
+    out: list[list[str]] = []
+    for i in range(len(path)):
+        out.append(path[:i] + [flipped(path[i])] + path[i + 1:])
+        out.append(path[:i] + path[i + 1:])
+    for i in range(len(path) + 1):
+        out.append(path[:i] + [leaf_hash(b'extra')] + path[i:])
+    return out
+
+@test.spoiled_inclusion_proofs_fail
+def spoiled_inclusion_proofs_fail():
+    m = model(130)
+    for size in [1, 2, 3, 7, 8, 9, 21, 130]:
+        root = m.root(size)
+        for index in some_of(size):
+            leaf = m.leaves[index].hex()
+            path = m.path(index, 0, size)
+            for bad in spoiled(path):
+                assert_false(verify_inclusion(leaf, size, index, root, bad), f'{size} {index}')
+            assert_false(verify_inclusion(flipped(leaf), size, index, root, path))
+            assert_false(verify_inclusion(leaf, size, index, flipped(root), path))
+            for other in range(size):
+                if other != index:
+                    assert_false(verify_inclusion(leaf, size, other, root, path), f'{size} {index} as {other}')
+
+# A path alone does not fix the size: with the root of size 7, the path of leaf 0 has the shape it has at size 8 too. What must fail is a proof
+# against the root of another size, which is how a client holds it (size and root come together from one signed head).
+@test.a_proof_for_another_size_fails
+def a_proof_for_another_size_fails():
+    m = model(130)
+    for size in [1, 2, 3, 7, 8, 9, 21, 100]:
+        for other in range(131):
+            if other == size:
+                continue
+            for index in some_of(size):
+                assert_false(verify_inclusion(m.leaves[index].hex(), other, index, m.root(other), m.path(index, 0, size)), f'{size} as {other}, {index}')
+    # a size whose tree has another shape above the leaf fails with the right root too
+    path = m.path(3, 0, 7)
+    for size in [0, 1, 2, 3, 4, 9, 16, 100]:
+        assert_false(verify_inclusion(m.leaves[3].hex(), size, 3, m.root(7), path), f'7 as {size}')
+
+@test.spoiled_consistency_proofs_fail
+def spoiled_consistency_proofs_fail():
+    m = model(34)
+    for size in [1, 2, 3, 7, 8, 9, 21, 32, 33]:
+        root = m.root(size)
+        for old in range(size + 1):
+            before = m.root(old)
+            path = m.proof(old, size)
+            for bad in spoiled(path):
+                assert_false(verify_consistency(old, size, before, root, bad), f'{old} {size}')
+            assert_false(verify_consistency(old, size, flipped(before), root, path), f'{old} {size}')
+            if old > 0:
+                assert_false(verify_consistency(old, size, before, flipped(root), path), f'{old} {size}')
+            # another old or new size with its own root
+            for other in range(1, 35):
+                if old > 0 and other != old and other <= size:
+                    assert_false(verify_consistency(other, size, m.root(other), root, path), f'{old} as {other}, {size}')
+                if old > 0 and other != size:
+                    assert_false(verify_consistency(old, other, before, m.root(other), path), f'{old}, {size} as {other}')
+
+# a log whose past was changed has no proof from the old head
+@test.a_rewritten_history_fails
+def a_rewritten_history_fails():
+    m = model(120)
+    leaves = m.leaves[:]
+    leaves[60] = model_leaf(999)
+    changed = Model(leaves)
+    for size in range(100, 121):
+        assert_false(verify_consistency(100, size, m.root(100), changed.root(size), changed.proof(100, size)), str(size))
+
+@test.malformed_input_is_false
+def malformed_input_is_false():
+    m = model(8)
+    leaf = m.leaves[3].hex()
+    root = m.root(7)
+    path = m.path(3, 0, 7)
+    assert_true(verify_inclusion(leaf, 7, 3, root, path))
+    before = m.root(3)
+    proof = m.proof(3, 7)
+    assert_true(verify_consistency(3, 7, before, root, proof))
+    for bad in ['', 'zz', leaf[:63], leaf + '0', leaf.upper(), 'g' + leaf[1:], ' ' + leaf[1:], 'é' * 64]:
+        assert_false(is_hash(bad), bad)
+        assert_false(verify_inclusion(bad, 7, 3, root, path), bad)
+        assert_false(verify_inclusion(leaf, 7, 3, bad, path), bad)
+        assert_false(verify_consistency(3, 7, bad, root, proof), bad)
+        assert_false(verify_consistency(3, 7, before, bad, proof), bad)
+        assert_false(verify_consistency(0, 7, EMPTY_ROOT, bad, []), bad)
+        for i in range(len(path)):
+            assert_false(verify_inclusion(leaf, 7, 3, root, path[:i] + [bad] + path[i + 1:]), bad)
+        for i in range(len(proof)):
+            assert_false(verify_consistency(3, 7, before, root, proof[:i] + [bad] + proof[i + 1:]), bad)
+        assert_true(node_error(bad, leaf) and node_error(leaf, bad), bad)
+    assert_false(verify_inclusion(leaf, 7, 7, root, path))
+    assert_false(verify_inclusion(leaf, 7, -1, root, path))
+    assert_false(verify_inclusion(leaf, -7, 3, root, path))
+    assert_false(verify_inclusion(leaf, 0, 0, EMPTY_ROOT, []))
+    assert_false(verify_inclusion(leaf, TOO_BIG, 3, root, path))
+    assert_false(verify_inclusion(leaf, TOO_BIG * TOO_BIG, 3, root, path))
+    assert_false(verify_consistency(7, 3, root, before, proof))
+    assert_false(verify_consistency(-1, 7, before, root, proof))
+    assert_false(verify_consistency(3, TOO_BIG, before, root, proof))
+    assert_false(verify_consistency(3, 7, before, root, []))
+    assert_false(verify_consistency(4, 7, m.root(4), root, []))
+
+@test.empty_and_equal_sizes
+def empty_and_equal_sizes():
+    m = model(8)
+    assert_true(verify_consistency(0, 0, EMPTY_ROOT, EMPTY_ROOT, []))
+    assert_true(verify_consistency(0, 8, EMPTY_ROOT, m.root(8), []))
+    assert_false(verify_consistency(0, 8, m.root(1), m.root(8), []))
+    assert_false(verify_consistency(0, 0, m.root(1), m.root(1), []))
+    assert_false(verify_consistency(0, 8, EMPTY_ROOT, m.root(8), [m.root(8)]))
+    assert_true(verify_consistency(8, 8, m.root(8), m.root(8), []))
+    assert_false(verify_consistency(8, 8, m.root(8), m.root(7), []))
+    assert_false(verify_consistency(8, 8, m.root(8), m.root(8), [m.root(8)]))
+    assert_equal(tiles_for_consistency(0, 8), [])
+    assert_equal(tiles_for_consistency(8, 8), [])
+    assert_equal(tiles_for_inclusion(1, 0), [])
+
+# ---- 3. domain separation ----
+
+@test.a_leaf_is_not_an_inner_node
+def a_leaf_is_not_an_inner_node():
+    a = model_leaf(1)
+    b = model_leaf(2)
+    inner = node_hash(a.hex(), b.hex())
+    assert_equal(inner, sha256_hex(b'\x01' + a + b))
+    assert_true(leaf_hash(b'\x01' + a + b) != inner)
+    assert_true(leaf_hash(a + b) != inner)
+
+# ---- 4. tiles ----
+
+@test.tile_paths
+def tile_paths():
+    assert_equal(tile_path(0, 0, 256), 'log/tile/0/000')
+    assert_equal(tile_path(1, 0, 5), 'log/tile/1/000.p/5')
+    assert_equal(tile_path(0, 67, 256), 'log/tile/0/067')
+    assert_equal(tile_path(0, 999, 1), 'log/tile/0/999.p/1')
+    assert_equal(tile_path(0, 1000, 256), 'log/tile/0/x001/000')
+    assert_equal(tile_path(0, 1234, 256), 'log/tile/0/x001/234')
+    assert_equal(tile_path(2, 1234067, 256), 'log/tile/2/x001/x234/067')
+    assert_equal(tile_path(0, 1234067, 255), 'log/tile/0/x001/x234/067.p/255')
+    assert_true(path_error(-1, 0, 256))
+    assert_true(path_error(0, -1, 256))
+    assert_true(path_error(0, 0, 0))
+    assert_true(path_error(0, 0, 257))
+
+@test.which_tiles_are_named
+def which_tiles_are_named():
+    assert_equal(tiles_for_root(1), ['log/tile/0/000.p/1'])
+    assert_equal(tiles_for_root(255), ['log/tile/0/000.p/255'])
+    assert_equal(tiles_for_root(256), ['log/tile/1/000.p/1'])
+    assert_equal(tiles_for_root(300), ['log/tile/1/000.p/1', 'log/tile/0/001.p/44'])
+    # the largest size: every hash of the path is one tile at most, and the numbers stay exact
+    top = TOO_BIG - 1
+    assert_true(len(tiles_for_root(top)) <= 7)
+    assert_true(len(tiles_for_inclusion(top, top - 1)) <= 53)
+    assert_true(len(tiles_for_consistency(top // 3, top)) <= 53)
+    assert_true('log/tile/0/x035/x184/x372/x088/831.p/255' in tiles_for_root(top))
+
+@test.proofs_from_tiles
+def proofs_from_tiles():
+    m = model(1000)
+    for size in [1, 2, 3, 100, 255, 256, 257, 300, 511, 512, 513, 768, 1000]:
+        tiles = build_tiles(m, size)
+        check_root(m, tiles, size)
+        for at in [0, 1, 2, 44, 99, 127, 128, 254, 255, 256, 257, 299, 300, 510, 511, 512, 513, 767, 768, 998, 999, 1000]:
+            if at < size:
+                check_inclusion(m, tiles, size, at)
+            if at <= size:
+                check_consistency(m, tiles, at, size)
+
+# 65,536 leaves fill a tile of level 1, so level 2 begins
+@test.proofs_from_tiles_of_level_2
+def proofs_from_tiles_of_level_2():
+    # any 32 bytes do for a leaf hash here: the number of the leaf, which costs no hashing
+    m = Model([(str(10 ** 31 + n)).encode() for n in range(65836)])
+    for size in [65536, 65836]:
+        tiles = build_tiles(m, size)
+        assert_true('log/tile/2/000.p/1' in tiles)
+        assert_true('log/tile/2/000.p/1' in tiles_for_root(size))
+        check_root(m, tiles, size)
+        for at in [0, 255, 256, 40000, 65535, 65536, 65792, 65835]:
+            if at < size:
+                check_inclusion(m, tiles, size, at)
+            if at <= size:
+                check_consistency(m, tiles, at, size)
+
+@test.bad_ranges_are_errors
+def bad_ranges_are_errors():
+    none: dict[str, bytes] = {}
+    assert_true('3' in range_error('inclusion', 3, 3))
+    assert_true('no entry -1' in range_error('inclusion', 3, -1))
+    assert_true(range_error('inclusion', 0, 0) != '')
+    assert_true('no earlier size 4' in range_error('consistency', 3, 4))
+    assert_true(range_error('consistency', 3, -1) != '')
+    for size in [-1, TOO_BIG, TOO_BIG * TOO_BIG]:
+        for kind in ['root', 'inclusion', 'consistency']:
+            assert_true(str(size) in range_error(kind, size, 0), f'{kind} {size}')
+            assert_true(str(size) in log_error(kind, none, size, 0), f'{kind} {size}')
+    assert_true(log_error('inclusion', none, 3, 3) != '')
+    assert_true(log_error('consistency', none, 3, 4) != '')

@@ -161,7 +161,7 @@ async def seed_handles_run(r: Run, t: Test, w: str, here: str, th: str, env: dic
     await bads(r, t, w, here, env, c1, 'a one-letter username is too short', 'error[E621]: "d/x" is not a seed name: the owner d is not a registry username (a username is 2 to 32 characters)', ['d/x'])
     await bads(r, t, w, here, env, c1, 'a capital letter is no seed name', 'error[E621]: "Dave/x" is not a seed name or a host shortcut: the owner has lowercase letters, digits, dots and hyphens only', ['Dave/x'])
     await bads(r, t, w, here, env, c1, 'a bad version after @', 'error[E621]: "dave/thing@1.2" has a version that is not one: it needs three numbers, MAJOR.MINOR.PATCH, such as 1.2.0', ['dave/thing@1.2'])
-    usage_add = 'usage: tomato seed add NAME[@VERSION] [--registry NAME] [--allow-yanked] | gh:USER/REPO | --path DIR | --unlisted --git URL (--rev COMMIT | --tag TAG | --branch BRANCH) [--subdir DIR] [--test] [--yes] [--offline]'
+    usage_add = 'usage: tomato seed add NAME[@VERSION] [--registry NAME] [--allow-yanked] [--wait SECONDS] | gh:USER/REPO | --path DIR | --unlisted --git URL (--rev COMMIT | --tag TAG | --branch BRANCH) [--subdir DIR] [--test] [--yes] [--offline]'
     two = await tom(r, t, ['seed', 'add', 'gh:dave/gs', 'gh:a/b'], env, '', app)
     t.check('seed handles: two words are one too many', "error: tomato seed add takes one seed at a time: 'gh:dave/gs' and 'gh:a/b' (" + usage_add + ')', two.text)
     both = await tom(r, t, ['seed', 'add', 'gh:dave/gs', '--git', w + '/gs.git', '--rev', c1], env, '', app)

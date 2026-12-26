@@ -14,6 +14,14 @@ none (`docs/releasing.md`, Compatibility). When the Unicode version behind the t
 
 ## Unreleased
 
+### Seed registry
+
+- `tomato seed add NAME@VERSION` can ask the registry to list a version missing from the local index.
+  `tomato seed info --online` shows current registry metadata, and `add`, `info` and `outdated` warn about unreachable repositories.
+- `tomato seed registry update` retries a signature mismatch over HTTPS once, reuses unchanged index pieces,
+  and verifies that the transparency log continues the one it previously saw. Use `tomato seed verify OWNER/NAME@VERSION`
+  to check a version's inclusion. A successful check saves the proof for later offline use.
+
 ### Language
 
 - `any` and `all` accept an `Iterator[bool]` as well as a `list[bool]`, so `any(x < 0 for x in xs)` works without

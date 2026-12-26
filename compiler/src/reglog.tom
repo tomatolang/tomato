@@ -1,0 +1,181 @@
+# What this computer remembers of a registry's transparency log (docs/registry.md, "The transparency log"; docs/seed-registry-architecture.md section 24.7), beside
+# the local copy of the index in seeds/index/NAME:
+#
+#   log-head            the last log head `tomato seed registry update` accepted: the log's origin, its size, its root and the serial of the head that named them
+#   log-roots           previous accepted (size, root) pairs, one a line: a proof against any of them is a proof about this log
+#   log-proofs/N.toml   the inclusion proof `tomato seed verify OWNER/NAME@VERSION` fetched for entry N, so that the next check needs no network
+#
+# and the text of a log entry (the leaf) rebuilt from the index's own version entry, so that nothing the registry hands over as "the leaf" is believed. Nothing
+# here fetches anything or decides anything: regclient.tom checks a new head against the stored one, regonline.tom checks an entry. The Merkle tree itself is
+# translog.tom.
+from toml import loads
+from value import Value
+from config import ConfigError, is_table, is_array
+from index import VersionRec
+from translog import is_hash, size_ok
+from os import read_text, write_text, makedirs, remove, listdir, rename
+from ospath import isfile, isdir
+
+def fail(code: int, text: str):
+    raise ConfigError(code, text)
+
+export class LogHead:
+    origin: str = ''
+    size: int = -1             # -1: this computer has seen no log head of the registry
+    root: str = ''
+    serial: int = 0
+
+def head_path(place: str) -> str:
+    return place + '/log-head'
+
+def roots_path(place: str) -> str:
+    return place + '/log-roots'
+
+export def proof_path(place: str, index: int) -> str:
+    return place + '/log-proofs/' + str(index) + '.toml'
+
+# a whole number written in digits only (no sign, no spaces), or -1
+def digits(text: str) -> int:
+    if text == '' or not text.isdigit():
+        return -1
+    return int(text)
+
+# The log head this computer last accepted for the registry whose index is kept in `place`; `size` is -1 when it has seen none. A file that is there and
+# cannot be read is an error, never "none": what was seen is what stops a registry from showing a different history later
+export def read_log_head(place: str) -> LogHead:
+    out = LogHead()
+    path = head_path(place)
+    if not isfile(path):
+        return out
+    lines = read_text(path).split('\n')
+    fields: dict[str, str] = {}
+    for line in lines:
+        at = line.find(' ')
+        if at > 0:
+            fields[line[:at]] = line[at + 1:]
+    size = digits(fields['size']) if 'size' in fields else -1
+    serial = digits(fields['serial']) if 'serial' in fields else -1
+    if 'origin' not in fields or fields['origin'] == '' or not size_ok(size) or serial < 0 or 'root' not in fields or not is_hash(fields['root']):
+        fail(687, f'{path}, where this computer keeps the last log head it accepted, cannot be read: the log of the registry cannot be checked against it\n  = help: to start over, remove the registry\'s folder {place} and run tomato seed registry update (that forgets what this computer saw of the log)')
+    out.origin = fields['origin']
+    out.size = size
+    out.root = fields['root']
+    out.serial = serial
+    return out
+
+# the lines of log-roots: `SIZE ROOT`
+def root_lines(place: str) -> list[str]:
+    path = roots_path(place)
+    if not isfile(path):
+        return []
+    return [line for line in read_text(path).split('\n') if line != '']
+
+# the root this computer accepted for the log at `size`, '' when it accepted none of that size
+export def accepted_root(place: str, size: int) -> str:
+    want = str(size) + ' '
+    for line in root_lines(place):
+        if line.startswith(want) and is_hash(line[len(want):]):
+            return line[len(want):]
+    return ''
+
+# The scratch directory is in the same store, so readers see the whole old or new file.
+export def save_text(path: str, scratch: str, text: str):
+    temp = scratch + '/state'
+    write_text(temp, text)
+    rename(temp, path)
+
+export def write_log_head(place: str, scratch: str, origin: str, size: int, root: str, serial: int):
+    previous = read_log_head(place)
+    if previous.size >= 0 and previous.size < size and accepted_root(place, previous.size) == '':
+        lines = root_lines(place)
+        lines.append(f'{previous.size} {previous.root}')
+        save_text(roots_path(place), scratch, '\n'.join(lines) + '\n')
+    save_text(head_path(place), scratch, f'origin {origin}\nsize {size}\nroot {root}\nserial {serial}\n')
+
+# forgets what this computer saw of the registry's log (`tomato seed registry update NAME --forget-log`: the registry announced a new log)
+export def forget_log_state(place: str):
+    for path in [head_path(place), roots_path(place)]:
+        if isfile(path):
+            remove(path)
+    if isdir(place + '/log-proofs'):
+        for f in listdir(place + '/log-proofs'):
+            remove(place + '/log-proofs/' + f)
+
+# ---------------------------------------------------------------------------------------------------------------------
+# proofs, in the form the registry serves them: a small TOML with format = 1, kind, the two numbers and path = ["64 hex", ...]
+
+export class Proof:
+    ok: bool = False           # False: the text is not a proof this Tomato reads (another format, another kind, a field that is not what it should be)
+    first: int = 0             # inclusion: the size of the tree; consistency: the old size
+    second: int = 0            # inclusion: the entry's place; consistency: the new size
+    path: list[str] = []
+
+export def parse_proof(text: str, kind: str) -> Proof:
+    out = Proof()
+    doc = Value()
+    try:
+        doc = loads(text)
+    catch RuntimeError as e:
+        return out
+    names = ['size', 'index'] if kind == 'inclusion' else ['old', 'new']
+    if not is_table(doc) or not doc.has('format') or doc['format'].kind() != 'int' or doc['format'].as_int() != 1:
+        return out
+    if not doc.has('kind') or doc['kind'].kind() != 'str' or doc['kind'].as_str() != kind:
+        return out
+    for n in names:
+        if not doc.has(n) or doc[n].kind() != 'int' or doc[n].as_int() < 0:
+            return out
+    if not doc.has('path') or not is_array(doc['path']):
+        return out
+    items = doc['path'].as_list()
+    if len(items) > 64:
+        return out
+    for x in items:
+        if x.kind() != 'str' or not is_hash(x.as_str()):
+            return out
+        out.path.append(x.as_str())
+    out.first = doc[names[0]].as_int()
+    out.second = doc[names[1]].as_int()
+    out.ok = True
+    return out
+
+export def proof_text(kind: str, first: int, second: int, path: list[str]) -> str:
+    names = ['size', 'index'] if kind == 'inclusion' else ['old', 'new']
+    quoted = ', '.join(['"' + h + '"' for h in path])
+    return f'format = 1\nkind = "{kind}"\n{names[0]} = {first}\n{names[1]} = {second}\npath = [{quoted}]\n'
+
+# the inclusion proof stored for entry `index`, or one with ok False when none is stored (or the stored one cannot be read)
+export def stored_proof(place: str, index: int) -> Proof:
+    path = proof_path(place, index)
+    if not isfile(path):
+        return Proof()
+    return parse_proof(read_text(path), 'inclusion')
+
+export def store_proof(place: str, scratch: str, index: int, size: int, path: list[str]):
+    makedirs(place + '/log-proofs', True)
+    save_text(proof_path(place, index), scratch, proof_text('inclusion', size, index, path))
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the leaf
+
+def one_word(text: str) -> bool:
+    if text == '':
+        return False
+    for c in text:
+        if ord(c) < 33 or ord(c) == 127:
+            return False
+    return True
+
+# The log entry of a version, as the registry wrote it when it recorded the version (architecture 24.2): one line, `v1 version SEED VERSION COMMIT TREE HASH LISTED`,
+# with `-` for a version the registry computed no seed hash for. It is built from the index's entry alone; '' when the entry lacks a field the leaf holds
+# (an index entry with no `tree` or no `listed` cannot be a logged one)
+export def version_leaf(full: str, v: VersionRec) -> str:
+    digest = v.hash if v.hash != '' else '-'
+    for part in [full, v.version, v.commit, v.tree, digest, v.listed]:
+        if not one_word(part):
+            return ''
+    return f'v1 version {full} {v.version} {v.commit} {v.tree} {digest} {v.listed}\n'
+
+# the first hexadecimal digits of a root, for a message
+export def short_root(root: str) -> str:
+    return root[:12] + '...' if len(root) > 12 else root

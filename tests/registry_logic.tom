@@ -111,7 +111,14 @@ def the_head_of_an_index():
     assert_true(h.pieces[0].size > 0)
     assert_equal(parse_head(read_text(fixture() + '/index2/head.toml'), 'head2.toml').serial, 8)
     first = 'format = 1\nserial = 3\n\n[[piece]]\npath = "pieces/' + h.pieces[0].sha256 + '.tar"\nsha256 = "' + h.pieces[0].sha256 + '"\n'
-    assert_equal(parse_head(first, 'h').serial, 3)
+    without_log = parse_head(first, 'h')
+    assert_equal(without_log.serial, 3)
+    assert_equal(without_log.log_size, -1)
+    log = '\n[log]\norigin = "fixture.example/log"\nsize = 20\nroot = "' + h.pieces[0].sha256 + '"\n'
+    with_log = parse_head(first + log, 'h')
+    assert_equal(with_log.log_origin, 'fixture.example/log')
+    assert_equal(with_log.log_size, 20)
+    assert_equal(with_log.log_root, h.pieces[0].sha256)
     bad_texts = [
         'format = 2\nserial = 1\n\n[[piece]]\npath = "x"\nsha256 = "x"\n',
         'serial = 1\n',
@@ -122,8 +129,11 @@ def the_head_of_an_index():
         'format = 1\nserial = 1\n\n[[piece]]\npath = "pieces/' + h.pieces[0].sha256 + '.tar"\nsha256 = "ABC"\n',
         'format = 1\nserial = 1\n\n[[piece]]\npath = "pieces/other.tar"\nsha256 = "' + h.pieces[0].sha256 + '"\n',
         'not toml = = =\n',
+        first + '\n[log]\norigin = "fixture.example/log"\nsize = 20\n',
+        first + log.replace('size = 20', 'size = -1'),
+        first + log.replace('fixture.example/log', 'fixture.example\\nlog'),
     ]
-    bad_codes = [680, 680, 687, 687, 687, 687, 687, 687, 687]
+    bad_codes = [680, 680, 687, 687, 687, 687, 687, 687, 687, 687, 687, 687]
     for i in range(len(bad_texts)):
         try:
             parse_head(bad_texts[i], 'h')

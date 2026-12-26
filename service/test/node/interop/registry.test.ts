@@ -1,15 +1,17 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, createPublicKey, verify } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import type { AppContext } from '../../../src/app';
 import { hex, utf8 } from '../../../src/crypto/bytes';
 import { decodeBase64, LOG_ORIGIN } from '../../../src/log/checkpoint';
 import { decodeHash, emptyRoot } from '../../../src/log/merkle';
 import { writeTiles } from '../../../src/log/tiles';
 import { generate } from '../../../src/registry/generate';
 import { encodeHead, readPublication, type Snapshot } from '../../../src/registry/publication';
+import { serveIndex } from '../../../src/registry/serve';
 import { registrySigner } from '../../../src/registry/sign';
 import { tar } from '../../../src/registry/tree';
 import { appendLog, buildLeaf } from '../../../src/translog';
@@ -45,7 +47,7 @@ function exportBucket(root: string, bucket: TestIndexBucket): void {
 }
 
 describe('generated registry interop', () => {
-  it('round trips through OpenSSH and Tomato, restores identical bytes, and mirrors serials without refetching stable shards', async () => {
+  it('checks signed indexes and log proofs in Tomato and the mirror, reuses shards, and restores identical bytes', async () => {
     const scratch = mkdtempSync(join(tmpdir(), 'tomato-stage4-interop-'));
     try {
       const registry = join(scratch, 'registry');
@@ -96,10 +98,23 @@ describe('generated registry interop', () => {
         db.prepare('UPDATE index_state SET dirty = 1'),
       ]);
       const event = { kind: 'version', seed: 'dave/thing', version: '1.0.0', commit, tree, hash, at: NOW } as const;
-      await appendLog(db, [{ seedId: 1, event }]);
-      const logLines = [buildLeaf(event), ...Array.from({ length: 99 }, (_, i) => `v1 fixture ${i}\n`)];
+      // Proof verification uses signed pins only, so these SHA-256 entries need no second checkout.
+      const sha256 = { ...event, commit: digest('fixture commit'), tree: 'git-sha256:' + digest('fixture tree') };
+      const versions = [event, { ...event, version: '1.0.1', hash: null },
+        { ...sha256, version: '1.0.2', hash: null }, { ...sha256, version: '1.0.3' }];
+      for (const [i, v] of versions.entries()) {
+        if (i === 0) continue; // the original tag also has a moved date
+        await db.batch([
+          db.prepare(`INSERT INTO tags (id, seed_id, tag, version, tag_oid, commit_oid, first_seen_at, last_seen_at, state)
+            VALUES (?, 1, ?, ?, ?, ?, ?, ?, 'recorded')`).bind(i + 1, 'v' + v.version, v.version, v.commit, v.commit, NOW, NOW),
+          db.prepare(`INSERT INTO versions (seed_id, version, is_pre, tag_id, commit_oid, tree_oid, content_hash, tomato_min, modules, requires, published_at, listed_at)
+            VALUES (1, ?, 0, ?, ?, ?, ?, '0.51', '["thing"]', '{}', ?, ?)`).bind(v.version, i + 1, v.commit, v.tree, v.hash, NOW, NOW),
+        ]);
+      }
+      await appendLog(db, versions.map(event => ({ seedId: 1, event })));
+      const logLines = [...versions.map(buildLeaf), ...Array.from({ length: 100 - versions.length }, (_, i) => `v1 fixture ${i}\n`)];
       for (const [index, leaf] of logLines.entries()) {
-        if (index === 0) continue;
+        if (index < versions.length) continue;
         const hash = digest(Buffer.concat([Buffer.of(0), Buffer.from(leaf)]));
         await db.prepare("INSERT INTO log_entries (idx, kind, seed_id, leaf, leaf_hash, at) VALUES (?, 'version', 1, ?, ?, ?)")
           .bind(index, leaf, hash, NOW).run();
@@ -112,6 +127,19 @@ describe('generated registry interop', () => {
       const bucket = new TestIndexBucket();
       const keys = { INDEX_SIGNING_KEY: testKey, INDEX_SIGNING_KEY_NEXT: nextTestKey };
       const publicationEnv = { DB: db, INDEX: bucket.asR2(), ...keys };
+      const pending: Promise<unknown>[] = [];
+      const proofContext: AppContext = {
+        env: { ...publicationEnv, IP_HMAC_KEY: 'test-only-public-ip-key-for-registry-fixture' } as AppContext['env'],
+        deps: f.deps,
+        executionContext: { waitUntil: (promise: Promise<unknown>) => { pending.push(promise); } } as ExecutionContext,
+      };
+      const exportProof = async (path: string) => {
+        const url = new URL(`https://fixture.example/index/${path}`);
+        const res = await serveIndex(new Request(url, { headers: { 'cf-connecting-ip': '192.0.2.1' } }), url, proofContext);
+        expect(res.status).toBe(200);
+        write(registry, path, await res.text());
+        await Promise.all(pending.splice(0));
+      };
       expect(await generate(publicationEnv, f.deps)).toBe('published');
       const first = (await readPublication(bucket.asR2(), 'head.toml'))!;
       const restored = new NodeD1(MIGRATIONS, dump);
@@ -143,9 +171,46 @@ describe('generated registry interop', () => {
       }
 
       expect(tomato('seed', 'registry', 'add', 'test', registry, '--key', keyLine)).toContain('serial 1');
+      const local = join(home, 'seeds/index/test');
+      const entry = join(local, 'tree/seeds/dave/thing.toml');
+      const verifyEntry = (offline: boolean) => spawnSync('tomato',
+        ['seed', 'verify', 'dave/thing@1.0.0', ...(offline ? ['--offline'] : [])], { cwd: project, env, encoding: 'utf8' });
+      expect(readFileSync(join(local, 'log-head'), 'utf8')).toContain('size 100\n');
+      const unchecked = verifyEntry(true);
+      expect(unchecked.status).toBe(3);
+      expect(unchecked.stderr).toContain('not checked: no stored proof and no network');
+      await exportProof('log/proof/inclusion/100/0');
+      const tiles = join(registry, 'log/tile');
+      renameSync(tiles, join(scratch, 'tiles'));
+      expect(tomato('seed', 'verify', 'dave/thing@1.0.0')).toContain('entry 0 of 100');
+      renameSync(join(scratch, 'tiles'), tiles);
+      rmSync(join(registry, 'log/proof'), { recursive: true });
+      rmSync(join(local, 'log-proofs'), { recursive: true });
+      expect(tomato('seed', 'verify', 'dave/thing@1.0.0')).toContain('entry 0 of 100');
+      expect(tomato('seed', 'verify', 'dave/thing@1.0.0', '--offline')).toContain('proof stored on this computer');
+      for (const [i, v] of versions.entries()) {
+        if (i === 0) continue;
+        const name = 'dave/thing@' + v.version;
+        expect(tomato('seed', 'verify', name)).toContain(`entry ${i} of 100`);
+        expect(tomato('seed', 'verify', name, '--offline')).toContain('proof stored on this computer');
+      }
+      const originalEntry = readFileSync(entry, 'utf8');
+      for (const [from, to, version] of [[tree, sha256.tree, '1.0.1'], [sha256.tree, tree, '1.0.2']] as const) {
+        writeFileSync(entry, originalEntry.replaceAll(from, to));
+        const mixed = spawnSync('tomato', ['seed', 'verify', 'dave/thing@' + version, '--offline'], { cwd: project, env, encoding: 'utf8' });
+        expect(mixed.status).toBe(1);
+        expect(mixed.stderr).toContain('error[E682]');
+      }
+      writeFileSync(entry, originalEntry.replaceAll(commit, '0'.repeat(40)));
+      const edited = verifyEntry(true);
+      expect(edited.status).toBe(1);
+      expect(edited.stderr).toContain("is NOT in the registry's log");
+      writeFileSync(entry, originalEntry);
       expect(tomato('seed', 'registry', 'update', 'test')).toContain('serial 1');
       expect(tomato('seed', 'registry', 'list')).toContain('test');
-      tomato('seed', 'add', 'dave/thing');
+      expect(tomato('seed', 'add', 'dave/thing@1.0.0')).toMatch(/warning: .*repository/);
+      expect(tomato('seed', 'info', 'dave/thing@1.0.0')).toContain('unreachable:');
+      expect(tomato('seed', 'outdated')).toMatch(/warning: .*repository/);
       expect(readFileSync(join(project, 'tomato.lock'), 'utf8')).toContain(commit);
       tomato('seed', 'install');
       tomato('seed', 'verify');
@@ -163,16 +228,26 @@ describe('generated registry interop', () => {
       expect(git(mirror, 'rev-list', '--count', 'HEAD')).toBe('1');
 
       await db.prepare("UPDATE accounts SET pin = 'pin-2' WHERE id = 1").run();
+      const nextLeaf = 'v1 fixture 99\n';
+      await db.prepare("INSERT INTO log_entries (idx, kind, seed_id, leaf, leaf_hash, at) VALUES (100, 'version', 1, ?, ?, ?)")
+        .bind(nextLeaf, digest(Buffer.concat([Buffer.of(0), Buffer.from(nextLeaf)])), NOW).run();
+      logLines.push(nextLeaf);
       await db.prepare('UPDATE index_state SET dirty = 1').run();
       f.clock.advanceSeconds(60);
       expect(await generate(publicationEnv, f.deps)).toBe('published');
       const second = (await readPublication(bucket.asR2(), 'head.toml'))!;
       expect(second.snapshot.pieces.filter((piece, i) => piece.sha256 !== first.snapshot.pieces[i]?.sha256)).toHaveLength(1);
       exportBucket(registry, bucket);
-      expect(tomato('seed', 'registry', 'update', 'test')).toContain('serial 1 -> 2');
-      for (const piece of second.snapshot.pieces) {
-        if (first.snapshot.pieces.some((old) => old.path === piece.path)) rmSync(join(registry, piece.path), { force: true });
-      }
+      await exportProof('log/proof/consistency/100/101');
+      renameSync(tiles, join(scratch, 'tiles'));
+      const unchanged = second.snapshot.pieces.filter((piece) => first.snapshot.pieces.some((old) => old.path === piece.path));
+      for (const piece of unchanged) rmSync(join(registry, piece.path), { force: true });
+      const updated = tomato('seed', 'registry', 'update', 'test');
+      expect(updated).toContain('serial 1 -> 2');
+      expect(updated).toContain('log: 100 -> 101 entries');
+      expect(updated).toContain('were not fetched again');
+      expect(tomato('seed', 'verify', 'dave/thing@1.0.0', '--offline')).toContain('entry 0 of 100');
+      renameSync(join(scratch, 'tiles'), tiles);
       command(mirrorTool, [registry, mirror, pub], { env });
       command(mirrorTool, [registry, mirror, pub], { env });
       expect(git(mirror, 'rev-list', '--count', 'HEAD')).toBe('2');
@@ -197,7 +272,9 @@ describe('generated registry interop', () => {
       rewritten[60] = 'v1 fixture rewritten\n';
       const forked = [...logLines];
       forked[60] = 'v1 fixture fork\n';
-      for (const lines of [rewritten, forked, logLines.slice(0, -1)]) {
+      for (const [lines, error] of [
+        [rewritten, 'the log does not continue'], [forked, 'two different logs of size'], [logLines.slice(0, -1), 'the log got smaller'],
+      ] as const) {
         const alternateLog = await writeTiles((async function* () { yield* lines.map(utf8); })(),
           { size: 0, root: emptyRoot }, async (path, data) => write(registry, path, data));
         const bad = encodeHead({ ...second.snapshot, serial: 3, previous: second.hash, log: { origin: LOG_ORIGIN, ...alternateLog } });
@@ -208,7 +285,31 @@ describe('generated registry interop', () => {
         expect(refused.status).toBe(1);
         expect(refused.stderr).toMatch(/rewritten|smaller/);
         expect(git(mirror, 'rev-list', '--count', 'HEAD')).toBe('2');
+        const serial = lines.length < logLines.length ? 2 : 4;
+        const candidate = bad.replace('serial = 3\n', `serial = ${serial}\n`);
+        write(registry, 'head.toml', candidate);
+        write(registry, 'head.toml.sig', await signer.signHead(utf8(candidate)));
+        const client = spawnSync('tomato', ['seed', 'registry', 'update', 'test', '--allow-older'], { cwd: project, env, encoding: 'utf8' });
+        expect(client.status).toBe(1);
+        expect(client.stderr).toContain('error[E687]');
+        expect(client.stderr).toContain(error);
+        expect(readFileSync(join(local, 'serial'), 'utf8')).toBe('3\n');
       }
+      const next = encodeHead({ ...snapshot, serial: 4 });
+      for (const [head, error] of [
+        [next.replace(/\[log\]\n[^\[]+/, ''), 'head has no log'],
+        [next.replace(LOG_ORIGIN, 'another.example/log'), 'another log'],
+      ]) {
+        write(registry, 'head.toml', head!);
+        write(registry, 'head.toml.sig', await signer.signHead(utf8(head!)));
+        const client = spawnSync('tomato', ['seed', 'registry', 'update', 'test'], { cwd: project, env, encoding: 'utf8' });
+        expect(client.status).toBe(1);
+        expect(client.stderr).toContain(error);
+      }
+      expect(tomato('seed', 'verify', 'dave/thing@1.0.0', '--offline')).toContain('entry 0 of 100');
+      expect(tomato('seed', 'registry', 'update', 'test', '--forget-log')).toContain('log: first seen, at size 101');
+      expect(readFileSync(join(local, 'log-head'), 'utf8')).toContain('origin another.example/log');
+      expect(verifyEntry(true).status).toBe(3);
       // The witness's SSH signature is actually present on both commits.
       expect(git(mirror, 'cat-file', 'commit', 'HEAD')).toContain('gpgsig');
       expect(git(mirror, 'cat-file', 'commit', 'HEAD^')).toContain('gpgsig');

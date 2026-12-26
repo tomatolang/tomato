@@ -137,6 +137,9 @@ export class Head:
     serial: int = 0
     generated: str = ''
     pieces: list[Piece] = []
+    log_origin: str = ''             # the [log] table (the transparency log, docs/registry.md): the log's name, '' when the head has no [log]
+    log_size: int = -1               # how many entries the log holds at this head, -1 when the head has no [log]
+    log_root: str = ''               # the root hash of the log's tree at that size, 64 hexadecimal digits
 
 # the text of a TOML date or time value written unquoted (or the string itself)
 def stamp_text(v: Value) -> str:
@@ -192,6 +195,18 @@ export def parse_head(text: str, where: str) -> Head:
                 fail(687, f'{where}: the size of a piece is a whole number')
             p.size = t['size'].as_int()
         out.pieces.append(p)
+    # the transparency log's size and root at this head: optional (a registry may publish none), and covered by the head's signature like every other byte.
+    # A [log] this Tomato cannot read is an error and never "no log": a registry that had a log cannot drop it by writing it badly
+    if doc.has('log'):
+        t = doc['log']
+        if not is_table(t) or not t.has('origin') or t['origin'].kind() != 'str' or t['origin'].as_str() == '' or not t.has('size') or t['size'].kind() != 'int' or t['size'].as_int() < 0 or not t.has('root') or t['root'].kind() != 'str' or not hex_ok(t['root'].as_str(), 64):
+            fail(687, f'{where}: the [log] table of the head needs an origin (text), a size (a whole number) and a root (64 lowercase hexadecimal digits)')
+        out.log_origin = t['origin'].as_str()
+        for c in out.log_origin:
+            if ord(c) < 32 or ord(c) == 127:
+                fail(687, f'{where}: the log origin cannot contain control characters')
+        out.log_size = t['size'].as_int()
+        out.log_root = t['root'].as_str()
     return out
 
 # does `signature` (an SSH signature, namespace tomato-seeds-index-v1) of `text` verify under one of the registry's `keys`? ssh-keygen -Y verify answers;
@@ -228,6 +243,7 @@ export class VersionRec:
     version: str = ''
     commit: str = ''
     hash: str = ''
+    tree: str = ''
     tomato: str = ''
     modules: list[str] = []
     seeds: dict[str, str] = {}       # the seeds it needs, name to minimum version
@@ -237,6 +253,7 @@ export class VersionRec:
     yanked: str = ''                 # '' or 'owner' or 'reviewer'
     yank_kind: str = ''
     yank_reason: str = ''
+    log: int = -1                    # its place in the registry's transparency log (the entry's `log`), -1 when the entry names none
 
 export class SeedRec:
     owner: str = ''
@@ -250,6 +267,7 @@ export class SeedRec:
     moved: str = ''                  # the seed continues as this owner/name ('' for none)
     first_listed: str = ''
     problems: list[str] = []
+    unreachable: str = ''            # the [unreachable] table: since when the registry cannot read the repository ('' when it can; listing only, nothing is hidden)
 
 export class NamesRec:
     names: dict[str, str] = {}       # short name to owner/name, as granted now
@@ -259,6 +277,7 @@ export class Index:
     root: str = ''                   # the folder that holds config.toml
     name: str = ''                   # the registry's name in the user's configuration
     honor_reviewer_yanks: bool = True
+    verify_log: bool = False             # log verification reads both Git formats independently of installer support
     owners: dict[str, OwnerRec] = {}
     seeds_cache: dict[str, SeedRec] = {}
     names_cache: NamesRec | None = None
@@ -467,6 +486,10 @@ export def load_seed(idx: Index, full: str) -> SeedRec | None:
     moved = table_list(path, doc, 'moved')
     if len(moved) > 0 and is_table(moved[0]):
         rec.moved = text_field(moved[0], 'to')
+    unreachable = table_list(path, doc, 'unreachable')
+    if len(unreachable) > 0 and is_table(unreachable[0]):
+        since = text_field(unreachable[0], 'since')
+        rec.unreachable = since if since != '' else 'a date the index does not give'
     reviewer_yanks(idx, rec)
     for v in rec.versions:
         if v.listed != '' and (rec.first_listed == '' or v.listed < rec.first_listed):
@@ -489,11 +512,21 @@ def version_of(idx: Index, label: str, t: Value, order: int, rec: SeedRec) -> Ve
             note(idx, label, 'version', order, v.version, f'the version {v.version} is there twice: a version is immutable, and the first one stands')
             return None
     v.commit = text_field(t, 'commit')
-    if not hex_ok(v.commit, 40):
+    sha256_commit = idx.verify_log and hex_ok(v.commit, 64)
+    if not sha256_commit and not hex_ok(v.commit, 40):
         note(idx, label, 'version', order, v.version, 'the commit is not a full commit id')
         return None
     v.hash = text_field(t, 'hash')
-    if len(v.hash) != 71 or not v.hash.startswith('sha256:') or not hex_ok(v.hash[7:], 64):
+    v.tree = text_field(t, 'tree')
+    # A log leaf pins the commit and tree of the same Git repository. Older, unlogged
+    # SHA-1 entries may have only a seed hash, and a present hash must still be valid.
+    if idx.verify_log and (sha256_commit or t.has('tree')):
+        prefix = 'git-sha256:' if sha256_commit else 'git-sha1:'
+        if not v.tree.startswith(prefix) or not hex_ok(v.tree[len(prefix):], len(v.commit)):
+            note(idx, label, 'version', order, v.version, 'the tree is not a full Git tree id matching the commit format')
+            return None
+    uses_tree = idx.verify_log and v.tree != '' and not t.has('hash')
+    if not uses_tree and (len(v.hash) != 71 or not v.hash.startswith('sha256:') or not hex_ok(v.hash[7:], 64)):
         note(idx, label, 'version', order, v.version, 'the hash is not sha256: and 64 hexadecimal digits')
         return None
     v.tomato = text_field(t, 'tomato')
@@ -529,6 +562,9 @@ def version_of(idx: Index, label: str, t: Value, order: int, rec: SeedRec) -> Ve
     v.published = text_field(t, 'published')
     v.listed = text_field(t, 'listed')
     v.order = order
+    # the entry's place in the transparency log
+    if t.has('log') and t['log'].kind() == 'int' and t['log'].as_int() >= 0:
+        v.log = t['log'].as_int()
     return v
 
 # ---------------------------------------------------------------------------------------------------------------------

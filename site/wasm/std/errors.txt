@@ -768,3 +768,5 @@ CompileError field '{}' may be read before initialization
 CompileError initializer may set const field '{}' more than once
 CompileError an initializer must keep its original 'self'
 CompileError an initializer that sets fields needs 'self' as its first parameter
+ConfigError {}: a version is NOT in the registry's transparency log: the proof for its entry does not lead to the root this computer accepted, or its place is beyond the log (tomato seed verify OWNER/NAME@VERSION)
+ConfigError {}: a version's place in the registry's transparency log could not be checked: the registry publishes no log, the version has no place in it, or there is no stored proof and no network (tomato seed verify OWNER/NAME@VERSION ends with status 3)

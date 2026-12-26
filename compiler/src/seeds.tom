@@ -13,7 +13,8 @@ from modnames import std_modules, reserved_modules
 from parser import parse
 from manedit import add_entry, remove_entries
 from seedstore import store_dir, make_scratch, remove_tree, fetch_tree, retain_git_seed, resolve_ref, git_url_problem, is_commit_id, ref_problem, subdir_problem
-from index import Index, SeedRec, VersionRec, close_index, newest_listed, newest_on_line, version_named, seed_name_problem, owner_problem, seeds_with_source
+from index import Index, SeedRec, VersionRec, close_index, load_seed, newest_listed, newest_on_line, version_named, seed_name_problem, owner_problem, seeds_with_source
+from regonline import can_ask, ask_version
 from regclient import Pick, yank_word, yank_warnings, Root, select, read_user_config, pick_registry, open_registry, pick_seed, need_seed, summary_lines, ignored_lines
 from hashlib import sha256_hex, sha256_file  # allow: unstable
 from utf8 import encode
@@ -53,6 +54,7 @@ export class Opts:
     registry: str = ''         # add: the registry to use (--registry NAME); '' for the lock's, else the default
     unlisted: bool = False     # add --git: the seed is not in the registry, and the user says so (--unlisted)
     accept_owner: str = ''     # update: an owner whose key changed that the user accepts (--accept-owner-change OWNER)
+    ask_wait: int = 180        # add NAME@VERSION: how long to wait for the registry to list a version the local index lacks (--wait SECONDS; 0 never asks)
 
 export def opts_from(words: list[str]) -> Opts:
     o = Opts()
@@ -1322,8 +1324,28 @@ def add_registry(manifest_path: str, m: Manifest, have: str, spec: AddSpec, opts
         else:
             pick = pick_seed(cfg, idx, reg, spec.name)
         full = pick.full
-        rec = need_seed(idx, reg, full)
-        got = choose_version(m, opts, rec, full, spec.version, f'the registry {reg.name}', idx)
+        # a version named with @ that this copy of the index does not have: the registry is asked to read its tag now, the index is fetched again, and the
+        # lookup below runs once more on the new copy (never with --offline, and only for a registry that has an API)
+        asked_why = ''
+        if spec.version != '' and not opts.offline and opts.ask_wait > 0 and can_ask(reg) and version_problem(spec.version, True) == '':
+            known = load_seed(idx, full)
+            if known is None or version_named(known, spec.version) is None:
+                asked = ask_version(reg, full, spec.version, opts.ask_wait)
+                asked_why = asked.why
+                for line in asked.said:
+                    print(line)
+                if asked.listed:
+                    close_index(idx)
+                    idx = open_registry(reg)
+        got = VersionRec()
+        rec = SeedRec()
+        try:
+            rec = need_seed(idx, reg, full)
+            got = choose_version(m, opts, rec, full, spec.version, f'the registry {reg.name}', idx)
+        catch ConfigError as e:
+            if asked_why == '':
+                raise e
+            raise ConfigError(e.code, e.message + '\n  = note: ' + asked_why)
         version = got.version
         lines = summary_lines(idx, rec, got, pick, reg)
         if pick.said != '':

@@ -1,0 +1,420 @@
+# What `tomato seed` asks a registry beyond its signed index (docs/registry.md; docs/seed-registry-architecture.md sections 7, 24.7 and 28.6). Three things, each
+# only when the user's own command asks for it, and never in `run`, `build`, `compile`, `test` or `install`:
+#
+#   the ask              `tomato seed add OWNER/NAME@VERSION` for a version the local copy of the index lacks: the registry is asked to read the tag now
+#                        (POST /api/v1/ask), its answer is waited for (a time limit, with a line of progress), and the index is fetched again
+#   info --online        the facts of the registry's seed page that the signed index does not carry (GET /api/v1/seeds/OWNER/NAME[/versions/V])
+#   verify NAME@VERSION  the entry's place in the registry's transparency log: the leaf is rebuilt from the index's own entry and an inclusion proof (stored on
+#                        this computer, else the registry's, else worked out from the tiles of its log) is checked against the root this computer accepted
+#
+# The API is under the https address of the index without its closing /index; a registry read from a folder or a file:// URL has none. The requests carry no
+# token and nothing about this computer. What the API answers is display and a reason to fetch the index again: what is installed still comes from the
+# signed index alone.
+import json
+from value import Value
+from config import ConfigError
+from manifest import version_problem
+from seedstore import make_scratch, remove_tree
+from index import close_index, version_named
+from regclient import Registry, read_user_config, pick_registry, open_registry, pick_seed, need_seed, index_dir, local_serial, update_registry, try_fetch, wait_seconds, ignored_lines
+from reglog import read_log_head, accepted_root, stored_proof, store_proof, parse_proof, version_leaf, short_root
+from translog import LogError, leaf_hash, verify_inclusion, tiles_for_inclusion, inclusion_from_tiles
+from os import read_text, read_bytes
+from ospath import isfile
+from sys import run, flush, ProcessTimeout
+from time import monotonic, gmtime, strftime
+
+def fail(code: int, text: str):
+    raise ConfigError(code, text)
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the API
+
+# where the registry's API is: the https address of its index without the closing /index, '' when the index is a folder or a file:// URL
+export def api_base(r: Registry) -> str:
+    if not r.index.startswith('https://'):
+        return ''
+    base = r.index.rstrip('/')
+    if base.endswith('/index'):
+        base = base[:len(base) - 6]
+    return base
+
+class Reply:
+    sent: bool = False         # the registry answered (with any status)
+    why: str = ''              # when it did not: what curl said
+    status: int = 0
+    doc: Value = Value()       # the JSON it answered, an empty value when it was none
+    error: str = ''            # the registry's error code (`not_found`, `rate_limited`, ...), '' for none
+    message: str = ''
+
+def jtext(doc: Value, key: str) -> str:
+    if doc.kind() == 'dict' and doc.has(key) and doc[key].kind() == 'str':
+        return doc[key].as_str()
+    return ''
+
+def jint(doc: Value, key: str) -> int:
+    if doc.kind() == 'dict' and doc.has(key) and doc[key].kind() == 'int':
+        return doc[key].as_int()
+    return -1
+
+def jbool(doc: Value, key: str) -> bool:
+    return doc.kind() == 'dict' and doc.has(key) and doc[key].kind() == 'bool' and doc[key].as_bool()
+
+def jdict(doc: Value, key: str) -> Value:
+    if doc.kind() == 'dict' and doc.has(key) and doc[key].kind() == 'dict':
+        return doc[key]
+    return Value()
+
+# One request of the registry's API with curl (https only, a time and a size limit, no redirect to anything else): GET, or POST with a JSON body
+def api_request(base: str, method: str, path: str, body: str, scratch: str, max_time: float = 30.0) -> Reply:
+    out = Reply()
+    dest = scratch + '/reply'
+    url = base + path
+    argv = ['curl', '--proto', '=https', '--silent', '--show-error', '--max-time', str(max_time), '--max-filesize', '1048576', '-o', dest, '-w', '%{http_code}', '-H', 'Accept: application/json']
+    if method == 'POST':
+        argv += ['-X', 'POST', '-H', 'Content-Type: application/json', '--data', body]
+    argv += ['--', url]
+    try:
+        r = run(argv, timeout=max_time)
+        if r.status != 0:
+            out.why = r.stderr.strip().split('\n')[-1] if r.stderr.strip() != '' else f'curl ended with status {r.status}'
+            return out
+        code = r.stdout.strip()
+        if not code.isdigit():
+            out.why = f'curl gave no status for {url}'
+            return out
+        out.status = int(code)
+    catch FileNotFoundError as e:
+        out.why = 'curl is needed to ask the registry, and the command `curl` was not found'
+        return out
+    catch ProcessTimeout as e:
+        out.why = 'the request timed out'
+        return out
+    out.sent = True
+    if isfile(dest):
+        try:
+            out.doc = json.loads(read_text(dest))
+        catch ValueError as e:
+            out.doc = Value()
+    out.error = jtext(out.doc, 'error')
+    out.message = jtext(out.doc, 'message')
+    return out
+
+# what a refusal of the registry is called in a message
+def refusal(r: Registry, reply: Reply) -> str:
+    if not reply.sent:
+        return f'the registry {r.name} could not be asked: {reply.why}'
+    if reply.error == 'rate_limited' or reply.status == 429:
+        return f'the registry {r.name} is asked too often right now (its limit on these requests): try again in a minute'
+    said = reply.error if reply.error != '' else 'no reason'
+    if reply.message != '':
+        said += ': ' + reply.message
+    return f'the registry {r.name} answered {reply.status} ({said})'
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the ask (architecture section 7; the stage 10 brief)
+
+const ASK_POLL = 3
+
+export class Asked:
+    listed: bool = False       # the registry lists the version and the local copy of its index now holds the serial that has it
+    why: str = ''              # when not: what happened, for the error that follows
+    said: list[str] = []       # the lines of the update of the index
+
+# can the registry be asked at all?
+export def can_ask(r: Registry) -> bool:
+    return api_base(r) != ''
+
+def waited(started: float) -> int:
+    return int(monotonic() - started)
+
+# Asks the registry to read the tag of `full` `version` now, waits (at most `limit` seconds, saying how long it has been every quarter of a minute) until
+# the registry says the version is listed and in which serial of its index, then fetches the index until the local copy is at that serial. The answer is never
+# an error here: `why` says what happened, and the caller's own "no such version" follows with it
+export def ask_version(r: Registry, full: str, version: str, limit: int) -> Asked:
+    out = Asked()
+    base = api_base(r)
+    if base == '' or version_problem(version, True) != '':
+        return out
+    scratch = make_scratch()
+    try:
+        print(f'{full} {version} is not in your copy of the index of {r.name}: asking the registry to read its tag now (waiting at most {limit} s)')
+        flush()
+        started = monotonic()
+        deadline = started + float(limit)
+        told = 0
+        status_path = f'/api/v1/seeds/{full}/versions/{version}'
+        reply = api_request(base, 'POST', '/api/v1/ask', '{"seed": "' + full + '", "version": "' + version + '"}', scratch, float(min(limit, 30)))
+        serial = -1
+        while serial < 0:
+            if reply.sent and reply.status == 404:
+                out.why = f'the registry {r.name} does not list {full}'
+                return out
+            state = jtext(reply.doc, 'status')
+            if not reply.sent or reply.status >= 400 or state == '':
+                out.why = refusal(r, reply)
+                return out
+            if state == 'listed' and jint(reply.doc, 'index_serial') > 0:
+                serial = jint(reply.doc, 'index_serial')
+                break
+            if state == 'rejected':
+                reason = jtext(reply.doc, 'reason')
+                out.why = f'the registry {r.name} read the tag of {full} {version} and does not list it' + (f' (its reason: {reason})' if reason != '' else ' (the owner sees the reason on the seed\'s page)')
+                return out
+            if waited(started) - told >= 15:
+                told = waited(started)
+                print(f'  still waiting for the registry {r.name}: {told} s of at most {limit} s (it says: {state})')
+                flush()
+            wait_seconds(min(float(ASK_POLL), deadline - monotonic()))
+            remaining = deadline - monotonic()
+            if remaining < 0.001:
+                out.why = f'the registry {r.name} has not listed {full} {version} after {waited(started)} s (its last answer: {state}): it may still be reading the repository, so run the command again later, or with --wait SECONDS to wait longer'
+                return out
+            reply = api_request(base, 'GET', status_path, '', scratch, min(30.0, remaining))
+        # listed, in the index from `serial` on: a head that a cache still serves may be older for a moment
+        while local_serial(r.name) < serial and deadline - monotonic() >= 0.001:
+            try:
+                out.said = update_registry(r, min_serial=serial, deadline=deadline)
+            catch ConfigError as e:
+                out.why = f'the registry {r.name} lists {full} {version} in serial {serial} of its index, and fetching that index failed: {e.message}'
+                return out
+            if local_serial(r.name) >= serial:
+                break
+            wait_seconds(min(float(ASK_POLL), deadline - monotonic()))
+        out.listed = local_serial(r.name) >= serial
+        if not out.listed:
+            out.why = f'the registry {r.name} lists {full} {version} in serial {serial} of its index, and your copy is still at serial {local_serial(r.name)} after {waited(started)} s: run tomato seed registry update in a minute, and the command again'
+    finally:
+        remove_tree(scratch)
+    return out
+
+# ---------------------------------------------------------------------------------------------------------------------
+# info --online (architecture 28.6): the facts of the seed's page, not the page text
+
+def day_of(seconds: int) -> str:
+    if seconds <= 0:
+        return 'unknown'
+    return strftime('%Y-%m-%d', gmtime(seconds))
+
+def one_line(text: str, most: int) -> str:
+    flat = ' '.join([part.strip() for part in text.split('\n') if part.strip() != ''])
+    clean = ''
+    for c in flat:
+        clean += c if ord(c) >= 32 and ord(c) != 127 else ' '
+    if len(clean) > most:
+        return clean[:most] + '...'
+    return clean
+
+def pairs_of(doc: Value) -> str:
+    if doc.kind() != 'dict':
+        return ''
+    items = doc.as_dict()
+    out: list[str] = []
+    for name in sorted(items.keys()):
+        if items[name].kind() == 'str':
+            out.append(name + ' ' + items[name].as_str())
+    return ', '.join(out)
+
+# the lines of one version's facts (a version detail of the API)
+def version_facts(v: Value, lines: list[str]):
+    for key in ['description', 'license']:
+        if jtext(v, key) != '':
+            lines.append(f'  {key}: {one_line(jtext(v, key), 300)}')
+    targets = 'not stated'
+    if v.has('targets') and v['targets'].kind() == 'list':
+        targets = ', '.join([t.as_str() for t in v['targets'].as_list() if t.kind() == 'str'])
+    lines.append(f'  targets: {targets}')
+    if jtext(v, 'tomato_min') != '':
+        lines.append(f'  tomato: {jtext(v, "tomato_min")} or newer')
+    tests = pairs_of(jdict(v, 'requires_test'))
+    lines.append(f'  test seeds: {tests if tests != "" else "none"}')
+    if jtext(v, 'tag') != '':
+        lines.append(f'  tag: {jtext(v, "tag")}' + (f' (the tag moved after the release; seen {day_of(jint(v, "moved_at"))})' if jbool(v, 'tag_moved') else ''))
+    notes = jtext(v, 'notes')
+    if notes != '':
+        source = jtext(v, 'notes_source')
+        lines.append('  notes' + (f' (from {source})' if source != '' else '') + ':')
+        shown = 0
+        for line in notes.split('\n'):
+            if shown >= 40:
+                lines.append('    ...')
+                break
+            lines.append('    ' + one_line(line, 300))
+            shown += 1
+
+# `tomato seed info NAME[@VERSION] --online`: what the registry's API says about the seed now, after the lines of the local index. The registry may start
+# reading the repository again because it was asked (architecture 8.4); nothing here changes the local copy or any project
+export def online_lines(r: Registry, full: str, version: str) -> list[str]:
+    base = api_base(r)
+    if base == '':
+        fail(679, f'--online asks the registry\'s API, and the registry {r.name} is read from a folder ({r.index}), which has none: --online needs a registry reached over https')
+    lines: list[str] = []
+    scratch = make_scratch()
+    try:
+        reply = api_request(base, 'GET', f'/api/v1/seeds/{full}', '', scratch)
+        if reply.sent and reply.status == 404:
+            fail(682, f'the registry {r.name} says it has no seed {full} (asked online at {base})')
+        if not reply.sent or reply.status != 200 or reply.doc.kind() != 'dict':
+            fail(687, f'{refusal(r, reply)} (asked for {full} at {base}); the lines of the local index are: tomato seed info {full}')
+        d = reply.doc
+        lines.append(f'online, from {base} now:')
+        state = jtext(d, 'status')
+        lines.append(f'  status: {state if state != "" else "unknown"}')
+        if state == 'taken_down':
+            kind = jtext(d, 'kind')
+            lines.append('  taken down by the registry' + (f' ({kind})' if kind != '' else ''))
+            return lines
+        owner = jdict(d, 'owner')
+        if jtext(owner, 'username') != '':
+            lines.append(f'  owner: {jtext(owner, "username")}' + (' (verified by the registry)' if jbool(owner, 'verified') else ' (not verified)'))
+        health = jtext(d, 'health')
+        if health == 'unreachable':
+            lines.append(f'  health: unreachable since {day_of(jint(d, "unreachable_since"))}: the registry cannot read the repository; it may not be fetchable')
+        else:
+            lines.append(f'  health: {health if health != "" else "unknown"}, last read {day_of(jint(d, "last_ok_poll_at"))}' + (' (reading it again now)' if jbool(d, 'refreshing') else ''))
+        lines.append(f'  last release: {day_of(jint(d, "last_release_at"))}')
+        used = jint(d, 'dependents_count')
+        tests_only = jint(d, 'test_only_count')
+        if used >= 0:
+            lines.append(f'  used by: {used} listed seed' + ('' if used == 1 else 's') + (f', and {tests_only} more in tests only' if tests_only > 0 else ''))
+        latest = jtext(d, 'latest')
+        lines.append(f'  latest: {latest if latest != "" else "no version is listed"}')
+        if version == '':
+            if latest != '':
+                version_facts(jdict(d, 'latest_version'), lines)
+            return lines
+        reply = api_request(base, 'GET', f'/api/v1/seeds/{full}/versions/{version}', '', scratch)
+        if not reply.sent or reply.status != 200 or reply.doc.kind() != 'dict':
+            fail(687, f'{refusal(r, reply)} (asked for {full} {version} at {base})')
+        v = reply.doc
+        vstate = jtext(v, 'status')
+        serial = jint(v, 'index_serial')
+        said = vstate if vstate != '' else 'unknown'
+        if vstate == 'listed':
+            said += f', in the index from serial {serial}' if serial > 0 else ', not in a signed index yet'
+        elif vstate == 'rejected' and jtext(v, 'reason') != '':
+            said += f' ({jtext(v, "reason")})'
+        lines.append(f'  version {version}: {said}')
+        if vstate == 'listed':
+            version_facts(v, lines)
+    finally:
+        remove_tree(scratch)
+    return lines
+
+# ---------------------------------------------------------------------------------------------------------------------
+# verify OWNER/NAME@VERSION (architecture 24.7 and 24.8)
+
+# `tomato seed verify OWNER/NAME@VERSION [--registry NAME] [--offline]`: is the version's entry in the registry's transparency log? The leaf is rebuilt from
+# the entry of the local index, and an inclusion proof for its place is checked against a root this computer accepted: the proof stored by an earlier check
+# (no network), else the registry's own, else one worked out from the tiles of its log. In the log: the lines say so, and the proof is stored. NOT in the log
+# (the proof does not lead to the root, or the place is beyond the log): E771. Could not be checked (no log, no place in it, or no proof and no network):
+# E772, which the command ends with status 3 for, never as if it passed
+export def verify_entry(words: list[str]) -> list[str]:
+    usage = 'usage: tomato seed verify OWNER/NAME@VERSION [--registry NAME] [--offline]'
+    text = ''
+    registry = ''
+    offline = False
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w == '--registry':
+            if i + 1 >= len(words):
+                fail(679, '--registry needs the name of a registry')
+            registry = words[i + 1]
+            i += 1
+        elif w == '--offline':
+            offline = True
+        elif w.startswith('-'):
+            fail(679, f'unknown option "{w}" ({usage}; with no words, tomato seed verify checks the copies of the locked seeds)')
+        elif text == '':
+            text = w
+        else:
+            fail(679, f'one version at a time: "{text}" and "{w}" ({usage})')
+        i += 1
+    if text == '':
+        fail(679, usage)
+    cfg = read_user_config()
+    reg = pick_registry(cfg, registry, '')
+    idx = open_registry(reg)
+    idx.verify_log = True
+    full = ''
+    leaf = ''
+    place = 0
+    version = ''
+    try:
+        pick = pick_seed(cfg, idx, reg, text)
+        if pick.version == '':
+            fail(679, f'tomato seed verify checks one version of a seed in the registry\'s log: name it, {pick.full}@VERSION ({usage})')
+        full = pick.full
+        rec = need_seed(idx, reg, full)
+        v = version_named(rec, pick.version)
+        if v is None:
+            fail(682, f'{full} has no version {pick.version} in the registry {reg.name}' + ignored_lines(idx, full, pick.version))
+        else:
+            version = v.version
+            leaf = version_leaf(full, v)
+            place = v.log
+    finally:
+        close_index(idx)
+    name = f'{full} {version}'
+    again = f'tomato seed verify {full}@{version}'
+    home = index_dir(reg.name)
+    head = read_log_head(home)
+    if head.size < 0:
+        fail(772, f'{name}: not checked: this computer has seen no log of the registry {reg.name} (it publishes none, or your copy of its index is from before the log: tomato seed registry update)')
+    if place < 0:
+        fail(772, f'{name} has no place in the log (it was listed before the log began, or the registry does not log it).')
+    if leaf == '':
+        fail(771, f'{name}: the index entry names log entry {place} but lacks fields needed to match it to the registry\'s log.')
+    mine = leaf_hash(leaf.encode())
+    # the proof an earlier check stored: no network. Its size is one this computer accepted the root of, and every later head continued that log
+    kept = stored_proof(home, place)
+    root = ''
+    if kept.ok and kept.second == place and place < kept.first and kept.first <= head.size:
+        root = head.root if kept.first == head.size else accepted_root(home, kept.first)
+    if root != '' and verify_inclusion(mine, kept.first, place, root, kept.path):
+        return [f'{name} is in the log of the registry {reg.name}: entry {place} of {kept.first} (root {short_root(root)}), checked with the proof stored on this computer']
+    not_in = f'{name} is NOT in the registry\'s log: the proof does not lead to the root (size {head.size}, root {short_root(head.root)}). The index entry may never have been logged, or the index was changed.'
+    if place >= head.size:
+        fail(771, f'{name} is NOT in the registry\'s log: the index says it is entry {place}, and the log this computer accepted has {head.size} entries (root {short_root(head.root)}). The index entry may never have been logged, or the index was changed.')
+    if offline:
+        if root != '':
+            fail(771, not_in + ' (checked with the proof stored on this computer)')
+        fail(772, f'{name}: not checked: no stored proof and no network (use: {again} while online).')
+    scratch = make_scratch()
+    path: list[str] = []
+    try:
+        good = False
+        checked = root != ''
+        if try_fetch(reg.index, f'log/proof/inclusion/{head.size}/{place}', scratch + '/inclusion.toml', 65536):
+            given = parse_proof(read_text(scratch + '/inclusion.toml'), 'inclusion')
+            if given.ok and given.first == head.size and given.second == place:
+                checked = True
+                good = verify_inclusion(mine, head.size, place, head.root, given.path)
+                path = given.path
+        if not good:
+            # no proof from the registry (a mirror that serves files only), or one that does not check out: the tiles of the log say the same thing
+            tiles: dict[str, bytes] = {}
+            n = 0
+            for tile in tiles_for_inclusion(head.size, place):
+                dest = f'{scratch}/tile{n}'
+                n += 1
+                if not try_fetch(reg.index, tile, dest, 16384):
+                    if checked:
+                        fail(771, not_in)
+                    fail(772, f'{name}: not checked: no stored proof, and the registry {reg.name} could not be reached for one ({tile} could not be fetched from {reg.index}; use: {again} while online).')
+                tiles[tile] = read_bytes(dest)
+            try:
+                path = inclusion_from_tiles(tiles, head.size, place)
+                good = verify_inclusion(mine, head.size, place, head.root, path)
+                checked = True
+            catch LogError as e:
+                good = False
+        if not checked:
+            fail(772, f'{name}: not checked: the registry {reg.name} did not provide readable proof material (use: {again} while online).')
+        if not good:
+            fail(771, not_in)
+        store_proof(home, scratch, place, head.size, path)
+    finally:
+        remove_tree(scratch)
+    return [f'{name} is in the log of the registry {reg.name}: entry {place} of {head.size} (root {short_root(head.root)})', f'the proof is stored on this computer: the next check of {name} needs no network']

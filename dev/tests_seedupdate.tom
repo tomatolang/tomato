@@ -339,7 +339,7 @@ async def seed_update(r: Run, t: Test):
     checkn(c, 'seed verify: no lock and no seeds is nothing to verify', 'there is no tomato.lock and the manifest lists no seeds: nothing to verify', await say_raw(c, ['seed', 'verify'], w + '/nolock'))
     os.write_text(w + '/nolock/tomato.toml', HEAD + '[seeds]\n"acme.example/loc" = { path = "../loc" }\n')
     checkn(c, 'seed verify: seeds in the manifest and no lock is an error that says install', 'error[E569]: HERE/nolock/tomato.toml: the manifest lists seeds, but there is no tomato.lock beside it\n  = help: run: tomato seed install', (await say(c, ['seed', 'verify'], w + '/nolock')).replace(w, 'HERE/su').replace('HERE/HERE/su', 'HERE/su'))
-    checkn(c, 'seed verify: takes no words', 'error: tomato seed verify takes no words (usage: tomato seed verify)', await say_raw(c, ['seed', 'verify', 'extra']))
+    checkn(c, 'seed verify: a registry version needs a local index', 'error[E679]: the registry tomato has no local copy of its index yet\n  = help: run: tomato seed registry update', await say_raw(c, ['seed', 'verify', 'acme/loc@0.3.0']))
     # a seed listed in [seeds] and in [test-seeds] moves in both
     _i = await host.run(['git', 'init', '-q', '-b', 'main', w + '/two'], r.root, env, r.cpu_of(t))
     host.make_dir(w + '/two/src')

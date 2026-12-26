@@ -384,6 +384,7 @@ All are `ConfigError` (`tomato explain E555`); the message starts with the file'
 | E622 | the `# seeds:` line of a program cannot be used: not `NAME[>=VERSION]` entries, no minimum for a program outside a project, no `PROGRAM.tom.lock` for it, a seed the project does not list, or a locked version below the minimum (D124a, D148a) |
 | E679 to E687 | the index client (D141a, D144a, D158a): the registry settings, an index this Tomato cannot read, `ssh-keygen` missing, a seed or version the registry does not list, requirements on two incompatible lines, a registry seed that is not what its entry says, an owner's malware yank, the owner's pin changed, the registry's index cannot be fetched or does not verify (`docs/registry.md`, "Errors") |
 | E688, E689 | retired: `tomato seed request-handle` and `maintain handle` (D148a), replaced by the registry's own accounts (D157a) |
+| E771, E772 | transparency-log verification with `tomato seed verify OWNER/NAME@VERSION`. E771 is an entry that fails verification. E772 is a check that could not be made (exit 3). |
 
 ## Not built yet
 

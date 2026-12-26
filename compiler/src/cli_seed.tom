@@ -76,7 +76,8 @@ export def seed_cmd(s: Settings, words: list[str], home: str, version: str) -> i
         asub = ''
         aword = ''
         areg = ''
-        addusage = 'usage: tomato seed add NAME[@VERSION] [--registry NAME] [--allow-yanked] | gh:USER/REPO | --path DIR | --unlisted --git URL (--rev COMMIT | --tag TAG | --branch BRANCH) [--subdir DIR] [--test] [--yes] [--offline]'
+        await_s = ''
+        addusage = 'usage: tomato seed add NAME[@VERSION] [--registry NAME] [--allow-yanked] [--wait SECONDS] | gh:USER/REPO | --path DIR | --unlisted --git URL (--rev COMMIT | --tag TAG | --branch BRANCH) [--subdir DIR] [--test] [--yes] [--offline]'
         i = 0
         while i < len(rest):
             w = rest[i]
@@ -118,6 +119,11 @@ export def seed_cmd(s: Settings, words: list[str], home: str, version: str) -> i
                     die_usage(s, '--registry needs the name of a registry')
                 areg = rest[i + 1]
                 i += 1
+            elif w == '--wait':
+                if not more or not rest[i + 1].isdigit() or len(rest[i + 1]) > 5:
+                    die_usage(s, '--wait needs a number of seconds: how long tomato seed add NAME@VERSION waits for the registry to list a version your copy of its index lacks (0 never asks)')
+                await_s = rest[i + 1]
+                i += 1
             elif w == '--allow-yanked':
                 add_flag(flags, 'allow-yanked')
             elif w == '--unlisted':
@@ -152,7 +158,7 @@ export def seed_cmd(s: Settings, words: list[str], home: str, version: str) -> i
             # a host shortcut (gh:USER/REPO) or a seed name: the seed code expands it or asks the registry
             arg = aword
             add_flag(flags, 'word')
-            rev = f'{arev}\t{atag}\t{abranch}\t{asub}\t{areg}'
+            rev = f'{arev}\t{atag}\t{abranch}\t{asub}\t{areg}\t{await_s}'
         elif mode_set == 101 or mode_set == 110 or mode_set == 111:
             die(s, f"a name or a shortcut ('{aword}') does not go with --path or --git: the name of a seed added from a folder or a git URL is the one in its own tomato.toml ({addusage})")
         else:
@@ -198,7 +204,16 @@ export def seed_cmd(s: Settings, words: list[str], home: str, version: str) -> i
         arg = rest[0]
     elif sub == 'verify':
         if len(rest) != 0:
-            die_usage(s, 'tomato seed verify takes no words (usage: tomato seed verify)')
+            # `tomato seed verify OWNER/NAME@VERSION [--registry NAME] [--offline]`: the version's place in the registry's transparency log, which needs no project
+            # (with no words: the copies of the locked seeds, below). A check that could not be made (E772) ends with status 3, never as if it passed
+            lines1: list[str] = []
+            try:
+                lines1 = seed_command('verify-entry', '\t'.join(rest), '', '', [''], version)
+            catch Diagnostic as d:
+                show_error(s, d.message)
+                raise CliExit(3 if d.message.startswith('error[E772]') else 1)
+            sys.write_stdout(as_output(lines1))
+            return 0
     elif sub == 'remove':
         if len(rest) < 1:
             die_usage(s, 'tomato seed remove needs the name of a seed (usage: tomato seed remove NAME)')

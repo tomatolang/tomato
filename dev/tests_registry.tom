@@ -5,6 +5,7 @@
 # `run` does the test named by t.func and says whether it was one of these.
 import os
 import ospath
+from time import monotonic
 import host
 from suite import Test, Run
 from tests_cli import tom, cli_setup
@@ -31,7 +32,15 @@ def git_shim(w: str, real_git: str) -> str:
 
 # The stand-in curl serves W/idx for both fixture and built-in HTTPS URLs, requires --proto =https, and logs every request.
 def curl_shim(w: str) -> str:
-    return '#!/bin/sh\nproto=""; url=""; out=""\nwhile [ $# -gt 0 ]; do case "$1" in --proto) proto="$2"; shift ;; -o) out="$2"; shift ;; --) shift; url="$1" ;; esac; shift; done\necho "$proto $url" >> "' + w + '/curl.log"\n[ "$proto" = "=https" ] || { echo "curl: protocol not restricted to https" >&2; exit 2; }\np="${url#https://seeds.fixture.example/index/}"\np="${p#https://seeds.tomatolang.com/index/}"\nif [ "$p" != "$url" ] && [ -f "' + w + '/idx/$p" ]; then cp "' + w + '/idx/$p" "$out"; exit 0; fi\necho "curl: (22) The requested URL returned error: 404" >&2; exit 22\n'
+    text = '#!/bin/sh\nroot="' + w + '"\nproto=""; url=""; out=""; method=GET; body=""\n'
+    text += 'while [ $# -gt 0 ]; do\n  case "$1" in\n    --proto) proto="$2"; shift ;;\n    -o) out="$2"; shift ;;\n    -w) shift ;;\n    -X) method="$2"; shift ;;\n    --data) body="$2"; shift ;;\n    --) shift; url="$1" ;;\n  esac\n  shift\ndone\n'
+    text += 'echo "$proto $url" >> "$root/curl.log"\n[ "$proto" = "=https" ] || { echo "curl: protocol not restricted to https" >&2; exit 2; }\n'
+    text += 'case "$url" in\n  https://seeds.fixture.example/api/v1/*)\n    path="${url#https://seeds.fixture.example/api/v1/}"\n    echo "$method $path $body" >> "$root/api.log"\n    file="$root/api/$method/$path"\n    if [ -f "$file.response" ]; then file="$file.response"; fi\n    if [ -f "$file" ]; then cp "$file" "$out"; printf 200; else printf 404; fi\n    exit 0 ;;\nesac\n'
+    text += 'p="${url#https://seeds.fixture.example/index/}"\np="${p#https://seeds.tomatolang.com/index/}"\n'
+    text += 'if [ "$p" = head.toml ] && [ -f "$root/stall-head" ]; then exec sleep 5; fi\n'
+    text += 'if [ "$p" = head.toml.sig ] && [ -f "$root/stale.sig" ]; then mv "$root/stale.sig" "$out"; exit 0; fi\n'
+    text += 'if [ "$p" != "$url" ] && [ -f "$root/idx/$p" ]; then cp "$root/idx/$p" "$out"; exit 0; fi\necho "curl: (22) The requested URL returned error: 404" >&2; exit 22\n'
+    return text
 
 def fp(c: Ctx, key: str) -> str:
     for line in lines_of(host.read_text_lossy(c.r.root + '/tests/registry/fingerprints.txt')):
@@ -167,9 +176,14 @@ async def registry(r: Run, t: Test):
         await part3(c, w, rg, key)
     elif part == '4':
         await part4(c, w, rg, key)
+    elif part == '5':
+        await part5(c, w, rg, key)
 
 async def add_fixture(c: Ctx, w: str, key: str):
     _x = await tm(c, ['seed', 'registry', 'add', 'fixture', w + '/idx', '--key', key])
+
+def no_log(name: str) -> str:
+    return f'\nregistry {name}: log: none (this registry publishes no transparency log)'
 
 # ---- part 1: the fixture, the built-in registry, the settings, registry add and update (the signed head and its pieces) ----
 
@@ -194,7 +208,8 @@ async def part1(c: Ctx, w: str, rg: str, key: str):
     t.check('registry: with none of your own, the built-in one is listed, with one key and no copy', 'tomato (default)  https://seeds.tomatolang.com/index  no local copy: tomato seed registry update; 1 key; honors reviewer yanks; built in', await tm(c, ['seed', 'registry', 'list']))
     has(c, 'registry: built-in trust refuses the fixture signature', 'error[E687]: the head of the index at https://seeds.tomatolang.com/index is not signed by a key you set for the registry tomato (1 key)', await tm(c, ['seed', 'registry', 'update']))
     has(c, 'registry: add NAME with no copy of the index says to update', 'error[E679]: the registry tomato has no local copy of its index yet', await ap(c, ['seed', 'add', 'acme/json5']))
-    t.check('registry: built-in update fetches only the head and its signature over HTTPS', '=https https://seeds.tomatolang.com/index/head.toml\n=https https://seeds.tomatolang.com/index/head.toml.sig', host.read_text_lossy(w + '/curl.log').strip())
+    pair = '=https https://seeds.tomatolang.com/index/head.toml\n=https https://seeds.tomatolang.com/index/head.toml.sig\n'
+    t.check('registry: an untrusted HTTPS head and signature are retried once, without fetching pieces', pair + pair, host.read_text_lossy(w + '/curl.log'))
     t.check('alias: none set', 'no aliases are set (tomato seed alias NAME OWNER/NAME)', await tm(c, ['seed', 'alias', '--list']))
     os.write_text(th + '/config.toml', '# my settings\n[build]\nmode = "release"   # kept\n')
     t.check('alias: set', 'alias j5 = acme/json5 in ' + th + '/config.toml', await tm(c, ['seed', 'alias', 'j5', 'acme/json5']))
@@ -207,14 +222,14 @@ async def part1(c: Ctx, w: str, rg: str, key: str):
     t.check('alias: an unknown alias is an error', 'error[E679]: there is no alias "j5" in ' + th + '/config.toml', await tm(c, ['seed', 'unalias', 'j5']))
     # registry add: the settings are written, the head is fetched and checked, the pieces are checked against it, a bad one leaves nothing behind
     got = await say(c, ['seed', 'registry', 'add', 'fixture', w + '/idx', '--key', key], c.w)
-    t.check('registry add: what it says', 'added the registry fixture (HERE/idx) to HERE/home/config.toml as the default\nregistry fixture: fetched the index at serial 7 (6 seeds; policy level 0: structural checks only)', got)
+    t.check('registry add: what it says', 'added the registry fixture (HERE/idx) to HERE/home/config.toml as the default\nregistry fixture: fetched the index at serial 7 (6 seeds; policy level 0: structural checks only)' + no_log('fixture'), got)
     t.check("registry add: the settings file, after the aliases' table (its comments and [build] are kept)", '# my settings\n[build]\nmode = "release"   # kept\n\n[aliases]\n\n[registry]\ndefault = "fixture"\n\n[registries.fixture]\nindex = "' + w + '/idx"\nkeys = ["' + key + '"]', host.read_text_lossy(th + '/config.toml'))
     t.check('registry list', 'fixture (default)  ' + w + '/idx  index at serial 7; 1 key; honors reviewer yanks\ntomato  https://seeds.tomatolang.com/index  no local copy: tomato seed registry update; 1 key; honors reviewer yanks; built in', await tm(c, ['seed', 'registry', 'list']))
     t.check('registry update: nothing new', 'registry fixture: already at serial 7 (6 seeds)', await tm(c, ['seed', 'registry', 'update']))
     t.check('the local copy: the tree, the serial and the signed head', 'config.toml|head.toml|names.toml|owners|policy.toml|seeds|serial|tree|yanks.toml', '|'.join(sorted(os.listdir(th + '/seeds/index/fixture/tree') + ['head.toml', 'serial', 'tree'])))
     # a new serial: the next state of the index (a changed pin, one more version)
     serve(w, rg, 'index2')
-    t.check('registry update: a new serial', 'registry fixture: updated serial 7 -> 8 (6 seeds; policy level 0: structural checks only)', await tm(c, ['seed', 'registry', 'update', 'fixture']))
+    t.check('registry update: a new serial', 'registry fixture: updated serial 7 -> 8 (6 seeds; policy level 0: structural checks only)' + no_log('fixture'), await tm(c, ['seed', 'registry', 'update', 'fixture']))
     serve(w, rg, 'index')
     got = await tm(c, ['seed', 'registry', 'update'])
     has(c, 'registry update: an index that went back (a stale mirror) is refused', 'error[E687]: the head of the index at ' + w + '/idx has the serial 7, and the copy you have is at 8: the index went back in time', got)
@@ -269,7 +284,7 @@ async def part1(c: Ctx, w: str, rg: str, key: str):
     host.rmtree(th + '/seeds/index')
     os.write_text(w + '/curl.log', '')
     os.write_text(th + '/config.toml', '[registry]\ndefault = "web"\n\n[registries.web]\nindex = "https://seeds.fixture.example/index"\nkeys = ["' + key + '"]\n')
-    t.check('https: the index is fetched with curl restricted to https', 'registry web: fetched the index at serial 7 (6 seeds; policy level 0: structural checks only)', await tm(c, ['seed', 'registry', 'update', 'web']))
+    t.check('https: the index is fetched with curl restricted to https', 'registry web: fetched the index at serial 7 (6 seeds; policy level 0: structural checks only)' + no_log('web'), await tm(c, ['seed', 'registry', 'update', 'web']))
     calls = host.read_text_lossy(w + '/curl.log')
     pc = os.listdir(rg + '/index/pieces')[0]
     t.check('https: three requests, all https: the head, its signature, the piece', '=https https://seeds.fixture.example/index/head.toml\n=https https://seeds.fixture.example/index/head.toml.sig\n=https https://seeds.fixture.example/index/pieces/' + pc + '\n', calls)
@@ -496,7 +511,7 @@ async def part4(c: Ctx, w: str, rg: str, key: str):
     fresh(c)
     _x = await ap(c, ['seed', 'add', 'acme/json5@1.0.0'])
     serve(w, rg, 'index2')
-    t.check('pin: the next serial of the index', 'registry fixture: updated serial 7 -> 8 (6 seeds; policy level 0: structural checks only)', await tm(c, ['seed', 'registry', 'update']))
+    t.check('pin: the next serial of the index', 'registry fixture: updated serial 7 -> 8 (6 seeds; policy level 0: structural checks only)' + no_log('fixture'), await tm(c, ['seed', 'registry', 'update']))
     got = await ap(c, ['seed', 'update'])
     t.check("pin: a seed whose owner has a new pin is refused, and the error says what happened and how to accept it", 'error[E686]: HERE/app/tomato.toml: the owner acme of acme/json5 has a new pin (p-acme02), and tomato.lock holds p-acme01: control of the account moved (a reviewer recovered it, or it was handed over), so a new version may not be by the same person\n  = help: if you expect this, run: tomato seed update acme/json5 --accept-owner-change acme', got)
     t.check('pin: nothing was changed', '"acme/json5" = "1.0.0"', after_seeds(c))
@@ -546,3 +561,60 @@ async def part4(c: Ctx, w: str, rg: str, key: str):
     has(c, 'info: a version it does not have', 'error[E682]: acme/json5 has no version 9.9.9 in the registry fixture', await tm(c, ['seed', 'info', 'acme/json5@9.9.9']))
     has(c, 'info: a seed the registry does not list says how to add it unlisted', 'error[E682]: nobody/x is not listed in the registry fixture; to use an unlisted seed', await tm(c, ['seed', 'info', 'nobody/x']))
     t.check('tree: takes no words', 'error: tomato seed tree takes no words (usage: tomato seed tree)', await ap(c, ['seed', 'tree', 'extra']))
+
+# ---- part 5: ask for an unseen version, online seed information and a racing signature ----
+
+async def part5(c: Ctx, w: str, rg: str, key: str):
+    fresh(c)
+    os.copy(rg + '/index2/head.toml.sig', w + '/stale.sig')   # allow: unstable
+    got = await tm(c, ['seed', 'registry', 'add', 'web', 'https://seeds.fixture.example/index', '--key', key])
+    has(c, 'https: a head with a racing signature succeeds on retry', 'registry web: fetched the index at serial 7', got)
+    requests = lines_of(host.read_text_lossy(w + '/curl.log'))
+    pair = ['=https https://seeds.fixture.example/index/head.toml', '=https https://seeds.fixture.example/index/head.toml.sig']
+    c.t.check('https: retry fetches both files again, before any pieces', '\n'.join(pair + pair), '\n'.join(requests[:4]))
+
+    wanted = 'acme/json5@1.4.0'
+    has(c, 'ask: --offline keeps the local lookup', 'has no version 1.4.0', await ap(c, ['seed', 'add', wanted, '--offline']))
+    has(c, 'ask: --wait 0 skips the ask', 'has no version 1.4.0', await ap(c, ['seed', 'add', wanted, '--wait', '0']))
+    c.t.check('ask: neither opt-out reaches the API', 'no requests', 'called' if ospath.isfile(w + '/api.log') else 'no requests')
+
+    host.make_dir(w + '/api/POST')
+    os.write_text(w + '/api/POST/ask', '{"status":"pending"}')
+    got = await ap(c, ['seed', 'add', wanted, '--wait', '1'])
+    has(c, 'ask: a pending version times out with the last status', '(its last answer: pending)', got)
+    c.t.check('ask: timeout keeps the original index', '7', host.read_text_lossy(c.th + '/seeds/index/web/serial').strip())
+    os.write_text(w + '/api.log', '')
+    host.make_dir(w + '/api/GET/seeds/acme/json5/versions')
+    os.write_text(w + '/api/GET/seeds/acme/json5/versions/1.4.0', '{"status":"listed","index_serial":8,"tag":"v1.4.0","description":"Fixture release","targets":["linux-x86_64"],"requires_test":{"other/strutil":"0.4.1"},"notes":"Fixed one item","notes_source":"tag"}')
+    serve(w, rg, 'index2')
+    got = await ap(c, ['seed', 'add', wanted, '--wait', '15'])
+    has(c, 'ask: poll sees the listed version, then accepts the signed index', 'registry web: updated serial 7 -> 8', got)
+    has(c, 'ask: retry adds the version from the signed index', 'added acme/json5 1.4.0 to [seeds]', got)
+    c.t.check('ask: POST the name and version, then poll that version', 'POST ask {"seed": "acme/json5", "version": "1.4.0"}\nGET seeds/acme/json5/versions/1.4.0', host.read_text_lossy(w + '/api.log').strip())
+    c.t.check('ask: the lock uses the index commit', commit_of(c, 'acme/json5', '1.4.0'), lock_field(c, 'acme/json5', 'commit'))
+
+    os.write_text(w + '/api.log', '')
+    _x = await tm(c, ['seed', 'info', wanted])
+    c.t.check('info: plain info makes no API requests', '', host.read_text_lossy(w + '/api.log'))
+    os.write_text(w + '/api/GET/seeds/acme/json5.response', '{"status":"active","owner":{"username":"acme","verified":true},"health":"unreachable","unreachable_since":1800000000,"dependents_count":3,"test_only_count":2,"latest":"1.4.0"}')
+    got = await tm(c, ['seed', 'info', wanted, '--online'])
+    has(c, 'info: online shows the version from the signed index', 'version 1.4.0:\n  commit ' + commit_of(c, 'acme/json5', '1.4.0'), got)
+    has(c, 'info: online reports health from the API', 'health: unreachable since 2027-01-15', got)
+    has(c, 'info: online reports dependents', 'used by: 3 listed seeds, and 2 more in tests only', got)
+    has(c, 'info: online reports targets and test seeds', 'targets: linux-x86_64\n  test seeds: other/strutil 0.4.1', got)
+
+    # The API knows serial 9. This HTTPS cache is still serving 7, and the client already has 8.
+    os.write_text(w + '/api/POST/ask', '{"status":"listed","index_serial":9}')
+    serve(w, rg, 'index')
+    os.write_text(w + '/curl.log', '')
+    got = await ap(c, ['seed', 'add', 'acme/json5@1.5.0', '--wait', '4'])
+    has(c, 'ask: a signed head cached below the required serial is retried', 'your copy is still at serial 8', got)
+    requests = lines_of(host.read_text_lossy(w + '/curl.log'))
+    c.t.check('ask: retry the signed head without fetching stale pieces', '\n'.join(pair + pair), '\n'.join(requests[1:]))
+    c.t.check('ask: a stale head does not replace the current index', '8', host.read_text_lossy(c.th + '/seeds/index/web/serial').strip())
+
+    os.write_text(w + '/stall-head', '')
+    started = monotonic()
+    got = await ap(c, ['seed', 'add', 'acme/json5@1.5.0', '--wait', '1'])
+    has(c, 'ask: a stalled head request reports the index deadline', 'the wait for the published index expired', got)
+    c.t.check('ask: a stalled head request is bounded by the wait', 'bounded', 'bounded' if monotonic() - started < 4.0 else 'took more than four seconds')

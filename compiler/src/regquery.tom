@@ -5,7 +5,8 @@
 from config import ConfigError
 from manifest import Manifest, read_manifest, check_tomato, seeds_for, compare_versions, same_line
 from index import VersionRec, close_index, load_seed, load_owner, load_names, list_seed_names, newest_listed, newest_on_line, version_named
-from regclient import yank_word, yank_warnings, read_user_config, pick_registry, open_registry, pick_seed, need_seed, ignored_lines
+from regclient import yank_word, unreachable_word, yank_warnings, read_user_config, pick_registry, open_registry, pick_seed, need_seed, ignored_lines
+from regonline import online_lines
 from seeds import Locked, read_lock, lock_path, read_lock_index
 from ospath import isfile
 
@@ -183,6 +184,8 @@ export def outdated(manifest_path: str, have: str) -> list[str]:
                 lines.append(f'  warning: {yank_word(cur)}')
             if rec.moved != '':
                 lines.append(f'  note: {rec.owner} says the seed continues as {rec.moved}')
+            if rec.unreachable != '':
+                lines.append(f'  warning: {unreachable_word(rec)}')
     finally:
         close_index(idx)
     lines.append(f'{stale} of {len(mine)} registry seed' + ('' if len(mine) == 1 else 's') + ' can be updated')
@@ -195,8 +198,9 @@ export def outdated(manifest_path: str, have: str) -> list[str]:
 class Words:
     text: str = ''
     registry: str = ''
+    online: bool = False       # info --online: also ask the registry's API
 
-def read_words(words: list[str], usage: str) -> Words:
+def read_words(words: list[str], usage: str, online_too: bool = False) -> Words:
     out = Words()
     i = 0
     while i < len(words):
@@ -206,6 +210,8 @@ def read_words(words: list[str], usage: str) -> Words:
                 fail(679, '--registry needs the name of a registry')
             out.registry = words[i + 1]
             i += 1
+        elif w == '--online' and online_too:
+            out.online = True
         elif w.startswith('-'):
             fail(679, f'unknown option "{w}" ({usage})')
         elif out.text == '':
@@ -264,21 +270,29 @@ export def search(words: list[str]) -> list[str]:
         close_index(idx)
     return lines
 
-# `tomato seed info NAME[@VERSION] [--registry NAME]`: the owner, the repository, the short name, the versions with their yanks, and with @VERSION
-# that version's commit, hash and requirements. NAME is a full name, an alias or a short name, as for `add`
+# `tomato seed info NAME[@VERSION] [--registry NAME] [--online]`: the owner, the repository, the short name, the versions with their yanks, and with @VERSION
+# that version's commit, hash and requirements, from the local copy of the index. NAME is a full name, an alias or a short name, as for `add`. With --online
+# the registry's API is asked too, for the facts of the seed's page that the index does not carry (regonline.tom): the only part that uses the network
 export def info(words: list[str]) -> list[str]:
-    w = read_words(words, 'usage: tomato seed info NAME[@VERSION] [--registry NAME]')
+    w = read_words(words, 'usage: tomato seed info NAME[@VERSION] [--registry NAME] [--online]', True)
     cfg = read_user_config()
     reg = pick_registry(cfg, w.registry, '')
     idx = open_registry(reg)
     lines: list[str] = []
+    asked_name = ''
+    asked_version = ''
     try:
         pick = pick_seed(cfg, idx, reg, w.text)
         full = pick.full
         if pick.said != '':
             lines.append(pick.said)
+        asked_name = full
+        asked_version = pick.version
         rec = load_seed(idx, full)
         if rec is None:
+            if w.online:
+                # a seed the local copy does not have may be one the registry lists by now: the API is asked, and says
+                return lines + [f'{full} is not in your copy of the index of the registry {reg.name} (tomato seed registry update fetches the latest)'] + online_lines(reg, full, pick.version)
             need_seed(idx, reg, full)
             return lines
         owner = load_owner(idx, rec.owner)
@@ -294,6 +308,8 @@ export def info(words: list[str]) -> list[str]:
                 lines.append(f'short name: {s} (granted {names.granted[s]})')
         if rec.moved != '':
             lines.append(f'moved: the owner says the seed continues as {rec.moved}')
+        if rec.unreachable != '':
+            lines.append(f'unreachable: {unreachable_word(rec)}')
         ordered = rec.versions
         # newest first (an insertion sort keeps this free of a comparison function)
         sorted_versions: list[VersionRec] = []
@@ -318,7 +334,9 @@ export def info(words: list[str]) -> list[str]:
         if pick.version != '':
             chosen = version_named(rec, pick.version)
             if chosen is None:
-                fail(682, f'{full} has no version {pick.version} in the registry {reg.name}' + ignored_lines(idx, full))
+                if not w.online:
+                    fail(682, f'{full} has no version {pick.version} in the registry {reg.name}' + ignored_lines(idx, full))
+                lines.append(f'version {pick.version}: not in your copy of the index of the registry {reg.name}')
             else:
                 lines.append(f'version {chosen.version}:')
                 lines.append(f'  commit {chosen.commit}')
@@ -327,10 +345,14 @@ export def info(words: list[str]) -> list[str]:
                 lines.append(f'  modules {", ".join(chosen.modules)}')
                 needs = ', '.join([f'{dn} {chosen.seeds[dn]}' for dn in sorted(chosen.seeds.keys())])
                 lines.append(f'  needs {needs if needs != "" else "no seeds"}')
+                if chosen.log >= 0:
+                    lines.append(f'  log entry {chosen.log} of the registry\'s transparency log (tomato seed verify {full}@{chosen.version} checks it)')
                 if chosen.tomato != '':
                     lines.append(f'  tomato {chosen.tomato} or newer')
                 if chosen.yanked != '':
                     lines.append(f'  yanked: {yank_word(chosen)}')
     finally:
         close_index(idx)
+    if w.online:
+        lines += online_lines(reg, asked_name, asked_version)
     return lines

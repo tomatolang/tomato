@@ -10,7 +10,7 @@ from tests_cli import cli_setup, tom, last_line, not_ok_lines, spy_env
 
 # the tests (t_NAME) that this module has
 export def names() -> list[str]:
-    return ['t_cli_contract', 't_cli_reserved_seeds', 't_foreign_reserved', 't_stdout_full', 't_registry_logic', 't_cli_toolchain_logic', 't_sha256_file_speed', 't_cli_doctor', 't_cli_program']
+    return ['t_cli_contract', 't_cli_reserved_seeds', 't_foreign_reserved', 't_stdout_full', 't_registry_logic', 't_translog_logic', 't_cli_toolchain_logic', 't_sha256_file_speed', 't_cli_doctor', 't_cli_program']
 
 export async def run(r: Run, t: Test, rt_o: str) -> bool:
     if t.func == 't_cli_contract':
@@ -23,6 +23,8 @@ export async def run(r: Run, t: Test, rt_o: str) -> bool:
         await stdout_full(r, t, rt_o)
     elif t.func == 't_registry_logic':
         await registry_logic(r, t)
+    elif t.func == 't_translog_logic':
+        await translog_logic(r, t)
     elif t.func == 't_cli_toolchain_logic':
         await toolchain_logic(r, t)
     elif t.func == 't_sha256_file_speed':
@@ -212,6 +214,16 @@ async def registry_logic(r: Run, t: Test):
     env: dict[str, str] = {}
     env['TOMATO_TEST_FIXTURE'] = r.root + '/tests/registry'
     await judge_test_file(r, t, 'registry_logic.tom', "registry: the index reader's rules", "registry: the index reader's rules", env, d)
+
+# the proofs of the registry's transparency log (compiler/src/translog.tom) as @test functions, against the service's RFC 6962 vectors
+async def translog_logic(r: Run, t: Test):
+    if not await cli_setup(r, t):
+        return
+    d = t.work + '/tr'
+    host.copy_files(['compiler/src/translog.tom', 'tests/translog_logic.tom'], d)
+    env: dict[str, str] = {}
+    env['TOMATO_TEST_VECTORS'] = r.root + '/service/test/vectors/rfc6962.json'
+    await judge_test_file(r, t, 'translog_logic.tom', "registry: the transparency log's proofs", "registry: the transparency log's proofs", env, d)
 
 # the fix lines of compiler/src/cli_toolchain.tom for macOS and each named distribution. Copy its local dependencies alongside the test.
 async def toolchain_logic(r: Run, t: Test):

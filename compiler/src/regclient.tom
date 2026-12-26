@@ -15,9 +15,12 @@ from config import ConfigError, read_toml, is_table, is_array, value_word
 from manifest import compare_versions, same_line
 from manedit import add_entry, remove_entry_in
 from seedstore import store_root, make_scratch, remove_tree, user_config_path
-from index import Index, SeedRec, VersionRec, open_index, close_index, read_index_config, read_policy, load_seed, load_owner, load_names, list_seed_names, version_named, full_name_problem, seed_name_problem, key_problem, key_line, parse_head, head_signature_ok
-from os import write_text, read_text, makedirs, rename, copy        # allow: unstable
-from sys import run
+from index import Index, SeedRec, VersionRec, Head, open_index, close_index, read_index_config, read_policy, load_seed, load_owner, load_names, list_seed_names, version_named, full_name_problem, seed_name_problem, key_problem, key_line, parse_head, head_signature_ok
+from os import write_text, read_text, read_bytes, mkdir, makedirs, rename, rmdir, copy, listdir, remove        # allow: unstable
+from reglog import LogHead, read_log_head, save_text, write_log_head, forget_log_state, parse_proof, short_root
+from translog import EMPTY_ROOT, LogError, size_ok, verify_consistency, tiles_for_consistency, consistency_from_tiles
+from sys import run, ProcessTimeout
+from time import monotonic
 from hashlib import sha256_file        # allow: unstable
 from tarfile import extract, TarError        # allow: unstable
 from ospath import isfile, isdir, dirname
@@ -208,6 +211,13 @@ export def yank_word(v: VersionRec) -> str:
     who = 'by its owner' if v.yanked == 'owner' else 'by a reviewer of the registry'
     return f'{v.version} is yanked {who} ({v.yank_kind}): {v.yank_reason}'
 
+# the words that say the registry cannot read a seed's repository (the index's [unreachable] table: listing only, nothing is hidden or refused)
+export def unreachable_word(rec: SeedRec) -> str:
+    since = rec.unreachable
+    if len(since) > 10 and since[4] == '-' and since[10] == 'T':
+        since = since[:10]
+    return f'the registry has not been able to read the repository of {rec.full} since {since}; it may not be fetchable'
+
 # ---------------------------------------------------------------------------------------------------------------------
 # the local copy of an index
 
@@ -243,14 +253,25 @@ export def open_registry(r: Registry) -> Index:
 
 # fetches the file `rel` of the index at `base` into `dest`: over https with curl (restricted to https, no redirect to anything else, a size and a
 # time limit), or from a folder or a file:// URL. E687 when it cannot
-def fetch_to(base: str, rel: str, dest: str, limit: int):
+def fetch_budget(deadline: float) -> float:
+    if deadline == 0.0:
+        return 300.0
+    left = deadline - monotonic()
+    if left < 0.001:
+        fail(687, 'the wait for the published index expired')
+    return min(300.0, left)
+
+def fetch_to(base: str, rel: str, dest: str, limit: int, deadline: float = 0.0):
+    budget = fetch_budget(deadline)
     if base.startswith('https://'):
         url = base.rstrip('/') + '/' + rel
         try:
-            r = run(['curl', '--proto', '=https', '--fail', '--silent', '--show-error', '--max-time', '300', '--max-filesize', str(limit), '-o', dest, '--', url])
+            r = run(['curl', '--proto', '=https', '--fail', '--silent', '--show-error', '--max-time', str(budget), '--max-filesize', str(limit), '-o', dest, '--', url], timeout=budget if deadline != 0.0 else None)
             if r.status != 0:
                 why = r.stderr.strip().split('\n')[-1] if r.stderr.strip() != '' else f'curl ended with status {r.status}'
                 fail(687, f'{url} could not be fetched: {why}')
+        catch ProcessTimeout as e:
+            fail(687, f'the wait for the published index expired while fetching {url}')
         catch FileNotFoundError as e:
             fail(687, 'curl is needed to fetch the registry\'s index over https, and the command `curl` was not found')
         return
@@ -273,10 +294,120 @@ def need_keys(r: Registry) -> list[str]:
     fail(679, f'the registry {r.name} has no key in {user_config_path()}: an index is only used when its head verifies against a key you set\n  = help: add keys = ["ssh-ed25519 AAAA..."] to [registries.{r.name}]')
     return []
 
+# waits a little (the head's one retry, and the polls of regonline.tom): `sleep` is a program of every system that has git and curl; without it there is no wait
+export def wait_seconds(n: float):
+    if n <= 0.0:
+        return
+    try:
+        _r = run(['sleep', str(n)])
+    catch FileNotFoundError as e:
+        pass
+
+# fetch_to for a file a registry need not have (a proof, a tile of the log): False when it is not there
+export def try_fetch(base: str, rel: str, dest: str, limit: int, deadline: float = 0.0) -> bool:
+    try:
+        fetch_to(base, rel, dest, limit, deadline)
+    catch ConfigError as e:
+        _left = fetch_budget(deadline)
+        return False
+    return True
+
+const HEAD_RETRY_WAIT = 2
+
+# The head of the registry's index, fetched and checked against the keys of the user's settings; E687 when it does not verify. Over https the head and its
+# signature are two requests, and a registry that published a new head between them gives a head of one serial and the signature of the next: so a head
+# that does not verify is fetched once more after a short wait (architecture 6.3), and refused if that one does not verify either
+def fetch_head(r: Registry, keys: list[str], scratch: str, deadline: float) -> str:
+    tries = 2 if r.index.startswith('https://') else 1
+    for attempt in range(tries):
+        fetch_to(r.index, 'head.toml', scratch + '/head.toml', 1048576, deadline)
+        fetch_to(r.index, 'head.toml.sig', scratch + '/head.toml.sig', 65536, deadline)
+        head_text = read_text(scratch + '/head.toml')
+        if head_signature_ok(keys, head_text, read_text(scratch + '/head.toml.sig'), scratch):
+            return head_text
+        if attempt + 1 < tries:
+            wait_seconds(min(float(HEAD_RETRY_WAIT), fetch_budget(deadline)))
+    fail(687, f'the head of the index at {r.index} is not signed by a key you set for the registry {r.name} ({len(keys)} key' + ('' if len(keys) == 1 else 's') + '): it is not used\n  = help: a mirror that is not the registry\'s, or a registry that changed its key; check the keys of [registries.' + r.name + '] in ' + user_config_path())
+    return ''
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the transparency log (architecture section 24.7): a new head's log must continue the log this computer saw
+
+# the tiles of the registry's log named by `paths`, fetched into `scratch`; E687 (with `why` as what they were needed for) when one cannot be fetched
+def fetch_tiles(r: Registry, paths: list[str], scratch: str, why: str, deadline: float) -> dict[str, bytes]:
+    out: dict[str, bytes] = {}
+    makedirs(scratch + '/tiles', True)
+    n = 0
+    for path in paths:
+        dest = f'{scratch}/tiles/{n}'
+        n += 1
+        if not try_fetch(r.index, path, dest, 16384, deadline):
+            fail(687, f'registry {r.name}: {why}: the registry serves no proof for it, and the file {path} of its log, from which this computer would work the proof out itself, could not be fetched from {r.index}. Nothing was changed.')
+        out[path] = read_bytes(dest)
+    return out
+
+# what `tomato seed registry update` says and does about the log of a head that passed its checks
+class LogStep:
+    note: str = ''             # a line to print, '' for none
+    store: bool = False        # the head has a log: it becomes the stored log head once the index is in place
+
+def new_log_help(r: Registry) -> str:
+    return f'\n  = help: if the registry announced a new log on purpose: tomato seed registry update {r.name} --forget-log (that forgets what this computer saw)'
+
+# The head's log against the last log head this computer accepted for the registry: the same origin, never smaller, the same root for the same size, and for a
+# larger size a consistency proof from the stored head (the registry's own, or one worked out from the tiles of its log) that verifies. E687 otherwise, and
+# nothing is changed. The first log head a computer sees is stored as it is ("first seen"); a registry whose heads never had a log has none to check
+def check_log(r: Registry, head: Head, scratch: str, forget: bool, deadline: float) -> LogStep:
+    step = LogStep()
+    place = index_dir(r.name)
+    seen = LogHead() if forget else read_log_head(place)
+    if head.log_size < 0:
+        if seen.size >= 0:
+            fail(687, f'registry {r.name}: the head has no log, but earlier heads of this registry had one (this computer saw size {seen.size}). Nothing was changed. See docs/registry.md.' + new_log_help(r))
+        step.note = f'registry {r.name}: log: none (this registry publishes no transparency log)'
+        return step
+    if not size_ok(head.log_size):
+        fail(687, f'registry {r.name}: this Tomato cannot read a log of size {head.log_size}. Nothing was changed.')
+    if head.log_size == 0 and head.log_root != EMPTY_ROOT:
+        fail(687, f'registry {r.name}: the head says its log is empty, with a root that is not the root of an empty log. Nothing was changed.')
+    step.store = True
+    if seen.size < 0:
+        step.note = f'registry {r.name}: log: first seen, at size {head.log_size} (root {short_root(head.log_root)})'
+        return step
+    if head.log_origin != seen.origin:
+        fail(687, f'registry {r.name}: the head\'s log is for another log (origin {head.log_origin}, this computer saw {seen.origin}). Nothing was changed. See docs/registry.md.' + new_log_help(r))
+    if head.log_size < seen.size:
+        fail(687, f'registry {r.name}: the log got smaller: this computer saw size {seen.size}, the head says {head.log_size}. Nothing was changed. See docs/registry.md.' + new_log_help(r))
+    if head.log_size == seen.size:
+        if head.log_root != seen.root:
+            fail(687, f'registry {r.name}: two different logs of size {seen.size} (roots {short_root(seen.root)} and {short_root(head.log_root)}). The registry shows different histories to different people. Nothing was changed. See docs/registry.md.' + new_log_help(r))
+        return step
+    good = seen.size == 0 and seen.root == EMPTY_ROOT
+    if not good:
+        # the registry's own proof first (one small file); a registry that serves none, or one that does not check out, is asked for the tiles of its log
+        dest = scratch + '/consistency.toml'
+        if try_fetch(r.index, f'log/proof/consistency/{seen.size}/{head.log_size}', dest, 65536, deadline):
+            given = parse_proof(read_text(dest), 'consistency')
+            good = given.ok and given.first == seen.size and given.second == head.log_size and verify_consistency(seen.size, head.log_size, seen.root, head.log_root, given.path)
+    if not good:
+        tiles = fetch_tiles(r, tiles_for_consistency(seen.size, head.log_size), scratch, f'the log grew from size {seen.size} to {head.log_size}, and that the new log continues the old one could not be checked', deadline)
+        path: list[str] = []
+        try:
+            path = consistency_from_tiles(tiles, seen.size, head.log_size)
+            good = verify_consistency(seen.size, head.log_size, seen.root, head.log_root, path)
+        catch LogError as e:
+            good = False
+    if not good:
+        fail(687, f'registry {r.name}: the log does not continue the one this computer saw: it was at size {seen.size} (root {short_root(seen.root)}), the new head says size {head.log_size}, and the registry\'s consistency proof does not check out. History may have been rewritten. Nothing was changed. See docs/registry.md.' + new_log_help(r))
+    step.note = f'registry {r.name}: log: {seen.size} -> {head.log_size} entries, and the new log continues the one this computer saw'
+    return step
+
 # fetches the index of the registry again and puts it in place of the old copy; returns what to print. The head is fetched and checked against the keys of the
-# user's settings, its serial against the local copy's (a lower one is refused unless `allow_older`), each piece against the head's hash, and the unpacked files
-# are checked to be an index (a config.toml of format 1) before the old copy is touched, so a failed update leaves the old one working
-export def update_registry(r: Registry, allow_older: bool = False) -> list[str]:
+# user's settings (once more after a short wait when it does not verify over https), its serial against the local copy's (a lower one is refused unless
+# `allow_older`), its log against the log this computer saw (check_log; `forget_log` forgets that first), each piece against the head's hash (a piece the last
+# update kept, with the hash the head names, is not fetched again), and the unpacked files are checked to be an index (a config.toml of format 1) before the
+# old copy is touched, so a failed update leaves the old one working
+export def update_registry(r: Registry, allow_older: bool = False, forget_log: bool = False, min_serial: int = 0, deadline: float = 0.0) -> list[str]:
     why = index_url_problem(r.index)
     if why != '':
         fail(679, f'the index address of the registry {r.name} cannot be used: {why} (it is the index setting of [registries.{r.name}] in {user_config_path()})')
@@ -284,65 +415,121 @@ export def update_registry(r: Registry, allow_older: bool = False) -> list[str]:
     scratch = make_scratch()
     said: list[str] = []
     try:
-        fetch_to(r.index, 'head.toml', scratch + '/head.toml', 1048576)
-        fetch_to(r.index, 'head.toml.sig', scratch + '/head.toml.sig', 65536)
-        head_text = read_text(scratch + '/head.toml')
-        if not head_signature_ok(keys, head_text, read_text(scratch + '/head.toml.sig'), scratch):
-            fail(687, f'the head of the index at {r.index} is not signed by a key you set for the registry {r.name} ({len(keys)} key' + ('' if len(keys) == 1 else 's') + '): it is not used\n  = help: a mirror that is not the registry\'s, or a registry that changed its key; check the keys of [registries.' + r.name + '] in ' + user_config_path())
+        head_text = fetch_head(r, keys, scratch, deadline)
         head = parse_head(head_text, r.index + '/head.toml')
-        old = local_serial(r.name)
-        if head.serial < old and not allow_older:
-            fail(687, f'the head of the index at {r.index} has the serial {head.serial}, and the copy you have is at {old}: the index went back in time (a mirror that is out of date, or a registry restored from a backup), so what was added since, a yank among it, would be gone\n  = help: tomato seed registry update {r.name} --allow-older takes it anyway')
-        if head.serial == old:
-            idx = open_registry(r)
-            said.append(f'registry {r.name}: already at serial {old} ({len(list_seed_names(idx))} seeds)')
-            close_index(idx)
-            return said
-        tree = scratch + '/tree'
-        makedirs(tree, True)
-        makedirs(scratch + '/pieces', True)
-        for p in head.pieces:
-            dest = scratch + '/' + p.path
-            fetch_to(r.index, p.path, dest, 268435456)
-            got = file_digest(dest)
-            if got != p.sha256:
-                fail(687, f'the piece {p.path} of the index at {r.index} does not match the hash its signed head names (it has {got}): nothing of this update is used')
-            try:
-                extract(dest, tree, 0, 536870912)
-            catch TarError as e:
-                fail(687, f'the piece {p.path} cannot be unpacked: {e.message}')
-        if not isfile(tree + '/config.toml'):
-            fail(680, f'{r.index} is not an index of seeds: the pieces of its head have no config.toml')
-        probe = open_index(tree, r.name, r.honor_reviewer_yanks)
-        cfg = read_index_config(probe)
-        if cfg.format != head.format:
-            fail(680, f'{r.index}: the head says format {head.format} and config.toml says {cfg.format}')
-        names = list_seed_names(probe)
-        count = len(names)
-        policy = read_policy(probe)
-        close_index(probe)
+        # During an ask, an HTTPS cache may still serve a signed head from before the version was published.
+        # Skip it without changing local state. Only the candidate that can supply the version is checked for continuity.
+        if head.serial < min_serial:
+            return []
         place = index_dir(r.name)
+        lock = place + '/.updating'
         makedirs(place, True)
-        if isdir(tree_dir(r.name)):
-            rename(tree_dir(r.name), scratch + '/old')
         try:
-            rename(tree, tree_dir(r.name))
+            mkdir(lock)
         catch IOError as e:
-            if isdir(scratch + '/old'):
-                rename(scratch + '/old', tree_dir(r.name))
-            fail(679, f'cannot put the index of {r.name} in place at {tree_dir(r.name)}: {e}')
-        write_text(place + '/serial', str(head.serial) + '\n')
-        write_text(place + '/head.toml', head_text)
-        level = 'policy level 0: structural checks only' if policy.level_zero else 'the policy asks for: ' + ', '.join(policy.asks)
-        if old == 0:
-            said.append(f'registry {r.name}: fetched the index at serial {head.serial} ({count} seeds; {level})')
-        else:
-            said.append(f'registry {r.name}: updated serial {old} -> {head.serial} ({count} seeds; {level})')
-            if head.serial < old:
-                said.append(f'warning: registry {r.name}: the serial went back from {old} to {head.serial} (--allow-older): what was added since, a yank among it, is gone from your copy')
+            fail(679, f'registry {r.name}: cannot start an index update at {lock}: {e}\n  = help: if an update was interrupted, remove that empty directory once no update is running, then retry')
+        try:
+            said = accept_head(r, head, head_text, scratch, place, allow_older, forget_log, deadline)
+        finally:
+            rmdir(lock)
     finally:
         remove_tree(scratch)
     return said
+
+def accept_head(r: Registry, head: Head, head_text: str, scratch: str, place: str, allow_older: bool, forget_log: bool, deadline: float) -> list[str]:
+    said: list[str] = []
+    old = local_serial(r.name)
+    if head.serial < old and not allow_older:
+        fail(687, f'the head of the index at {r.index} has the serial {head.serial}, and the copy you have is at {old}: the index went back in time (a mirror that is out of date, or a registry restored from a backup), so what was added since, a yank among it, would be gone\n  = help: tomato seed registry update {r.name} --allow-older takes it anyway')
+    if head.serial == old and isfile(place + '/head.toml') and read_text(place + '/head.toml') != head_text:
+        fail(687, f'the head of the index at {r.index} has the serial {head.serial}, the serial of the copy you have, and is not the same head: a registry signs one head for each serial, so this one is not used\n  = help: a registry that was restored and started again from an older serial; tomato seed registry update {r.name} --allow-older does not take it either: remove {place} to start over')
+    step = check_log(r, head, scratch, forget_log, deadline)
+    if head.serial == old:
+        idx = open_registry(r)
+        said.append(f'registry {r.name}: already at serial {old} ({len(list_seed_names(idx))} seeds)')
+        close_index(idx)
+        if forget_log:
+            forget_log_state(place)
+        if step.store and read_log_head(place).serial != head.serial:
+            write_log_head(place, scratch, head.log_origin, head.log_size, head.log_root, head.serial)
+            if step.note != '':
+                said.append(step.note)
+        return said
+    tree = scratch + '/tree'
+    makedirs(tree, True)
+    makedirs(scratch + '/pieces', True)
+    done: dict[str, bool] = {}
+    reused = 0
+    for p in head.pieces:
+        if p.path in done:
+            continue                       # two parts of an index with the same bytes are one piece
+        done[p.path] = True
+        dest = scratch + '/' + p.path
+        kept = place + '/' + p.path
+        if isfile(kept) and file_digest(kept) == p.sha256:
+            reused += 1
+            dest = kept
+        else:
+            fetch_to(r.index, p.path, dest, 268435456, deadline)
+            got = file_digest(dest)
+            if got != p.sha256:
+                fail(687, f'the piece {p.path} of the index at {r.index} does not match the hash its signed head names (it has {got}): nothing of this update is used')
+        try:
+            extract(dest, tree, 0, 536870912)
+        catch TarError as e:
+            fail(687, f'the piece {p.path} cannot be unpacked: {e.message}')
+    if not isfile(tree + '/config.toml'):
+        fail(680, f'{r.index} is not an index of seeds: the pieces of its head have no config.toml')
+    probe = open_index(tree, r.name, r.honor_reviewer_yanks)
+    cfg = read_index_config(probe)
+    if cfg.format != head.format:
+        fail(680, f'{r.index}: the head says format {head.format} and config.toml says {cfg.format}')
+    names = list_seed_names(probe)
+    count = len(names)
+    policy = read_policy(probe)
+    close_index(probe)
+    _left = fetch_budget(deadline)
+    if isdir(tree_dir(r.name)):
+        rename(tree_dir(r.name), scratch + '/old')
+    try:
+        rename(tree, tree_dir(r.name))
+    catch IOError as e:
+        if isdir(scratch + '/old'):
+            rename(scratch + '/old', tree_dir(r.name))
+        fail(679, f'cannot put the index of {r.name} in place at {tree_dir(r.name)}: {e}')
+    save_text(place + '/head.toml', scratch, head_text)
+    if forget_log:
+        forget_log_state(place)
+    if step.store:
+        write_log_head(place, scratch, head.log_origin, head.log_size, head.log_root, head.serial)
+    save_text(place + '/serial', scratch, str(head.serial) + '\n')
+    keep_pieces(place, scratch, done)
+    level = 'policy level 0: structural checks only' if policy.level_zero else 'the policy asks for: ' + ', '.join(policy.asks)
+    if old == 0:
+        said.append(f'registry {r.name}: fetched the index at serial {head.serial} ({count} seeds; {level})')
+    else:
+        said.append(f'registry {r.name}: updated serial {old} -> {head.serial} ({count} seeds; {level})')
+        if head.serial < old:
+            said.append(f'warning: registry {r.name}: the serial went back from {old} to {head.serial} (--allow-older): what was added since, a yank among it, is gone from your copy')
+    if reused > 0:
+        said.append(f'registry {r.name}: {reused} of the {len(done)} piece' + ('' if len(done) == 1 else 's') + ' of the index were already here and were not fetched again')
+    if step.note != '':
+        said.append(step.note)
+    return said
+
+# The pieces of the head that is now in place are kept beside the tree (seeds/index/NAME/pieces), so that the next update fetches only the pieces whose bytes
+# changed (a registry rewrites only those: architecture 6.2); the pieces of older heads are removed. A piece that cannot be kept is fetched again next time
+def keep_pieces(place: str, scratch: str, wanted: dict[str, bool]):
+    try:
+        makedirs(place + '/pieces', True)
+        for f in listdir(place + '/pieces'):
+            if 'pieces/' + f not in wanted:
+                remove(place + '/pieces/' + f)
+        for path in wanted.keys():
+            if isfile(scratch + '/' + path):
+                rename(scratch + '/' + path, place + '/' + path)
+    catch IOError as e:
+        pass
 
 # ---------------------------------------------------------------------------------------------------------------------
 # editing the user's config.toml: the file's text is changed line by line (comments and order stay), then read again, and put back as it was if
@@ -435,25 +622,29 @@ export def registry_add(words: list[str]) -> list[str]:
             write_text(user_config_path(), before)
         else:
             remove_tree(user_config_path())
-        remove_tree(index_dir(name))
         raise e
     said.insert(0, f'added the registry {name} ({url}) to {user_config_path()}' + (' as the default' if (make_default or became_default) else ''))
     return said
 
 export def registry_update(words: list[str]) -> list[str]:
-    usage = 'usage: tomato seed registry update [NAME] [--allow-older]'
+    usage = 'usage: tomato seed registry update [NAME] [--allow-older] [--forget-log]'
     cfg = read_user_config()
     allow_older = False
+    forget_log = False
     rest: list[str] = []
     for w in words:
         if w == '--allow-older':
             allow_older = True
+        elif w == '--forget-log':
+            forget_log = True
         elif w.startswith('-'):
             fail(679, f'unknown option "{w}" for tomato seed registry update ({usage})')
         else:
             rest.append(w)
     if len(rest) > 1:
         fail(679, usage)
+    if forget_log and len(rest) != 1:
+        fail(679, f'--forget-log forgets what this computer saw of one registry\'s log, so it needs the registry\'s name ({usage})')
     names: list[str] = []
     if len(rest) == 1:
         if registry_named(cfg, rest[0]) is None:
@@ -468,7 +659,7 @@ export def registry_update(words: list[str]) -> list[str]:
     for n in names:
         registry = registry_named(cfg, n)
         if registry is not None:
-            said += update_registry(registry, allow_older)
+            said += update_registry(registry, allow_older, forget_log)
     return said
 
 export def registry_list(words: list[str]) -> list[str]:
@@ -487,7 +678,7 @@ export def registry_list(words: list[str]) -> list[str]:
 # `tomato seed registry ...`: the words after `registry`
 export def registry_command(words: list[str]) -> list[str]:
     if len(words) == 0:
-        fail(679, 'usage: tomato seed registry add NAME URL --key KEY | update [NAME] [--allow-older] | list')
+        fail(679, 'usage: tomato seed registry add NAME URL --key KEY | update [NAME] [--allow-older] [--forget-log] | list')
     rest = words[1:]
     if words[0] == 'add':
         return registry_add(rest)
@@ -650,6 +841,8 @@ export def summary_lines(idx: Index, rec: SeedRec, v: VersionRec, pick: Pick, r:
         out.append(f'warning: the owner {owner.name} looks like {owner.similar} (the registry marks it as similar): check that this is the owner you mean')
     if owner.recovered != '':
         out.append(f'note: the account {owner.name} was recovered by a reviewer on {owner.recovered}: check that this is still the owner you mean')
+    if rec.unreachable != '':
+        out.append('warning: ' + unreachable_word(rec))
     return out
 
 # ---------------------------------------------------------------------------------------------------------------------
