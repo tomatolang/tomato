@@ -46,8 +46,15 @@ def sum(xs: list[int]) -> int:
         return 0
     return xs[0] + sum(xs[1:])
 
+def input(x: int) -> int:
+    return x + 1
+
+def sleep(x: int, y: int = 2) -> int:
+    return x - y
+
 @main
 def main():
+    print(input(x=3), sleep(y=1, x=6))
     # the module's own functions
     print(len(12345), max([3, 9, 4], 0), range(4), abs(-5), sum([1, 2, 3, 4]))
     # a function of the module is also a value, as any function is

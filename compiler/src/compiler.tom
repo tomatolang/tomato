@@ -8808,7 +8808,7 @@ class Gen:
         # a function or class the module defines or imports under a built-in's name wins over the built-in (D108a): `own`
         own = name in ['print', 'open', 'len', 'range'] and not f.core and self.mod.shadows(name)
         res = self.mod.resolve_core(name) if f.core else self.mod.resolve(name)
-        if len(n.fields[2].items) > 0 and (name in ['open', 'len', 'str', 'int', 'sleep'] or (name == 'input' and res != '')) and not own:
+        if len(n.fields[2].items) > 0 and name in ['open', 'len', 'str', 'int'] and not own:
             raise CompileError(f"'{name}' does not take keyword arguments", n.line)
         args = val_nodes(n.fields[1])
         if res == '':
@@ -8831,6 +8831,8 @@ class Gen:
             self.emit(f'{c} = call double @tomato_clock()')
             return self.bf_plain(c)
         if name == 'sleep' and res == '':
+            if len(n.fields[2].items) > 0:
+                raise CompileError(f"'{name}' does not take keyword arguments", n.line)
             raise CompileError("sleep() is async, so it must be awaited\nwrite: await sleep(seconds)  inside an async def", n.line)
         if name == '_http_wait' and res == '':
             raise CompileError("_http_wait() is async, so it must be awaited\nwrite: await _http_wait(handle)  inside an async def", n.line)

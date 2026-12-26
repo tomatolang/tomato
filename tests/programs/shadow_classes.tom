@@ -56,8 +56,23 @@ const hash = 'seed'
 def add(s: sum) -> int:
     return s.total() + open
 
+class input:
+    value: int
+
+    @init
+    def make(self, x: int):
+        self.value = x
+
+class sleep:
+    value: int
+
+    @init
+    def make(self, x: int, y: int = 2):
+        self.value = x - y
+
 @main
 def main():
+    print(input(x=3).value, sleep(y=1, x=6).value)
     r = range(3, 8)
     print(r.len(), r.print(), r.lo)
     print(AssertionError().message, ValueError().code)
