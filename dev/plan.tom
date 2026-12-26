@@ -206,6 +206,7 @@ export def build(fast: bool) -> Plan:
     p.section('== sort: the heapsort fallback gives the same results ==')
     p.reg('t', 'rest', ['t_sort_fallback'])
     p.section('== descriptor wait lifecycle ==')
+    p.reg('t', 'rest', ['t_file_switch'])
     p.reg('t', 'rest', ['t_fd_wait'])
     p.reg('t', 'rest', ['t_island_runtime'])
     p.reg('t', 'cli', ['t_island_scheduler'])

@@ -3111,27 +3111,32 @@ static void plus_forget(FILE *f) {
         if (plus_files[k].f == f) { plus_files[k] = plus_files[--plus_count]; return; }
 }
 /* the file is going to do what (1 reading, 2 writing); a seek in place first when it did the other thing last */
-static void file_switch(FILE *f, int what) {
+static int file_switch(FILE *f, int what) {
     for (int64_t k = 0; k < plus_count; k++)
         if (plus_files[k].f == f) {
-            if (plus_files[k].last != 0 && plus_files[k].last != what) fseek(f, 0, SEEK_CUR);
+            if (plus_files[k].last != 0 && plus_files[k].last != what) {
+                errno = 0;
+                if (fseek(f, 0, SEEK_CUR) != 0) return errno ? errno : EIO;
+            }
             plus_files[k].last = what;
-            return;
+            break;
         }
+    return 0;
 }
-static void file_to_reading(FILE *f) { if (plus_count > 0) file_switch(f, 1); }
-static void file_to_writing(FILE *f) { if (plus_count > 0) file_switch(f, 2); }
 
-static WORKER_LOCAL int read_errno;
+static WORKER_LOCAL int read_errno, write_errno;
+static int file_to_reading(FILE *f) { return plus_count > 0 && (read_errno = file_switch(f, 1)) != 0; }
+static int file_to_writing(FILE *f) { return plus_count > 0 && (write_errno = file_switch(f, 2)) != 0; }
+
 /* read() gives the rest of the file, or NULL when the read fails (a directory, say) */
 void *tomato_file_read(void *fo) {
     FILE *f = ((File *)fo)->f;
+    if (file_to_reading(f)) return NULL;
     char buf[4096];
     int64_t cap = 4096, len = 0;
     char *out = malloc((size_t)cap);
     size_t got;
     if (!out) out_of_memory();
-    file_to_reading(f);
     errno = 0;
     while ((got = fread(buf, 1, sizeof buf, f)) > 0) {
         if (len + (int64_t)got > cap) { cap = (len + (int64_t)got) * 2; out = realloc(out, (size_t)cap); if (!out) out_of_memory(); }
@@ -3150,12 +3155,12 @@ void *tomato_file_read(void *fo) {
 static WORKER_LOCAL int file_read_failed;
 static void *file_line(void *fo, int at_end_null) {
     FILE *f = ((File *)fo)->f;
+    file_read_failed = file_to_reading(f);
+    if (file_read_failed) return NULL;
     int64_t cap = 128, len = 0;
     char *out = malloc((size_t)cap);
     int c;
     if (!out) out_of_memory();
-    file_read_failed = 0;
-    file_to_reading(f);
     errno = 0;
     while ((c = getc(f)) != EOF) {
         if (len + 1 > cap) { cap *= 2; out = realloc(out, (size_t)cap); if (!out) out_of_memory(); }
@@ -3187,11 +3192,10 @@ void *tomato_file_read_error(void) {
 /* write and close report failure (a full disk, a closed pipe, a permission): they return 0, or 1 with the reason kept
  * for tomato_file_write_error, and the compiled code raises the IOError. A failed fwrite may have buffered nothing and
  * a buffered one fails only when the buffer is flushed, so the close (and any later write) can report it. */
-static WORKER_LOCAL int write_errno;
 int tomato_file_write(void *fo, void *s) {
     FILE *f = ((File *)fo)->f;
     size_t n = (size_t)((Str *)s)->bytes;
-    file_to_writing(f);
+    if (file_to_writing(f)) return 1;
     errno = 0;
     if (n > 0 && fwrite(((Str *)s)->data, 1, n, f) != n) { write_errno = errno ? errno : EIO; return 1; }
     return 0;
@@ -13169,7 +13173,7 @@ void *tomato_file_error(void *path, int64_t code) {
 int tomato_file_writelines(void *fo, void *lines) {
     FILE *f = ((File *)fo)->f;
     List *l = lines;
-    file_to_writing(f);
+    if (file_to_writing(f)) return 1;
     errno = 0;
     for (int64_t k = 0; k < l->len; k++) {
         Str *s = LIST_SLOT(l, k, Str *);

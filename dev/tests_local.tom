@@ -10,10 +10,12 @@ from tests_cli import tom, head
 
 # the tests (t_NAME) that this module has
 export def names() -> list[str]:
-    return ['t_fd_wait', 't_island_runtime', 't_island_scheduler', 't_async_value_islands', 't_tty_slots', 't_socket_many', 't_socket_lookup_async', 't_sqlite3', 't_sqlite3_detach', 't_file_read_gate', 't_input_concurrent', 't_input_timer', 't_input_fair', 't_sleep_clock', 't_pkg_scripts', 't_release_versions', 't_release_resume', 't_release_build', 't_benchmark', 't_requests', 't_release_pkg']
+    return ['t_file_switch', 't_fd_wait', 't_island_runtime', 't_island_scheduler', 't_async_value_islands', 't_tty_slots', 't_socket_many', 't_socket_lookup_async', 't_sqlite3', 't_sqlite3_detach', 't_file_read_gate', 't_input_concurrent', 't_input_timer', 't_input_fair', 't_sleep_clock', 't_pkg_scripts', 't_release_versions', 't_release_resume', 't_release_build', 't_benchmark', 't_requests', 't_release_pkg']
 
 export async def run(r: Run, t: Test, rt_o: str) -> bool:
-    if t.func == 't_fd_wait':
+    if t.func == 't_file_switch':
+        await c_program(r, t, 'tests/file_switch.c', 'file_switch', 'file switch builds', 'failed update seeks preserve direction and data', 'file switch', True)
+    elif t.func == 't_fd_wait':
         await c_program(r, t, 'tests/fd_wait.c', 'fd_wait', 'descriptor wait lifecycle builds', 'descriptor wait lifecycle', 'descriptor wait lifecycle', False)
     elif t.func == 't_island_runtime':
         await c_program(r, t, 'tests/island_runtime.c', 'island_runtime', 'island runtime builds', 'island queues and cycle collection', 'island runtime', True)
