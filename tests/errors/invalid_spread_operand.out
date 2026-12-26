@@ -1,0 +1,5 @@
+error[E324]: the spread argument has type set[int], but a tuple or a list is expected
+ --> tests/errors/invalid_spread_operand.tom:7:11
+  |
+7 |     print(add(*xs))
+  |           ^^^^^^^^

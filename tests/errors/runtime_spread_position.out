@@ -1,0 +1,6 @@
+error[E774]: a positional argument cannot follow the spread of a list or a variable-length tuple
+ --> tests/errors/runtime_spread_position.tom:7:11
+  |
+7 |     print(add(*xs, 2))
+  |           ^^^^^^^^^^^
+  = help: put it before the spread, or pass it by name

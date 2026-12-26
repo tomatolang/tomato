@@ -1187,6 +1187,13 @@ Source: Davis's Dashboard message:
 - The compiler stops with “does not support … yet” on all of this.
 - Open: a tuple literal, tuples as ordinary values and types beyond `tuple[T]` (mixed item types), `*` and `**` at call sites to spread a tuple or dict, and the compiled form.
 
+### D39b — Positional spread from lists and variable-length tuples: accepted
+
+- Davis delegated the decision to his lead, who approved letting a spread bind fixed parameters and typed `*args`, with catchable `ValueError` for invalid runtime counts.
+- A direct call to a declared function or constructor accepts one spread. When the operand is a list or a variable-length tuple, it goes after the explicit positional arguments. Its items are read once at that point. Nested awaits are evaluated before the enclosing statement under D51a.
+- Spread items bind to the remaining fixed parameters up to the first one supplied by keyword. If they reach the end of the fixed parameters, typed `*args` takes the remainder when available. The element type must fit every position the spread can reach.
+- Compile errors cover a spread with no available position and a positional argument following a runtime-length spread. At runtime the spread must fill every required position in its range and fit within the available positions. A wrong count raises `ValueError` before keyword values are evaluated. Omitted optional positions use their defaults after keyword values are evaluated.
+
 ### D40a — type errors and constant failures are found before the program runs, in every function: accepted (reading to confirm)
 
 - Evidence: Davis was shown that the interpreter checked expression types while running (so `x: int = 3; x = "s"` failed only when that line ran) and that constant failures inside `if False:` were not rejected, and answered “fix”. I read it as making the interpreter obey D04a, D05x, D05ac, D05ag and D05ap: it must find these errors before running, wherever they are written.

@@ -1,0 +1,25 @@
+before:item:after:before/item/after
+keyword:default:a1/default/keyword
+42 inferred
+x/y/z/kw x/B// before/second/extra,x,y,z/
+('x', 2) ('prefix', 3)
+2 3 4
+2 2 inferred
+x/named//kw
+3626777458843887524118528
+7253554917687775048237056
+7253554917687775048237057
+False/True/(False, True) False/True/()
+255128
+1.5/1.0000000000000001e+600/() 1.5/0.5/()
+6 0
+a1/b2/c3
+a1/b2/b2 ['a1']
+E773 the spread has the wrong number of items: 'describe' takes 1 to 2 here, but it has 0
+E773 the spread has the wrong number of items: 'describe' takes 1 to 2 here, but it has 3
+keyword
+keyword
+[1, 2, 3] [1, 2]
+a1/wait
+x/y
+default:a/default/b

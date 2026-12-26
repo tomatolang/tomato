@@ -8,9 +8,6 @@
 - Make the runtime's multi-worker socket path scale
   Make the runtime's multi-worker socket path scale. The frozen-app server does 31k req/s on 1 thread, 18k on 2 and 40k on 8, where Go does 35k → 95k; even a bare socket echo server scales the same way. Profile the cross-island descriptor waits and socket locks, then measure against Go at 1, 2, 4 and 8.
   Source: [HTTP server in std](byre-app://task/tskidsIE48JXTD?server=https://byre-biggie-davis.tailcecab.ts.net)
-- Spread positional arguments from a list or variable-length tuple
-  Fixed-length tuples can expand into direct calls with `f(*pair)`. Support runtime-length operands once the rules for argument counts, default parameters and variadic calls are decided.
-  Source: [Add missing Python lookalikes](byre-app://task/tsknNvnrvmWxib?server=https://byre-biggie-davis.tailcecab.ts.net)
 - Let the client install large registry seeds that have no `hash`
   The service leaves `hash` out of an index entry when it did not compute one, by default for a seed over 500 files, and gives only git's `tree` id (`service/src/registry/tree.ts`, `service/src/settings.ts`). The client drops any version without a `hash` (`compiler/src/index.tom`, near line 497), so such a seed can be published but not installed. Accept `tree` alone and check it with git, as D177a in `docs/registry.md` describes.
   Source: [Reconcile Seeds service TODO](byre-app://task/tskoVB7CjoIGq6?server=https://byre-biggie-davis.tailcecab.ts.net)

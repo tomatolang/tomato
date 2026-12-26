@@ -8970,20 +8970,51 @@ class Gen:
         self.mod.cur = saved
         self.mod.tvars = saved_vars
         binds: dict[str, str] = {}
+        # Every extra positional matches the same *args element pattern, whether written
+        # separately, unpacked from a fixed tuple or supplied by a runtime-length spread.
+        rest = -1
+        nfixed = len(params)
+        for j, param in enumerate(params):
+            if param.fields[3].tag == 's' and param.fields[3].text != '':
+                nfixed = j
+                if param.fields[3].text == '*':
+                    rest = j
+                    patterns[j] = elem_of(patterns[j])
+                break
         k = 0
         for a in args:
             if a.kind == 'Spread':
-                for ty in self.spread_types(self.arg_type(val_node(a.fields[0])), a.line):
-                    if k < len(patterns) and '$' in patterns[k]:
+                spread_type = self.arg_type(val_node(a.fields[0]))
+                if is_list(spread_type) and not is_optional(spread_type):
+                    # A named fixed parameter ends the range the spread can reach (D39b).
+                    item = elem_of(spread_type)
+                    while k < nfixed:
+                        named = False
+                        for kv0 in keywords:
+                            if params[k].fields[0].text == kv0.items[0].text:
+                                named = True
+                                break
+                        if named:
+                            break
+                        if '$' in patterns[k]:
+                            self.mod.unify(patterns[k], item, binds)
+                        k += 1
+                    if k == rest and '$' in patterns[k]:
+                        self.mod.unify(patterns[k], item, binds)
+                    continue
+                for ty in self.spread_types(spread_type, a.line):
+                    if (k < nfixed or k == rest) and '$' in patterns[k]:
                         self.mod.unify(patterns[k], ty, binds)
-                    k += 1
+                    if k < nfixed:
+                        k += 1
             else:
-                if k < len(patterns) and '$' in patterns[k]:
+                if (k < nfixed or k == rest) and '$' in patterns[k]:
                     self.mod.unify(patterns[k], self.arg_type(a), binds)
-                k += 1
+                if k < nfixed:
+                    k += 1
         for kv in keywords:
-            for j, param in enumerate(params):
-                if param.fields[0].text == kv.items[0].text and '$' in patterns[j]:
+            for j in range(nfixed):
+                if params[j].fields[0].text == kv.items[0].text and '$' in patterns[j]:
                     self.mod.unify(patterns[j], self.arg_type(val_node(kv.items[1])), binds)
         out: list[str] = []
         for tp in tparams:
@@ -9062,7 +9093,7 @@ class Gen:
             if len(options) > 1 and len(args) > len(params):
                 continue         # this overload takes fewer arguments than the call has
             try:
-                found = self.infer_targs(option, params, args, line, keywords if g.kind == 'ClassDef' else [])
+                found = self.infer_targs(option, params, args, line, keywords)
                 return [option] + found
             catch CompileError as e:
                 if k == 0:
@@ -9929,9 +9960,113 @@ class Gen:
     def spread_types(self, ty: str, line: int) -> list[str]:
         if not is_mtuple(ty):
             what = 'the spread argument'
-            expected = 'a fixed-length tuple'
+            expected = 'a tuple or a list'
             raise CompileError(f'{what} has type {shown(ty)}, but {expected} is expected', line)
         return mtuple_items(ty)
+
+    # ---- the spread of a list or a variable-length tuple (D39b): how many arguments it gives is known when the program runs
+    def spread_item(self, sv: Ex, at: str) -> Ex:
+        # item `at` (a register or a number, known to be in range) of the list or tuple a call spreads, as a value of its own
+        datap = self.tmp('datap')
+        self.emit(f'{datap} = getelementptr {{ i64, i64, i64, i64, ptr }}, ptr {sv.reg}, i32 0, i32 4')
+        data = self.tmp('data')
+        self.emit(f'{data} = load ptr, ptr {datap}')
+        addr = self.tmp('addr')
+        self.emit(f'{addr} = getelementptr {item_llvm(item_width(sv.ty))}, ptr {data}, i64 {at}')
+        e = ex(self.load_item(sv.ty, addr, 'item'), elem_of(sv.ty))
+        self.retain(e)
+        return e
+
+    def spread_count(self, info: FuncInfo, n: str, need: int, room: int, open_end: bool):
+        # the spread has n items (a register): fewer than the `need` parameters without a default it must fill, or more than the
+        # `room` parameters it may fill when no *args takes the rest (open_end), is a ValueError that names both numbers
+        low = ''
+        if need > 0:
+            low = self.tmp('few')
+            self.emit(f'{low} = icmp slt i64 {n}, {need}')
+        bad = low
+        if not open_end:
+            bad = self.tmp('many')
+            self.emit(f'{bad} = icmp sgt i64 {n}, {room}')
+            if low != '':
+                high = bad
+                bad = self.tmp('badcount')
+                self.emit(f'{bad} = or i1 {low}, {high}')
+        if bad == '':
+            return
+        if self.bail != '':
+            self.bail_if(bad)                 # the general copy raises the error
+            return
+        span = f'{need} to {room}'
+        if open_end:
+            span = f'at least {need}'
+        elif need == room:
+            span = str(need)
+        head = 'the spread has the wrong number of items'
+        start = self.mod.intern(head + ": '" + info.name + "' takes " + span + ' here, but it has ')
+        stop = self.label('stop')
+        ok = self.label('ok')
+        self.cold_br(bad, stop, ok, True)
+        self.place(stop)
+        tagged = self.tag_small(n)
+        count = self.tmp('counttext')
+        self.emit(f'{count} = call ptr @tomato_int_str(i64 {tagged.reg})')
+        text = self.tmp('spreadtext')
+        self.emit(f'{text} = call ptr @tomato_str_concat(ptr {start}, ptr {count})')
+        self.emit(f'call void @tomato_release(ptr {count})')
+        self.raise_here('ValueError', text, True, self.mod.error_id(self.mod.error_kind(head)))
+        self.place(ok)
+
+    def spread_maybe(self, info: FuncInfo, sv: Ex, n: str, pi: int, at: int, line: int) -> Ex:
+        # Hold an owned item or an empty placeholder. The caller can release either on a failed keyword or default expression.
+        ty = info.ptypes[pi]
+        take = self.label('spreadtake')
+        skip = self.label('spreadskip')
+        got = self.label('spreadgot')
+        done = self.label('spreaditem')
+        has = self.tmp('has')
+        self.emit(f'{has} = icmp sgt i64 {n}, {at}')
+        self.cond_br(has, take, skip)
+        self.place(take)
+        v = self.spread_item(sv, str(at))
+        v = self.owned(self.want(self.whole_for_float(v, info, ty), ty, line, 'argument ' + str(pi + 1) + " of '" + info.name + "' (the parameter '" + info.pnames[pi] + "')"))
+        self.br(got)                    # the conversion may add blocks
+        self.place(got)
+        self.br(done)
+        self.place(skip)
+        self.br(done)
+        self.place(done)
+        res = self.tmp('spreadarg')
+        zero = '0.0' if ty == 'f64' else zero_of(ty)
+        self.emit(f'{res} = phi {llvm_type(ty)} [{v.reg}, %{got}], [{zero}, %{skip}]')
+        return ret_ex(res, ty)
+
+    def spread_rest(self, info: FuncInfo, t: str, extra: list[Ex], sv: Ex, n: str, start: int, line: int) -> Ex:
+        # the *args tuple of a call that ends in a spread: the extra arguments written before it, then its items from `start` on
+        rest = self.build_tuple(t, extra)
+        self.hold(rest)
+        at = self.hidden_slot('spreadat')
+        self.emit(f'store i64 {start}, ptr {at}')
+        head = self.label('spreadhead')
+        body = self.label('spreadbody')
+        done = self.label('spreaddone')
+        self.br(head)
+        self.place(head)
+        i = self.tmp('i')
+        self.emit(f'{i} = load i64, ptr {at}')
+        more = self.tmp('more')
+        self.emit(f'{more} = icmp slt i64 {i}, {n}')
+        self.cond_br(more, body, done)
+        self.place(body)
+        v = self.spread_item(sv, i)
+        v = self.owned(self.want(v, elem_of(t), line, 'an extra argument of ' + info.name))
+        self.push_item(rest.reg, t, v)
+        nx = self.tmp('next')
+        self.emit(f'{nx} = add i64 {i}, 1')
+        self.emit(f'store i64 {nx}, ptr {at}')
+        self.br(head)
+        self.place(done)
+        return rest
 
     def bind_positional(self, info: FuncInfo, nfixed: int, slots: list[Ex], extra: list[Ex], k: int, value: Ex, line: int):
         if k < nfixed:
@@ -9948,7 +10083,7 @@ class Gen:
         # a function, or a method when `receiver` holds the object; the callee only borrows its arguments
         nfixed = len(info.ptypes) - info.stars
         required = nfixed - len(info.defaults)
-        if len(args) > nfixed and not info.has_varargs:
+        if len(args) > nfixed and not info.has_varargs and (len(args) != nfixed + 1 or args[-1].kind != 'Spread'):
             raise CompileError("'" + info.name + "' takes " + plural(nfixed, 'argument') + ', but ' + str(len(args)) + ' given', line)
         values: list[Ex] = []
         held_before = len(self.held)
@@ -9967,9 +10102,60 @@ class Gen:
         for d0 in info.defaults:
             around.append(d0)
         nargs = len(args)
-        for a in args:
+        spread_len = ''             # the length of a spread list or variable-length tuple, read once where the spread stands
+        spread_first = 0            # the parameter its first item goes to
+        spread_held: dict[int, int] | None = None  # parameter index to the held item that may need a default
+        spread_source = ex('', '')
+        spread_tuple = ex('', '')   # the *args tuple, when the spread built it
+        tuple_value = ex('', '')
+        for ai, a in enumerate(args):
             if a.kind == 'Spread':
                 tuple_value = self.expr(val_node(a.fields[0]))
+            if a.kind == 'Spread' and is_list(tuple_value.ty) and not is_optional(tuple_value.ty):
+                # a list or a tuple of any length (D39b): its items are read here, once, and go to the parameters that follow
+                sv = tuple_value
+                if ai + 1 < len(args):
+                    raise CompileError('a positional argument cannot follow the spread of a list or a variable-length tuple\nput it before the spread, or pass it by name', args[ai + 1].line)
+                spread_first = k if k < nfixed else nfixed
+                cut = nfixed            # the spread fills the parameters up to the first one a keyword argument names
+                for kv1 in keywords:
+                    for pj in range(spread_first, cut):
+                        if info.pnames[pj] == kv1.items[0].text:
+                            cut = pj
+                            break
+                into_rest = info.has_varargs and cut == nfixed
+                if cut == spread_first and not into_rest:
+                    raise CompileError("'" + info.name + "' has no parameter left for the spread to fill\nremove the spread, or pass fewer arguments before it", a.line)
+                need = 0
+                if required > spread_first:
+                    need = (required if required < cut else cut) - spread_first
+                optional_items: dict[int, int] = {}
+                spread_held = optional_items
+                held_spread = len(self.held)
+                self.hold(sv)
+                spread_len = self.list_len(sv)
+                self.spread_count(info, spread_len, need, cut - spread_first, into_rest)
+                item = elem_of(sv.ty)
+                if sv.ty.startswith('list[') and is_class(item) and self.mod.has_op(item[1:], 'bitarray'):
+                    # An implicit @bitarray conversion may run code that mutates the source list.
+                    copy = self.tmp('spreadcopy')
+                    self.emit(f'{copy} = call ptr @tomato_list_slice(ptr {sv.reg}, i64 0, i64 0, i64 1, i32 0, i32 {list_flags(sv.ty)})')
+                    self.release(sv)
+                    sv = ex(copy, sv.ty)
+                    self.held[held_spread] = sv
+                spread_source = sv
+                for pj in range(spread_first, cut):
+                    if pj < required:
+                        self.bind_positional(info, nfixed, slots, extra, pj, self.spread_item(sv, str(pj - spread_first)), line)
+                    else:
+                        optional_items[pj] = len(self.held)
+                        self.hold(self.spread_maybe(info, sv, spread_len, pj, pj - spread_first, line))
+                if into_rest:
+                    if len(extra) > 0:
+                        # With extra positionals there are no fixed positions left. The tuple takes ownership of the extras.
+                        self.held = self.held[:held_spread - len(extra)] + self.held[held_spread:]
+                    spread_tuple = self.spread_rest(info, info.ptypes[nfixed], extra, sv, spread_len, cut - spread_first, line)
+            elif a.kind == 'Spread':
                 items = self.spread_types(tuple_value.ty, a.line)
                 nargs += len(items) - 1
                 if nargs > nfixed and not info.has_varargs:
@@ -10019,7 +10205,31 @@ class Gen:
             else:
                 raise CompileError(f"'{info.name}' has no parameter named '{kname}'", line)
         for pi in range(nfixed):               # the caller supplies the defaults it left out (D19c)
-            if slots[pi].ty == '':
+            if spread_held is not None and pi in spread_held:
+                held_at = spread_held[pi]
+                spread_item = self.held[held_at]
+                ty = info.ptypes[pi]
+                have = self.label('spreadhave')
+                short = self.label('spreadshort')
+                filled = self.label('spreadfilled')
+                done = self.label('spreadarg')
+                has = self.tmp('has')
+                self.emit(f'{has} = icmp sgt i64 {spread_len}, {pi - spread_first}')
+                self.cond_br(has, have, short)
+                self.place(short)
+                v = self.expr(info.defaults[pi - required], ty)
+                v = self.owned(self.want(v, ty, line, 'the default of argument ' + str(pi + 1) + " of '" + info.name + "'"))
+                self.br(filled)
+                self.place(filled)
+                self.br(done)
+                self.place(have)
+                self.br(done)
+                self.place(done)
+                got = self.tmp('spreadarg')
+                self.emit(f'{got} = phi {llvm_type(ty)} [{spread_item.reg}, %{have}], [{v.reg}, %{filled}]')
+                slots[pi] = ret_ex(got, ty)
+                self.held[held_at] = slots[pi]
+            elif slots[pi].ty == '':
                 if pi < required:
                     raise CompileError(f"'{info.name}' needs a value for '{info.pnames[pi]}'", line)
                 v = self.expr(info.defaults[pi - required], info.ptypes[pi])
@@ -10028,7 +10238,11 @@ class Gen:
                 self.hold(v)
             values.append(slots[pi])
         self.drop_held(held_before)
-        if info.has_varargs:
+        if spread_source.ty != '':
+            self.release(spread_source)
+        if spread_tuple.ty != '':
+            values.append(spread_tuple)
+        elif info.has_varargs:
             values.append(self.build_tuple(info.ptypes[nfixed], extra))
         if info.has_kwargs:
             values.append(self.build_kwargs(info.ptypes[-1], extra_names, extra_values))
@@ -15891,7 +16105,7 @@ def check_param_defaults(mod: Mod, info: FuncInfo):
     g.mod = mod
     g.owner = info.owner
     g.fname = trace_name(info)
-    required = len(info.ptypes) - len(info.defaults)
+    required = len(info.ptypes) - info.stars - len(info.defaults)
     for k, d in enumerate(info.defaults):
         pi = required + k
         if info.ptypes[pi] == 'File':

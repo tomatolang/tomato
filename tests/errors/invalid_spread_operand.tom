@@ -1,0 +1,7 @@
+def add(x: int, y: int) -> int:
+    return x + y
+
+@main
+def main():
+    xs: set[int] = {1, 2}
+    print(add(*xs))

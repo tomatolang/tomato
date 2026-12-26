@@ -26,6 +26,7 @@ none (`docs/releasing.md`, Compatibility). When the Unicode version behind the t
 
 - `any` and `all` accept an `Iterator[bool]` as well as a `list[bool]`, so `any(x < 0 for x in xs)` works without
   building a list. They stop at the item that decides the answer.
+- Spread a list or variable-length tuple into a direct call with `f(*xs)` (D39b). Items can fill fixed parameters, with defaults for omitted optional positions, and feed typed `*args`. A wrong item count raises a catchable `ValueError`.
 
 ### Errors
 

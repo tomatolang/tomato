@@ -1497,7 +1497,7 @@ export class Parser:
                         if self.is_op('*'):
                             star = self.adv()
                             if spread:
-                                raise ParseError('a call can spread only one fixed-length tuple', star.line, star.col)
+                                raise ParseError('a call can have only one spread argument', star.line, star.col)
                             spread = True
                             args.append(self.span(mk('Spread', star.line, [vn(self.expr())]), star))
                         else:

@@ -1,0 +1,6 @@
+error[E775]: 'add' has no parameter left for the spread to fill
+ --> tests/errors/runtime_spread_no_room.tom:7:11
+  |
+7 |     print(add(*xs, x=2, y=3))
+  |           ^^^
+  = help: remove the spread, or pass fewer arguments before it

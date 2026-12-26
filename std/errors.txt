@@ -757,7 +757,7 @@ ValueError the stream is done: write after done()
 ValueError this request already has a stream
 HTTPError the handler started a stream and then gave another response or failed (the server closes the connection)
 CompileError a value of type {} may be None where {} is needed
-CompileError a call can spread only one fixed-length tuple
+CompileError a call can have only one spread argument
 CompileError a generator must yield a value
 CompileError enumerate() takes an iterable and an optional start index
 CompileError zip() takes two or more iterables and no keyword arguments
@@ -770,3 +770,6 @@ CompileError an initializer must keep its original 'self'
 CompileError an initializer that sets fields needs 'self' as its first parameter
 ConfigError {}: a version is NOT in the registry's transparency log: the proof for its entry does not lead to the root this computer accepted, or its place is beyond the log (tomato seed verify OWNER/NAME@VERSION)
 ConfigError {}: a version's place in the registry's transparency log could not be checked: the registry publishes no log, the version has no place in it, or there is no stored proof and no network (tomato seed verify OWNER/NAME@VERSION ends with status 3)
+ValueError the spread has the wrong number of items
+CompileError a positional argument cannot follow the spread of a list or a variable-length tuple
+CompileError '{}' has no parameter left for the spread to fill

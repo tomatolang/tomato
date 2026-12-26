@@ -90,13 +90,13 @@ function value 'f' is async, so a call of it must be awaited or started"). A pla
 expected is E728, an async lambda where a plain `fn(...)` is expected is E727, `async` not followed by a lambda in an
 expression is E729, and `await` inside a plain lambda is E109 with a help line that says to make the lambda async. An
 `async def` that yields statuses still has no function type (E110, whose help line now says which async functions are
-values). E324 explains the mismatch between `fn(...)` and `async fn(...)`: use a plain callback for callers that invoke it directly, or use an async callback for callers that await it. An async lambda such as `async x -> f(x)` can call a plain function to satisfy an async callback parameter. E207 shows how to make the enclosing function async when a plain function calls `input()`.
+values). E324 explains the mismatch between `fn(...)` and `async fn(...)`: use a plain callback for callers that invoke it directly, or use an async callback for callers that await it. An async lambda such as `async x -> f(x)` can call a plain function to satisfy an async callback parameter.
 
 A read such as `f = box.double` can bind an instance method into a function value. A private method can only be bound inside
 its own class (E280). A missing member still produces E114, and generators, variadic methods and async methods with `yields`
 give E110 when used as values.
 
-Constructor keyword errors use the argument diagnostics of ordinary calls. An unknown keyword is E116, including an unknown option to `print()`. Spreading a list or a variable-length tuple gives E324. Write a fixed-length type such as `tuple[int, int]` for the values you want to pass with `f(*pair)`. E207 applies to bare `input()` in an async function. In a plain function, the same call blocks and raises `EOFError` when input runs out.
+Constructor keyword errors use the argument diagnostics of ordinary calls. An unknown keyword is E116, including an unknown option to `print()`. A list or variable-length tuple spread with the wrong item count raises a catchable `ValueError` (E773). Its message gives the accepted count or range and the actual count. A positional argument after a runtime-length spread is E774. A spread with no parameter left to fill is E775. An operand of an unsupported type or a spread item type incompatible with a parameter gives E324. E207 applies to bare `input()` in an async function. In a plain function, the same call blocks and raises `EOFError` when input runs out.
 
 A module constant (D181a) is checked where it is written: one that uses a call, a comprehension or a lambda (E697), a name that is not a constant (E700), or a type a constant cannot have (E701) is a compile error, and so are constants that use each other (E698, naming them) and a change to a constant or an item of it (E699). The constants of the program's own file are checked even when nothing reads them. An error while a constant is worked out, before the entry point runs, is reported like an uncaught error, at the line of the constant.
 

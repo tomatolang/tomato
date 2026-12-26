@@ -3,5 +3,5 @@ def add(x: int, y: int) -> int:
 
 @main
 def main():
-    xs: tuple[int, ...] = (1, 2)
+    xs = [1, 2, 3]
     print(add(*xs))
