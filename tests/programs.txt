@@ -107,6 +107,7 @@ sort_cmp_native
 sort_field
 alloc_pool
 str_fast
+str_long_search
 cache_lru
 cache_multi
 memoize

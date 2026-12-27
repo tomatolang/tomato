@@ -1,0 +1,35 @@
+def check_width(width: int):
+    sep = 'a' * (width - 2) + chr(0) + 'a'
+    head = '界😀' + 'a' * 700
+    middle = '終' + 'a' * 400
+    tail = chr(0) + '後'
+    text = head + sep + middle + sep + tail
+    first = len(head)
+    second = first + len(sep) + len(middle)
+
+    print(width, text.find(sep), text.find(sep, first + 1), text.find(sep, 2, first + width))
+    print(text.find(sep, 2, first + width - 1), text.find(sep, -width - len(tail), -len(tail)))
+    print(text.count(sep), text.count(sep, first + 1, -len(tail)), text.count(sep, second, -len(tail) - 1))
+    sep_bytes = sep.encode()
+    text_bytes = text.encode()
+    head_bytes = head.encode()
+    print(sep in text, sep in head, sep_bytes in text_bytes, sep_bytes in head_bytes)
+    print(text.replace(sep, '✓') == head + '✓' + middle + '✓' + tail)
+    print(text.split(sep) == [head, middle, tail], text.split(sep, 1) == [head, middle + sep + tail])
+    print(head.replace(sep, '✓') == head, head.split(sep) == [head])
+
+@main
+def main():
+    for width in [255, 256, 257]:
+        check_width(width)
+    # The needle is short in characters and long in bytes, with overlapping periodic matches.
+    periodic = 'é😀' * 64
+    almost = 'é😀' * 63 + 'é界'
+    text = almost + periodic + 'é😀'
+    print(text.find(periodic), text.find(periodic, len(almost) + 1), text.count(periodic))
+    print(text.replace(periodic, '') == almost + 'é😀', text.split(periodic) == [almost, 'é😀'])
+    dense = ('a' + chr(0) + 'bc') * 600
+    short = 'a' + chr(0) + 'bc'
+    print(dense.find(short, 1), dense.count(short, 1, -1), short in dense)
+    print(len(dense.split(short)), dense.replace(short, 'é') == 'é' * 600)
+    print(dense.find('', len(dense), len(dense)), dense.count('', 1, 3), '' in dense)

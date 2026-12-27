@@ -1099,14 +1099,92 @@ static int64_t byte_to_char(Str *s, int64_t byte) {
     return seen;
 }
 
+/* Start and period of the maximal suffix in one of the Two-Way algorithm's two byte orders. */
+static size_t maximal_suffix(const unsigned char *needle, size_t length, int reverse, size_t *period) {
+    size_t split = 0, candidate = 0, matched = 1;
+    *period = 1;
+    while (matched < length - candidate) {
+        unsigned char a = needle[split + matched - 1], b = needle[candidate + matched];
+        if (a == b) {
+            if (matched == *period) { candidate += *period; matched = 1; }
+            else matched++;
+        } else if ((a > b) != reverse) {
+            candidate += matched;
+            matched = 1;
+            *period = candidate + 1 - split;
+        } else {
+            split = ++candidate;
+            matched = *period = 1;
+        }
+    }
+    return split;
+}
+
+static const char *find_bytes_two_way(const char *p, const char *last, const char *needle, size_t length) {
+    const unsigned char *pattern = (const unsigned char *)needle;
+    size_t period, reverse_period;
+    size_t split = maximal_suffix(pattern, length, 0, &period);
+    size_t reverse_split = maximal_suffix(pattern, length, 1, &reverse_period);
+    if (reverse_split > split) { split = reverse_split; period = reverse_period; }
+
+    size_t overlap = 0;
+    if (period <= length - split && memcmp(needle, needle + period, split) == 0) {
+        overlap = length - period;   /* a period shift preserves this many already matched bytes */
+    } else {
+        size_t right = length - split;
+        period = split > right ? split : right + 1;
+    }
+
+    size_t known = 0;
+    while (p <= last) {
+        /* With no remembered prefix, a mismatch at the split would shift by one. Skip such starts in bulk. */
+        if (!known && p[split] != needle[split]) {
+            const char *anchor = memchr(p + split + 1, pattern[split], (size_t)(last - p));
+            if (!anchor) return NULL;
+            p = anchor - split;
+        }
+        size_t i = split > known ? split : known;
+        while (i < length && p[i] == needle[i]) i++;
+        if (i < length) {
+            p += i - split + 1;       /* mismatch in the right half */
+            known = 0;
+        } else {
+            i = split;
+            while (i > known && p[i - 1] == needle[i - 1]) i--;
+            if (i <= known) return p;
+            p += period;             /* right half matched, left half differed */
+            known = overlap;
+        }
+    }
+    return NULL;
+}
+
+/* Keep the common quick hit and rare-first-byte cases cheap. Eight failed comparisons cost O(length);
+ * Two-Way then bounds the remaining search to linear work and constant space. */
+NOINLINE static const char *find_long_bytes(const char *p, const char *end, const char *needle, size_t length) {
+    const char *last = end - length;
+    for (int attempts = 0; attempts < 8 && p <= last; attempts++) {
+        p = memchr(p, (unsigned char)needle[0], (size_t)(last - p + 1));
+        if (!p) return NULL;
+        if (memcmp(p + 1, needle + 1, length - 1) == 0) return p;
+        p++;
+    }
+    return p <= last ? find_bytes_two_way(p, last, needle, length) : NULL;
+}
+
 /* The byte offset of the first occurrence of n that starts at or after `from` and ends by byte `end`, or -1. Bounding the search
- * by `end` keeps a find in a window (str.find(sub, start, end), std/re's search with endpos) from reading the rest of the text. */
-static int64_t find_bytes_in(Str *h, Str *n, int64_t from, int64_t end) {
+ * by `end` keeps a find in a window (str.find(sub, start, end), std/re's search with endpos) from reading the rest of the text.
+ * Inline the short search at its callers, especially the loop that counts dense matches. */
+ALWAYS static inline int64_t find_bytes_in(Str *h, Str *n, int64_t from, int64_t end) {
     if (end > h->bytes) end = h->bytes;
     if (n->bytes == 0) return from <= end ? from : -1;
     if (from < 0 || from + n->bytes > end) return -1;
     if (n->bytes == 1) {                  /* one byte: memchr scans a word at a time */
         const char *p = memchr(h->data + from, n->data[0], (size_t)(end - from));
+        return p ? p - h->data : -1;
+    }
+    if (__builtin_expect(n->bytes >= 256, 0)) {
+        const char *p = find_long_bytes(h->data + from, h->data + end, n->data, (size_t)n->bytes);
         return p ? p - h->data : -1;
     }
     /* memchr finds each place the first byte occurs a word at a time; only those are compared */
