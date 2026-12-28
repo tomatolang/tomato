@@ -36,7 +36,8 @@ def compile_to(flags: list[str], out: str, source: str, scratch: str) -> bool:
 
 # The path of the compiled runtime for these flags (ext: o, or bc for bitcode), or '' when it cannot be had (the caller then links the source).
 export def runtime_object(fallback: str, ext: str, source: str, flags: list[str]) -> str:
-    here = fallback + '/runtime.' + ext
+    # The copy to link is a .o even when it holds bitcode: clang takes a .bc argument for a source and optimizes it a second time in every link.
+    here = fallback + '/runtime.o'
     off = os.getenv('TOMATO_CACHE')
     if off is not None and off == 'off':
         return here if compile_to(flags, here, source, fallback) else ''

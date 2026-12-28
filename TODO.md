@@ -10,3 +10,6 @@
 - Align seed detail API `install` with the public page
   In service/test/unit/seeds-publication.test.ts publish only demo/preview@1.0.0-pre.1 and assert GET /api/v1/seeds/demo/preview and /seeds/demo/preview both give `tomato seed add demo/preview@1.0.0-pre.1`. After signing 1.0.0 expect bare `tomato seed add demo/preview`. After signing yanks for both expect no command on either surface. Document the empty API representation in service/API.md.
   Source: [Seeds end-to-end review](byre-app://task/tskGLOYqmOntgx?server=https://byre-biggie-davis.tailcecab.ts.net)
+- Compile the C runtime at the same time as the program on cold builds
+  When the compiled runtime is not in the cache (first build after an install or update, or TOMATO_CACHE=off), `tomato build` compiles runtime/tomato_rt.c alone for 3.6 to 5 s before it starts the program's clang jobs (traced on dev/test.tom: runtime 0.3 to 5.1 s, the four parts 5.4 to 11.6 s). Start the runtime compile alongside the program compile in cli_build.tom's link and link_parts and keep the cache key and publish rules of cli_rtcache.tom. Expected: about 4 to 5 s off a cold large debug build and 0.4 to 0.7 s off a cold small one. Measure with TOMATO_CACHE=off, interleaved against main.
+  Source: [Make Tomato compilation faster](byre-app://task/tsk5yEO5YRA53M?server=https://byre-biggie-davis.tailcecab.ts.net)

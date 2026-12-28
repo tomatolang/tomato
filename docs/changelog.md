@@ -57,6 +57,18 @@ none (`docs/releasing.md`, Compatibility). When the Unicode version behind the t
 - Initializers must assign fields without declared values on every successful path, including inherited fields (D12x).
   A const field can be assigned once by the declaring class's initializer on the object under construction (D12z).
 
+### Faster builds
+
+- `tomato run`, `build` and `test` hand clang only the functions a program can reach. Every program used to carry the
+  whole prelude and every function of each module it imports. This applies below 4 MiB of generated LLVM IR and not
+  with `--llvm` or a `.ll` program.
+- `--mode release` no longer optimizes the C runtime a second time in every link. The runtime kept in the cache was
+  given to clang under a `.bc` name, which clang compiles again; it is now linked as the LTO object it is.
+- The compiler itself is faster on large programs: looking up a function, method, class or name no longer scans every
+  one in the program, and a large `bytes` literal is no longer built one character at a time. Compiling Tomato's own
+  source takes about a tenth of the time it did, and a 19 MiB test runner about a third; the generated IR is the same,
+  byte for byte (`docs/performance.md`, "Compile time").
+
 ## 1.1.0 (draft)
 
 From 1.0.0, use `tomato update --minor` to upgrade. Plain `tomato update` stays on the 1.0 line.

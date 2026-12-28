@@ -1,0 +1,67 @@
+# used_functions of compiler/src/cli_parts.tom: which functions of a program's IR a build hands to clang.
+# dev/tests_more.tom copies the module beside this file before running `tomato test`.
+from cli_parts import used_functions
+from testing import assert_equal
+
+def ir(lines: list[str]) -> list[str]:
+    return lines + ['']
+
+const HEAD = ['; a comment', 'declare void @tomato_print(ptr)', '@tomato.offs.2 = private constant [1 x i32] [i32 0]']
+
+def function(name: str, body: list[str]) -> list[str]:
+    return [f'define i64 @{name}(i64 %a) {{', 'entry:'] + body + ['  ret i64 0', '}']
+
+@test.a_function_nothing_names_is_left_out
+def a_function_nothing_names_is_left_out():
+    used = function('tomato.used', [])
+    lost = function('tomato.lost', ['  call void @tomato_print(ptr null)'])
+    main = function('main', ['  %x = call i64 @tomato.used(i64 1)'])
+    assert_equal(used_functions(ir(HEAD + lost + used + main)), ir(HEAD + used + main))
+
+@test.a_function_is_kept_through_a_chain_of_calls
+def a_function_is_kept_through_a_chain_of_calls():
+    c = function('tomato.c', [])
+    b = function('tomato.b', ['  %x = call i64 @tomato.c(i64 1)'])
+    a = function('tomato.a', ['  store ptr @tomato.b, ptr %slot'])
+    main = function('main', ['  %x = call i64 @tomato.a(i64 1)'])
+    whole = ir(HEAD + c + b + a + main)
+    assert_equal(used_functions(whole), whole)
+
+@test.a_function_in_a_table_is_kept
+def a_function_in_a_table_is_kept():
+    method = function('tomato.m.2.text', [])
+    helper = function('tomato.helper', [])
+    table = ['@tomato.vt.2 = constant [1 x ptr] [ptr @tomato.m.2.text]']
+    main = function('main', [])
+    assert_equal(used_functions(ir(HEAD + method + helper + table + main)), ir(HEAD + method + table + main))
+
+@test.functions_that_only_name_each_other_are_left_out
+def functions_that_only_name_each_other_are_left_out():
+    a = function('tomato.a', ['  %x = call i64 @tomato.b(i64 1)'])
+    b = function('tomato.b', ['  %x = call i64 @tomato.a(i64 1)'])
+    main = function('main', [])
+    assert_equal(used_functions(ir(a + HEAD + b + main)), ir(HEAD + main))
+
+@test.a_name_that_starts_like_another_is_a_different_function
+def a_name_that_starts_like_another_is_a_different_function():
+    short = function('tomato.f', [])
+    long = function('tomato.f.resume', [])
+    main = function('main', ['  %x = call i64 @tomato.f.resume(i64 1)'])
+    assert_equal(used_functions(ir(short + long + main)), ir(long + main))
+
+@test.a_quoted_name_is_kept
+def a_quoted_name_is_kept():
+    odd = function('"tomato.odd name"', [])
+    main = function('main', ['  %x = call i64 @"tomato.odd name"(i64 1)'])
+    whole = ir(odd + main)
+    assert_equal(used_functions(whole), whole)
+
+@test.ir_of_another_shape_is_left_as_it_is
+def ir_of_another_shape_is_left_as_it_is():
+    lost = function('tomato.lost', [])
+    no_main = ir(HEAD + lost)
+    assert_equal(used_functions(no_main), no_main)
+    open_end = ir(lost + ['define i32 @main() {', 'entry:'])
+    assert_equal(used_functions(open_end), open_end)
+    twice = ir(lost + lost + function('main', []))
+    assert_equal(used_functions(twice), twice)

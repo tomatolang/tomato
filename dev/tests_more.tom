@@ -10,7 +10,7 @@ from tests_cli import cli_setup, tom, last_line, not_ok_lines, spy_env
 
 # the tests (t_NAME) that this module has
 export def names() -> list[str]:
-    return ['t_cli_contract', 't_cli_reserved_seeds', 't_foreign_reserved', 't_stdout_full', 't_registry_logic', 't_translog_logic', 't_cli_toolchain_logic', 't_sha256_file_speed', 't_cli_doctor', 't_cli_program']
+    return ['t_cli_contract', 't_cli_reserved_seeds', 't_foreign_reserved', 't_stdout_full', 't_registry_logic', 't_translog_logic', 't_cli_toolchain_logic', 't_cli_parts_logic', 't_sha256_file_speed', 't_cli_doctor', 't_cli_program']
 
 export async def run(r: Run, t: Test, rt_o: str) -> bool:
     if t.func == 't_cli_contract':
@@ -27,6 +27,8 @@ export async def run(r: Run, t: Test, rt_o: str) -> bool:
         await translog_logic(r, t)
     elif t.func == 't_cli_toolchain_logic':
         await toolchain_logic(r, t)
+    elif t.func == 't_cli_parts_logic':
+        await parts_logic(r, t)
     elif t.func == 't_sha256_file_speed':
         await sha256_file_speed(r, t, rt_o)
     elif t.func == 't_cli_doctor':
@@ -232,6 +234,14 @@ async def toolchain_logic(r: Run, t: Test):
     d = t.work + '/tl'
     host.copy_files(['compiler/src/cli_toolchain.tom', 'compiler/src/cli_sys.tom', 'compiler/src/cli_term.tom', 'compiler/src/cli_artifacts.tom', 'tests/toolchain_logic.tom'], d)
     await judge_test_file(r, t, 'toolchain_logic.tom', 'toolchain: the lines that install clang, its link files and its LTO support', 'toolchain: the fix lines', None, d)
+
+# which functions of a program's IR a build hands to clang (used_functions of compiler/src/cli_parts.tom)
+async def parts_logic(r: Run, t: Test):
+    if not await cli_setup(r, t):
+        return
+    d = t.work + '/pl'
+    host.copy_files(['compiler/src/cli_parts.tom', 'tests/parts_logic.tom'], d)
+    await judge_test_file(r, t, 'parts_logic.tom', 'build: only the functions a program uses are compiled', 'build: the functions a program uses', None, d)
 
 # hashlib.sha256_file of a 100 MB file: the right sum, in under 2 s (measured by the program itself; a loaded machine gets up to three tries)
 async def sha256_file_speed(r: Run, t: Test, rt_o: str):

@@ -1334,3 +1334,71 @@ performance guarantee.
 So a debug build is about 2 times faster to build on both machines (the build of a small program is `tomatoc` 0.28 s plus a link that went from about 1.0 s to about 0.4 s). Debug programs run as fast as before or faster on Linux. On the Mac they are still up to 1.5 times slower than the LTO build on call-heavy code (fib, objects, strings), because the copies cover the integer and retain fast paths only: `tomato_release`, `tomato_alloc` and the list and string helpers stay real calls (they use the runtime's static state), where LTO inlined them. That is still faster than a plain link (fib 0.114 s). Two alternatives were measured and not taken: `-O0` for debug (links in 0.13 s, but programs run 1.1 to 2.9 times slower: collatz 82 → 193 M instructions) and a plain `-O1` link without the copies (the same build time, but the Mac slowdown above).
 
 **Keeping the copies right.** `runtime/tomato_inline.ll` is hand-written IR that mirrors the C functions it replaces (the `ALWAYS` functions in `tomato_rt.c`); if one of those changes, change its copy. `tests/run.sh` runs ten programs about the edges of the small-number range through the debug link and compares them with the outputs made by the plain link (`debug link runs NAME like the plain link`), and `debug link:` tests check that no `-flto` is used, that the calls are renamed and that the fallback warns.
+
+## Compile time: the front end, unused functions and the release link
+
+Three changes to how long `tomato run` and `tomato build` take, none to what a program does. Measured on the shared Linux x86-64 machine
+(clang 21.1.8) at load 100 to 160, so the times are only comparable with each other: every pair was run interleaved or at the same time on
+pinned processors, "before" is the compiler of `30a9b5cf5` built from its bootstrap IR and "after" the one of this change.
+
+**The front end.** Finding a function, a method, an operator method, a class or a module's name scanned the whole list of them each time
+(`Mod.find`, `lookup_method`, `find_class`, `binding`), so the work grew with the square of the program; a profile of the compiler compiling
+itself put 30% in `lookup_method` alone, 32% in `lexer.bytes_hex` and 16% in `compiler.bytes_global`, which built the text of a large
+`bytes` literal (the embedded standard library) by appending to one string. The lists now have dictionaries beside them, filled as the lists
+grow (the first entry of a name wins, as in the scan), and the texts are joined once. The IR is the same, byte for byte, for the three
+programs below and for 2,592 compile jobs over the test corpus (1,175 that compile and 1,417 that are refused: the same text and status).
+
+| Front end alone (`tomatoc FILE main std/`), user CPU | before | after | peak memory |
+| --- | --- | --- | --- |
+| `compiler/src/tomato.tom` (40 MiB of IR) | 57.0 to 62.3 s | 5.5 to 5.7 s | 446 to 455 MiB |
+| `dev/test.tom` (19 MiB) | 5.1 to 5.3 s | 1.8 to 1.9 s | 176 to 160 MiB |
+| `benchmarks/json/jsonbench.tom` | 0.18 to 0.20 s | 0.11 to 0.13 s | 19 to 20 MiB |
+| `benchmarks/fib/fib.tom` | 0.08 to 0.09 s | 0.05 s | 13 to 15 MiB |
+
+(On the quiet machine the compiler compiled itself in 39.0 s before.)
+
+**Unused functions.** Every program's IR holds the whole prelude and every function of each module it imports: fib uses 21 of its 103
+functions, `examples/args.tom` 76 of 228, jsonbench 149 of 233. Below 4 MiB of IR (above it nearly everything is used: 1,084 of 1,230 in
+`dev/test.tom`) the build now leaves out the functions that neither `main`, a line outside every function (the class tables), nor a function
+that stays names (`used_functions` in `compiler/src/cli_parts.tom`). Not with `--llvm` files or a `.ll` program, which may call anything.
+Debug programs get smaller (fib 507 to 433 KiB, jsonbench 612 to 523 KiB); release programs are the same size, since LTO removed the
+functions already.
+
+**The release link.** The compiled runtime that the cache keeps for `--mode release` is LLVM bitcode, and it was handed to clang as
+`runtime.bc`; clang takes a `.bc` argument for a source file and optimizes it again before the LTO link, so every release build paid for
+the runtime twice. It is now linked as the LTO object it is (`runtime.o`). The link alone went from 3.3 to 4.8 s to 0.7 to 1.1 s for fib
+and from 6.6 to 7.3 s to 3.4 to 3.6 s for jsonbench. The 25 benchmark programs print the same and run the same: Callgrind instruction
+counts are equal or within 6 instructions for 22 of them, and the others moved by -0.008% (sort), +0.036% (binary_trees) and +0.086% (hof).
+
+| `tomato build` after adding a function, warm cache (wall, four interleaved pairs) | before | after |
+| --- | --- | --- |
+| fib, debug | 2.2 to 2.5 s | 0.9 to 1.4 s |
+| `examples/args.tom`, debug | 3.1 to 4.0 s | 1.4 to 3.0 s |
+| jsonbench, debug | 3.2 s | 1.9 to 2.4 s |
+| fib, release | 5.9 to 6.4 s | 1.6 to 1.7 s |
+| jsonbench, release | 10.1 to 14.3 s | 6.0 to 8.6 s |
+
+With `TOMATO_CACHE=off` (three interleaved pairs, wall): `dev/test.tom` debug 29.3 to 38.3 s before and 24.2 to 25.5 s after; fib release
+12.2 to 15.9 s and 6.5 to 9.2 s; jsonbench release 15.3 to 17.7 s and 12.3 to 14.4 s; fib debug 7.7 to 10.9 s and 6.7 to 11.1 s, which is
+the C runtime's own compile and did not change.
+
+**macOS.** Checked on an arm64 iMac (M1, macOS 27.2.1, Apple clang 21.0.0) with both compilers built from their bootstrap IR by the one
+clang command: main `e103483cc` and this change merged with it. Ten small programs (five benchmarks, five examples), debug and release,
+each built with `TOMATO_CACHE=off`, after an edit with a warm cache, and again unchanged: 60 comparisons, every program printed the same
+and ended with the same status, every build ended with status 0 and none printed a warning (so the release link took the LTO path with
+`runtime.o`, as it does with `runtime.bc`). Release programs are the same size for 5 of the 10 and within 32 bytes for 4; `features.tom`
+grew from 109,928 to 126,472 bytes, one more 16 KiB page of code for one more symbol (the runtime is now optimized once, not twice, before
+the link). Medians of the interleaved pairs, wall (load 2 to 5 on 8 processors):
+
+| macOS, `tomato build` | before | after |
+| --- | --- | --- |
+| debug, cache off | 3.30 s | 2.68 s |
+| debug, after an edit | 2.21 s | 1.97 s |
+| debug, unchanged | 1.77 s | 1.88 s |
+| release, cache off | 3.56 s | 2.24 s |
+| release, after an edit | 4.19 s | 2.61 s |
+| release, unchanged | 4.04 s | 2.55 s |
+
+**Not done.** Compiling the runtime at the same time as the program's parts when it is not in the cache (it runs alone for about 5 s of a
+cold `dev/test.tom` build). Cutting the release LTO link into partitions (`-Wl,-plugin-opt=lto-partitions=4`: jsonbench 3.3 to about
+2.5 s wall for about 20% more CPU), which only GNU ld's plugin takes; a linker that refuses it would send the build to the fallbacks.

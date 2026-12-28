@@ -283,7 +283,7 @@ def non_ascii_bytes(c: str) -> str:
 # writes the constant from them, so a text never has to hold bytes that are not UTF-8. scan_bytes has checked the escapes.
 def bytes_hex(raw: str, a: int, b: int) -> str:
     digits = '0123456789abcdef'
-    buf = ''
+    parts: list[str] = []          # joined once: appending to one text copies it every time, and a literal can hold a whole archive
     j = a
     while j < b:
         code = ord(raw[j])
@@ -295,9 +295,10 @@ def bytes_hex(raw: str, a: int, b: int) -> str:
                 j += 2
             else:
                 code = ord(escape_char(e, 0, 0))
-        buf += digits[code // 16] + digits[code % 16]
+        parts.append(digits[code // 16])
+        parts.append(digits[code % 16])
         j += 1
-    return buf
+    return ''.join(parts)
 
 # the text of a string between its quotes (raw[a:b]), with its escapes turned into the characters: scan_string has checked them
 def unescape(raw: str, a: int, b: int) -> str:
@@ -458,6 +459,8 @@ def fstring_text(raw: str, a: int, b: int) -> str:
 # the length of the operator at raw[i]: 3, 2 or 1 characters, or 0 when no operator starts there
 def op_len(raw: str, i: int) -> int:
     n = len(raw)
+    if raw[i] in '()[]{}:,@~':       # these start no longer operator
+        return 1
     if i + 2 < n and raw[i:i + 3] in ['//=', '**=', '<<=', '>>=', '...']:
         return 3
     if i + 1 < n and raw[i:i + 2] in ['==', '!=', '<=', '>=', '->', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<', '>>', '//', '**']:

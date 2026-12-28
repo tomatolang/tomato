@@ -1665,6 +1665,16 @@ class Mod:
     byte_consts: list[str] = []   # the bytes constants (b'...'), as hex digits, in the order they are numbered
     byte_index: dict[str, int] = {}
     infos: list[FuncInfo] = []
+    # Lookup tables over the append-only lists infos, classes and scope: the first entry of a name wins, as in a scan from the front. An
+    # entry's names never change once it is in its list. infos and classes grow in many places, so index_infos and index_classes catch up.
+    infos_seen: int = 0
+    method_index: dict[str, FuncInfo] = {}   # by owner, a tab, name
+    op_index: dict[str, FuncInfo] = {}       # by owner, a tab, operator marker
+    func_index: dict[str, FuncInfo] = {}     # the functions outside a class, by key
+    classes_seen: int = 0
+    class_index: dict[str, ClassInfo] = {}   # by name
+    scope_index: dict[str, Binding] = {}     # by module, a tab, name
+    kind_cache: dict[str, int] = {}          # error_kind answers, by message
     llvm_decls: list[FuncInfo] = []    # the `!name(...)` functions the program declares (D27a)
     consts: dict[str, Node] = {}  # module constants (export const pi = 3.14): the literal each program-wide name stands for
     cexprs: dict[str, Node] = {}  # constants computed from an expression (D181a), by program-wide name: the expression
@@ -1969,6 +1979,8 @@ class Mod:
 
     def error_kind(self, message: str) -> int:
         # compiler-emitted runtime failures use the longest matching runtime prefix in std/errors.txt
+        if message in self.kind_cache:
+            return self.kind_cache[message]
         best = 0
         best_len = 0
         for k, known in enumerate(self.errors):
@@ -1979,6 +1991,7 @@ class Mod:
             if len(text) > best_len and message.startswith(text):
                 best = k + 1
                 best_len = len(text)
+        self.kind_cache[message] = best
         return best
 
     def compile_error_kind(self, message: str) -> int:
@@ -2084,23 +2097,43 @@ class Mod:
                 return self.func_nodes[k]
         raise CompileError(f"internal compiler error: no definition for '{info.name}'", 0)
 
+    def index_infos(self):
+        while self.infos_seen < len(self.infos):
+            f = self.infos[self.infos_seen]
+            self.infos_seen += 1
+            if f.owner == '' and f.key not in self.func_index:
+                self.func_index[f.key] = f
+            named = f'{f.owner}\t{f.name}'
+            if named not in self.method_index:
+                self.method_index[named] = f
+            if f.op != '':
+                marked = f'{f.owner}\t{f.op}'
+                if marked not in self.op_index:
+                    self.op_index[marked] = f
+
+    def index_classes(self):
+        while self.classes_seen < len(self.classes):
+            c = self.classes[self.classes_seen]
+            self.classes_seen += 1
+            if c.name not in self.class_index:
+                self.class_index[c.name] = c
+
     def find(self, key: str, line: int) -> FuncInfo:
-        for f in self.infos:
-            if f.key == key and f.owner == '':
-                return f
+        self.index_infos()
+        if key in self.func_index:
+            return self.func_index[key]
         raise CompileError(f"the function '{key}' does not exist", line)
 
     def has_func(self, key: str) -> bool:
-        for f in self.infos:
-            if f.key == key and f.owner == '':
-                return True
-        return False
+        self.index_infos()
+        return key in self.func_index
 
     def lookup_method(self, cls: str, name: str) -> FuncInfo | None:
         # the method as the class or its nearest parent defines it
-        for f in self.infos:
-            if f.name == name and f.owner == cls:
-                return f
+        self.index_infos()
+        named = f'{cls}\t{name}'
+        if named in self.method_index:
+            return self.method_index[named]
         c = self.find_class(cls, 0)
         if c.parent != '':
             return self.lookup_method(c.parent, name)
@@ -2108,9 +2141,10 @@ class Mod:
 
     def find_op(self, cls: str, marker: str) -> FuncInfo | None:
         # the method of the class (or its nearest parent) marked as implementing this operator
-        for fi in self.infos:
-            if fi.owner == cls and fi.op == marker:
-                return fi
+        self.index_infos()
+        marked = f'{cls}\t{marker}'
+        if marked in self.op_index:
+            return self.op_index[marked]
         c = self.find_class(cls, 0)
         if c.parent != '':
             return self.find_op(c.parent, marker)
@@ -2161,9 +2195,9 @@ class Mod:
         return self.cur != 'builtin' and self.binding(self.cur, name) is not None
 
     def binding(self, module: str, name: str) -> Binding | None:
-        for b in self.scope:
-            if b.module == module and b.name == name:
-                return b
+        at = f'{module}\t{name}'
+        if at in self.scope_index:
+            return self.scope_index[at]
         return None
 
     def class_key(self, name: str, line: int) -> str:
@@ -2196,6 +2230,7 @@ class Mod:
         b.key = key
         b.exported = exported
         self.scope.append(b)
+        self.scope_index[f'{module}\t{name}'] = b
 
     def exported_key(self, module: str, name: str, line: int) -> str:
         b = self.binding(module, name)
@@ -2354,15 +2389,13 @@ class Mod:
         return self.subclass(f'@{c.parent}', b)
 
     def has_class(self, name: str) -> bool:
-        for c in self.classes:
-            if c.name == name:
-                return True
-        return False
+        self.index_classes()
+        return name in self.class_index
 
     def find_class(self, name: str, line: int) -> ClassInfo:
-        for c in self.classes:
-            if c.name == name:
-                return c
+        self.index_classes()
+        if name in self.class_index:
+            return self.class_index[name]
         raise not_found('class', name, line)
 
     def flat_type(self, t: str) -> bool:
@@ -3081,10 +3114,7 @@ def escape_byte(b: int) -> str:
     return f'\\{digits[b // 16]}{digits[b % 16]}'
 
 def escape_text(s: str) -> str:
-    body = ''
-    for b in encode(s):
-        body += escape_byte(b)
-    return body
+    return ''.join([escape_byte(b) for b in encode(s)])
 
 def string_global(index: int, s: str) -> str:
     nbytes = len(encode(s))
@@ -3095,9 +3125,10 @@ def string_global(index: int, s: str) -> str:
 def bytes_global(index: int, digits: str) -> str:
     n = len(digits) // 2
     hexd = '0123456789abcdef'
-    body = ''
+    parts: list[str] = []          # joined once: a constant can hold a whole archive
     for k in range(n):
-        body += escape_byte(hexd.find(digits[2 * k]) * 16 + hexd.find(digits[2 * k + 1]))
+        parts.append(escape_byte(hexd.find(digits[2 * k]) * 16 + hexd.find(digits[2 * k + 1])))
+    body = ''.join(parts)
     size = str(n + 1)
     return '@.bytes.' + str(index) + ' = private constant { i64, i64, i64, i64, [' + size + ' x i8] } { i64 -1, i64 1, i64 ' + str(n) + ', i64 ' + str(n) + ', [' + size + ' x i8] c"' + body + '\\00" }'
 
@@ -16819,7 +16850,8 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
     for i in range(g.awaits):
         text += f' i64 {str(i + 1)}, label %rs.{str(i + 1)}'
     text += ' ]\nstart:\n'
-    text += '\n'.join(g.lines) + '\n'
+    head = text + '\n'.join(g.lines) + '\n'
+    text = ''                         # what follows the body: added to at every step, so kept apart from the long part
     for reg in g.rc_slots:
         o = g.tmp('rel')
         text += f'  {o} = load ptr, ptr {reg}\n  store ptr null, ptr {reg}\n  call void @{g.slot_release(reg)}(ptr {o})\n'
@@ -16856,7 +16888,7 @@ def compile_async_function(f: Node, mod: Mod, info: FuncInfo) -> str:
         text += f'  %q = call ptr @tomato_list_new(i64 {mod.code_of(queue_ty)})\n'
         text += f'  %qf = getelementptr {cls}, ptr %f, i32 0, i32 13\n  store ptr %q, ptr %qf\n'
     text += '  ret ptr %f\n}\n'
-    return text
+    return head + text
 
 # Callback implementations may be compiled after their callers. Replace
 # proof markers only after analyzing all bodies.
@@ -19042,7 +19074,11 @@ def load_items(mod: Mod, dir: str, std: str, src: str, module: str, items: list[
                 load_items(mod, dir, std, read_module(mod, dir, std, 'sys', 0), 'sys', items, imports, loaded)
     for am in auto_modules():
         names = auto_names(am)
-        if module != am and am not in imported and not declares_auto_name(mine, names) and mentions_auto_names(mine, names):
+        written = False                  # (a name the text does not hold is in no node: most modules are not walked)
+        for name in names:
+            if name in src:
+                written = True
+        if written and module != am and am not in imported and not declares_auto_name(mine, names) and mentions_auto_names(mine, names):
             # bitarray, frozenbitarray and bytearray need no import: a module that uses one gets `from MODULE import NAMES`
             ib = ImportInfo()
             ib.importer = module
@@ -19616,8 +19652,9 @@ export def compile_module(src: str, dir: str, std: str, entry_name: str, mode: s
             if len(notes) == 0:
                 notes.append(';% island no task starts\n')
             result += ''.join(notes)
+        tail = ''                     # added to the megabytes of result once
         for warning in mod.warnings:
             for text_line in warning.split('\n'):
-                result += f';! {text_line}\n'
-        return result
+                tail += f';! {text_line}\n'
+        return result + tail
     raise Diagnostic('error[E367]: internal compiler error: too many generic copies had to be made early')

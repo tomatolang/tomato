@@ -21,7 +21,7 @@ from cli_sys import std_arg, mkdtemp, rmtree, physical_dir, watch_signals, check
 from cli_config import find_config, Found
 from cli_rtcache import runtime_object, runtime_sources
 from cli_toolchain import require_clang, system_libs, explain_link_failure, lto_line
-from cli_parts import split_ir
+from cli_parts import split_ir, used_functions
 from cli_objcache import object_prefix
 from cli_artifacts import artifact_get, artifact_put, artifact_sweep, artifact_folder
 
@@ -382,6 +382,9 @@ def drop_stale(s: Settings, r: Request, exe: str, existed: bool):
         return
     sys.write_stderr(f'note: removed the old {old}, so a failed build leaves no program that runs the old code\n')
 
+# the size of IR from which a debug build is cut into parts that clang compiles at the same time
+const SPLIT_AT = 4 * 1024 * 1024
+
 # what a build knows of its program while it runs: where it writes it, and whether it did
 class Made:
     exe: str = ''
@@ -430,6 +433,11 @@ async def compile_and_link(s: Settings, r: Request, flags: str, home: str, versi
         sys.write_stdout('\n'.join(kept) + '\n')
         return 0
     program = tmp + '/program.ll'
+    # Extra LLVM files may call any function of the program, and a supplied .ll is linked as it is. In a program large enough to be cut into parts
+    # nearly every function is used, so looking for the others costs more than it saves.
+    whole = len(text)
+    if not r.file.endswith('.ll') and len(r.llvm) == 0 and whole < SPLIT_AT:
+        text = '\n'.join(used_functions(lines))
     os.write_text(program, text)
     # with a tomato.toml the compiler says which mode it settled on ([build].mode when there is no --mode) and where [build].output wants
     # the program
@@ -453,7 +461,7 @@ async def compile_and_link(s: Settings, r: Request, flags: str, home: str, versi
         r.runtime_flags = ['-DTOMATO_THREADED']
     automatic = r.jobs == 0
     # Only split our own debug IR. Supplied LLVM may refer to private symbols, and a release link needs the whole program for LTO.
-    if automatic and mode == 'debug' and not r.file.endswith('.ll') and len(r.llvm) == 0 and len(text) >= 4 * 1024 * 1024:
+    if automatic and mode == 'debug' and not r.file.endswith('.ll') and len(r.llvm) == 0 and whole >= SPLIT_AT:
         r.jobs = debug_jobs()
     if r.jobs < 2 or not await link_parts(s, r, mode, text, program, exe, home, tmp, automatic):
         link(s, r, mode, program, exe, home, tmp)

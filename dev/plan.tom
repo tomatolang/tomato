@@ -362,6 +362,7 @@ export def build(fast: bool) -> Plan:
     p.reg('t', 'cli', ['t_cli_doctor'])
     p.reg('t', 'cli', ['t_cli_embedded'])
     p.reg('t', 'cli', ['t_cli_toolchain_logic'])
+    p.reg('t', 'cli', ['t_cli_parts_logic'])
     p.reg('t', 'free', ['t_release_versions'])
     p.reg('t', 'free', ['t_release_resume'])
     p.reg('t', 'free', ['t_release_build'])

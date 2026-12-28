@@ -145,3 +145,65 @@ def type_at(text: str, i: int) -> str:
     if j >= len(text) or text[j] != ' ':
         return ''
     return text[i:j]
+
+# The IR without the functions that nothing in it refers to: every program carries the whole prelude and the whole of each module it imports, and
+# clang would compile all of that for a small program that uses a little of it. A function stays when `main`, a line outside every function (the
+# class tables the runtime reads hold functions) or a function that stays names it. Every other line is kept as it is, in its order.
+# `lines` is the IR cut into lines. Gives them back unchanged when the IR has a shape this does not know.
+export def used_functions(lines: list[str]) -> list[str]:
+    first: dict[str, int] = {}     # the line each function starts on
+    outside: list[int] = []
+    inside = False
+    for i in range(len(lines)):
+        line = lines[i]
+        if inside:
+            if line == '}':
+                inside = False
+        elif line.startswith('define '):
+            names = names_in(line)
+            if len(names) == 0 or names[0] in first:
+                return lines
+            first[names[0]] = i
+            inside = True
+        elif '@' in line and not line.startswith('declare '):
+            outside.append(i)
+    if inside or '@main' not in first:
+        return lines
+    used: dict[str, bool] = {'@main': True}
+    todo: list[str] = ['@main']
+    for i in outside:
+        for name in names_in(lines[i]):
+            if name in first and name not in used:
+                used[name] = True
+                todo.append(name)
+    while len(todo) > 0:
+        i = first[todo.pop()]
+        while lines[i] != '}':
+            if '@' in lines[i]:
+                for name in names_in(lines[i]):
+                    if name in first and name not in used:
+                        used[name] = True
+                        todo.append(name)
+            i += 1
+    out: list[str] = []
+    keep = True
+    for line in lines:
+        if line.startswith('define '):
+            keep = names_in(line)[0] in used
+        if keep:
+            out.append(line)
+        elif line == '}':
+            keep = True
+    return out
+
+# every `@NAME` of a line, also one inside a string constant (that only keeps a function too many)
+def names_in(line: str) -> list[str]:
+    names: list[str] = []
+    at = line.find('@')
+    while at >= 0:
+        j = at + 1
+        while j < len(line) and line[j] not in ' (),]}"':
+            j += 1
+        names.append(line[at:j])
+        at = line.find('@', j)
+    return names
